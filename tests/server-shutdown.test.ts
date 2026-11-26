@@ -55,46 +55,103 @@ async function seedDevice(store: MetadataStore) {
   return token;
 }
 
-describe('server metadata shutdown', () => {
-  it('waits for an authenticated status publication after its socket is closed', async () => {
-    const path = await root();
-    const entered = deferred();
-    const gate = deferred();
-    const networkClosed = deferred();
-    const events: string[] = [];
-    let held = false;
-    const server = await createObtsServer({ dataDir: path, sessionSecret: 'synthetic-shutdown-signing-key' }, {
-      metadataPersistence: {
-        writeFile: async (file, data) => {
-          if (held) {
-            entered.resolve();
-            await gate.promise;
-          }
-          await writeFile(file, data, { mode: 0o600 });
+/**
+ * Starts a real device-status report whose metadata publication is held mid-write, so a test can run
+ * shutdown while an admitted mutation is still persisting. The gate is armed by the caller, after the
+ * fixture's own seeding writes have landed, and holds only the first write that follows.
+ */
+async function heldStatusPublication() {
+  const path = await root();
+  const entered = deferred();
+  const gate = deferred();
+  const events: string[] = [];
+  let held = false;
+  const server = await createObtsServer({ dataDir: path, sessionSecret: 'synthetic-shutdown-signing-key' }, {
+    metadataPersistence: {
+      writeFile: async (file, data) => {
+        if (held) {
+          held = false;
+          entered.resolve();
+          await gate.promise;
         }
+        await writeFile(file, data, { mode: 0o600 });
       }
-    });
-    servers.push(server);
-    const token = await seedDevice(server.store);
-    const address = await server.app.listen({ port: 0, host: '127.0.0.1' });
-    server.app.server.once('close', networkClosed.resolve);
-    const mutate = server.store.mutate.bind(server.store);
-    vi.spyOn(server.store, 'mutate').mockImplementation(async (fn) => {
-      const result = await mutate(fn);
-      events.push('publication-settled');
-      return result;
-    });
-    held = true;
-    const request = fetch(`${address}/api/v1/vaults/vlt_test/sync/device-status`, {
-      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ plugin_version: '0.6.1', local_status_label: 'Checking', local_error_code: null,
-        local_queue_status: 'idle', local_main: null, local_head: null })
-    }).catch(() => null);
+    }
+  });
+  servers.push(server);
+  const token = await seedDevice(server.store);
+  const address = await server.app.listen({ port: 0, host: '127.0.0.1' });
+  const mutate = server.store.mutate.bind(server.store);
+  vi.spyOn(server.store, 'mutate').mockImplementation(async (fn) => {
+    const result = await mutate(fn);
+    events.push('publication-settled');
+    return result;
+  });
+  return { server, path, entered, gate, events, token, address, arm: () => { held = true; } };
+}
+
+function statusReport(address: string, token: string, signal?: AbortSignal) {
+  return fetch(`${address}/api/v1/vaults/vlt_test/sync/device-status`, {
+    // A reporting client that keeps its connection alive would hold shutdown open for the server's
+    // keep-alive window after its response; this test is about the publication, not that window.
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', connection: 'close' },
+    body: JSON.stringify({ plugin_version: '0.6.1', local_status_label: 'Checking', local_error_code: null,
+      local_queue_status: 'idle', local_main: null, local_head: null }),
+    ...(signal === undefined ? {} : { signal })
+  });
+}
+
+describe('server metadata shutdown', () => {
+  // Fastify stopped destroying in-flight connections on shutdown in 5.11.1, so a request that was
+  // already admitted is now served to completion instead of having its socket cut. What shutdown
+  // still owes is the ordering: the close must not resolve while that request's admitted metadata
+  // mutation is persisting.
+  it('settles an admitted status publication before shutdown resolves', async () => {
+    const fixture = await heldStatusPublication();
+    const { server, path, entered, gate, events, token, address, arm } = fixture;
+    let networkClosed = false;
+    server.app.server.once('close', () => { networkClosed = true; });
+    arm();
+    const request = statusReport(address, token).catch(() => null);
     await entered.promise;
     events.length = 0;
     const closing = server.app.close().then(() => { events.push('closed'); });
+    let response: Response | null = null;
     try {
-      await networkClosed.promise;
+      await nextTurn();
+      expect([...events]).toEqual([]);
+      expect(networkClosed).toBe(false);
+    } finally {
+      gate.resolve();
+      response = await request;
+      await closing;
+      await server.store.snapshot();
+    }
+    expect(response?.status).toBe(200);
+    expect(networkClosed).toBe(true);
+    expect(events).toEqual(['publication-settled', 'closed']);
+    const persisted = JSON.parse(await readFile(join(path, 'metadata', 'phase1.json'), 'utf8'));
+    expect(persisted.devices[0].local_status_label).toBe('Checking');
+  });
+
+  // A client that drops mid-report closes the socket while the handler keeps running and may still
+  // write, so shutdown cannot rely on a live response: the admitted publication must settle before
+  // the close resolves either way.
+  it('settles an admitted status publication whose client socket already closed', async () => {
+    const fixture = await heldStatusPublication();
+    const { server, path, entered, gate, events, token, address, arm } = fixture;
+    const socketClosed = deferred();
+    server.app.server.on('connection', (socket) => socket.once('close', () => socketClosed.resolve()));
+    const controller = new AbortController();
+    arm();
+    const request = statusReport(address, token, controller.signal).catch(() => null);
+    await entered.promise;
+    events.length = 0;
+    controller.abort();
+    await socketClosed.promise;
+    const closing = server.app.close().then(() => { events.push('closed'); });
+    try {
       await nextTurn();
       expect([...events]).toEqual([]);
     } finally {

@@ -50,6 +50,22 @@ async function listFiles(dir: string, prefix = ''): Promise<string[]> {
   return result.sort();
 }
 
+// The plugin runs one attempt at a time behind a single lease: an explicit action is refused with
+// `sync_lease_blocked` while its own background attempt (startup, interval, stale-horizon settle)
+// holds it, and nothing orders those attempts against this test's. Retrying the refusal keeps the
+// assertions about what the attempt must do without depending on which attempt gets there first.
+async function runOnceLeaseIsFree(h: Harness, action: () => Promise<unknown>): Promise<unknown> {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    try {
+      return await h.plugin.runExclusiveAction(action);
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'sync_lease_blocked' || Date.now() > deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+}
+
 beforeEach(async () => {
   await mkdir('tmp/name-repair', { recursive: true });
   root = await mkdtemp(join(process.cwd(), 'tmp/name-repair/run-'));
@@ -171,7 +187,7 @@ describe('OBTS-SYNC-NAME-001 / OBTS-DASH-NAME-001 name repair flow', () => {
     await desktop.syncOnce();
     const syncedMain = (await h.core.readState()).local_main;
 
-    await expect(h.plugin.runExclusiveAction(() => h.core.syncOnce())).rejects.toMatchObject({ code: 'unportable_target_paths' });
+    await expect(runOnceLeaseIsFree(h, () => h.core.syncOnce())).rejects.toMatchObject({ code: 'unportable_target_paths' });
     const blocked = await h.core.readState();
     expect(blocked).toMatchObject({ local_main: syncedMain, last_error_code: 'unportable_target_paths', status_label: 'Out of sync — file names need repair' });
     expect(await listFiles(phoneRoot)).toEqual(['base.md']);
@@ -180,7 +196,7 @@ describe('OBTS-SYNC-NAME-001 / OBTS-DASH-NAME-001 name repair flow', () => {
     const pull = h.core.pull.bind(h.core);
     let pulls = 0;
     h.core.pull = async (...args: any[]) => { pulls += 1; return await pull(...args); };
-    await h.plugin.runExclusiveAction(() => h.core.pollRemoteEventsAndApply());
+    await runOnceLeaseIsFree(h, () => h.core.pollRemoteEventsAndApply());
     expect(pulls).toBe(0);
     expect((await h.core.readState()).last_error_code).toBe('unportable_target_paths');
 
@@ -190,7 +206,7 @@ describe('OBTS-SYNC-NAME-001 / OBTS-DASH-NAME-001 name repair flow', () => {
       expected_main: preview.expected_main, preview_tree: preview.preview_tree, review_fingerprint: preview.review_fingerprint
     });
 
-    await h.plugin.runExclusiveAction(() => h.core.pollRemoteEventsAndApply());
+    await runOnceLeaseIsFree(h, () => h.core.pollRemoteEventsAndApply());
     expect(pulls).toBe(1);
     expect((await h.core.readState()).last_error_code).toBeNull();
     expect(await listFiles(phoneRoot)).toEqual(['Pipe - name.md', 'base.md']);
