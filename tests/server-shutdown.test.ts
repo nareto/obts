@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setImmediate as nextTurn } from 'node:timers/promises';
+import { setImmediate as nextTurn, setTimeout as sleep } from 'node:timers/promises';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -90,12 +90,13 @@ async function heldStatusPublication() {
   return { server, path, entered, gate, events, token, address, arm: () => { held = true; } };
 }
 
-function statusReport(address: string, token: string, signal?: AbortSignal) {
+function statusReport(address: string, token: string, signal?: AbortSignal, keepAlive = false) {
   return fetch(`${address}/api/v1/vaults/vlt_test/sync/device-status`, {
-    // A reporting client that keeps its connection alive would hold shutdown open for the server's
-    // keep-alive window after its response; this test is about the publication, not that window.
+    // These cases are about the publication, so by default the client does not ask to keep its
+    // connection; the keep-alive case below covers what shutdown does with one that does.
     method: 'POST',
-    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', connection: 'close' },
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json',
+      ...(keepAlive ? {} : { connection: 'close' }) },
     body: JSON.stringify({ plugin_version: '0.6.1', local_status_label: 'Checking', local_error_code: null,
       local_queue_status: 'idle', local_main: null, local_head: null }),
     ...(signal === undefined ? {} : { signal })
@@ -133,6 +134,26 @@ describe('server metadata shutdown', () => {
     expect(events).toEqual(['publication-settled', 'closed']);
     const persisted = JSON.parse(await readFile(join(path, 'metadata', 'phase1.json'), 'utf8'));
     expect(persisted.devices[0].local_status_label).toBe('Checking');
+  });
+
+  // A plugin reports its status in the background, so a server often stops while a report is in
+  // flight. The answered request's keep-alive socket would hold the close open until the client gives
+  // it up, 70 s with Node's fetch against fastify's 72 s keepAliveTimeout, so shutdown answers with
+  // `connection: close` and the socket ends with the response.
+  it('ends a keep-alive connection with the response it answers during shutdown', async () => {
+    const { server, entered, gate, token, address, arm } = await heldStatusPublication();
+    arm();
+    const request = statusReport(address, token, undefined, true);
+    await entered.promise;
+    const closing = server.app.close().then(() => 'closed');
+    // The listener stops only after the preClose hooks ran, so shutdown has begun once it is gone.
+    while (server.app.server.listening) await nextTurn();
+    gate.resolve();
+    const response = await request;
+    expect(response.status).toBe(200);
+    expect(response.headers.get('connection')).toBe('close');
+    await response.arrayBuffer();
+    expect(await Promise.race([closing, sleep(10_000, 'still open')])).toBe('closed');
   });
 
   // A client that drops mid-report closes the socket while the handler keeps running and may still

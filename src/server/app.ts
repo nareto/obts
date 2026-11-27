@@ -420,8 +420,14 @@ export async function createObtsServer(
       endRequestLifecycle(request, { aborted: !reply.raw.writableFinished });
     });
   });
+  // Set by preClose. Fastify answers requests that arrive while it closes with `connection: close`, but
+  // a request admitted before shutdown is answered as keep-alive (fastify >= 5.11.1 no longer cuts it),
+  // and `server.close()` only ends connections that are idle when it runs, so that socket would hold the
+  // close open for the client's keep-alive window. Closing it with the response ends the wait.
+  let shuttingDown = false;
   app.addHook('onSend', async (request, reply, payload) => {
     requestLog.observeErrorPayload(request, reply, payload);
+    if (shuttingDown) reply.header('connection', 'close');
     return payload;
   });
   app.addHook('onRequestAbort', async (request) => {
@@ -466,6 +472,7 @@ export async function createObtsServer(
   // Streams are long-lived connections that would otherwise keep the HTTP server from closing, and
   // Fastify runs preClose before server.close(), so they are terminated here and not in onClose.
   app.addHook('preClose', async () => {
+    shuttingDown = true;
     dashboardEvents.close();
   });
   app.addHook('onClose', async () => {
