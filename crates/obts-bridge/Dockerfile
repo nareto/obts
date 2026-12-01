@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim AS node-build
+FROM node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS node-build
 WORKDIR /build/obts
 COPY package.json package-lock.json tsconfig.json vitest.config.ts ./
 COPY src ./src
@@ -18,8 +18,9 @@ COPY crates/obts-bridge/migrations ./crates/obts-bridge/migrations
 COPY crates/obts-bridge/config ./crates/obts-bridge/config
 RUN cargo build --release --locked -p obts_bridge
 
-FROM node:24-bookworm-slim
+FROM node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
 RUN apt-get update \
+    && apt-get -y upgrade --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates curl gosu util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 obts-bridge \

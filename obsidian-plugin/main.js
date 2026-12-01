@@ -9664,7 +9664,13 @@ function parseBuffer(buffer) {
     if (mode === "40000") mode = "040000";
     const type = mode2type$1(mode);
     const path2 = buffer.slice(space + 1, nullchar).toString("utf8");
-    if (path2.includes("\\") || path2.includes("/")) {
+    const hfsClean = path2.replace(
+      /[\u200C-\u200F\u202A-\u202E\u206A-\u206F\uFEFF]/g,
+      ""
+    );
+    const ntfsClean = hfsClean.split(":")[0];
+    const normalized = ntfsClean.toLowerCase().replace(/[. ]+$/, "");
+    if (path2.includes("\\") || path2.includes("/") || hfsClean === "." || hfsClean === ".." || normalized === ".git" || /^\.?git~[1-9]$/.test(normalized)) {
       throw new UnsafeFilepathError(path2);
     }
     const oid = buffer.slice(nullchar + 1, nullchar + 21).toString("hex");
@@ -9716,18 +9722,19 @@ function applyDelta(delta, source) {
   if (firstOp.byteLength === targetSize) {
     target = firstOp;
   } else {
-    target = Buffer.alloc(targetSize);
-    const writer = new BufferCursor(target);
-    writer.copy(firstOp);
+    const chunks = [firstOp];
+    let tell = firstOp.byteLength;
     while (!reader.eof()) {
-      writer.copy(readOp(reader, source));
+      const op = readOp(reader, source);
+      chunks.push(op);
+      tell += op.byteLength;
     }
-    const tell = writer.tell();
     if (targetSize !== tell) {
       throw new InternalError(
         `applyDelta expected target buffer to be ${targetSize} bytes but the resulting buffer was ${tell} bytes`
       );
     }
+    target = Buffer.concat(chunks, targetSize);
   }
   return target;
 }
@@ -11230,6 +11237,19 @@ async function branch({
     throw err;
   }
 }
+async function assertNoSymlinkInLeadingPath(fs, dir, fullpath) {
+  const parts = fullpath.split("/");
+  parts.pop();
+  let current = dir;
+  for (const part of parts) {
+    if (part === "" || part === ".") continue;
+    current = `${current}/${part}`;
+    const stats = await fs.lstat(current);
+    if (stats && stats.isSymbolicLink()) {
+      throw new UnsafeFilepathError(fullpath);
+    }
+  }
+}
 async function _checkout({
   fs,
   cache,
@@ -11377,6 +11397,7 @@ async function _checkout({
     await Promise.all(
       ops.filter(([method]) => method === "mkdir" || method === "mkdir-index").map(async function([_, fullpath]) {
         const filepath = `${dir}/${fullpath}`;
+        await assertNoSymlinkInLeadingPath(fs, dir, fullpath);
         await fs.mkdir(filepath);
         if (onProgress) {
           await onProgress({
@@ -11428,6 +11449,7 @@ async function _checkout({
             ).map(async function([method, fullpath, oid2, mode, chmod]) {
               const filepath = `${dir}/${fullpath}`;
               if (method !== "create-index" && method !== "mkdir-index") {
+                await assertNoSymlinkInLeadingPath(fs, dir, fullpath);
                 const { object } = await _readObject({
                   fs,
                   cache,
@@ -11777,6 +11799,7 @@ async function updateIndex({ index: index2, fullpath, stats, oid }) {
 async function updateWorkingDir({ fs, cache, gitdir, dir }, [method, fullpath, oid, mode, chmod]) {
   const filepath = `${dir}/${fullpath}`;
   if (method !== "create-index" && method !== "mkdir-index") {
+    await assertNoSymlinkInLeadingPath(fs, dir, fullpath);
     const { object } = await _readObject({ fs, cache, gitdir, oid });
     if (chmod) {
       await fs.rm(filepath);
@@ -12373,6 +12396,7 @@ async function applyTreeChanges({
           await fs.rmdir(currentFilepath);
           break;
         case "mkdir":
+          await assertNoSymlinkInLeadingPath(fs, dir, op.filepath);
           await fs.mkdir(currentFilepath);
           break;
         case "rm":
@@ -12382,6 +12406,7 @@ async function applyTreeChanges({
           if (!dirRemoved.some(
             (removedDir) => currentFilepath.startsWith(removedDir)
           )) {
+            await assertNoSymlinkInLeadingPath(fs, dir, op.filepath);
             const { object } = await _readObject({
               fs,
               cache: {},
@@ -18037,7 +18062,13 @@ If you're a developer and you believe this is a bug in isomorphic-git, please fi
        * @param {number} [args.depth = undefined] - The maximum depth to resolve symbolic refs.
        * @returns {Promise<string>} - The resolved object ID.
        */
-      static async resolve({ fs, gitdir, ref, depth = void 0 }) {
+      static async resolve({
+        fs,
+        gitdir,
+        ref,
+        depth = void 0,
+        visited = /* @__PURE__ */ new Set()
+      }) {
         if (depth !== void 0) {
           depth--;
           if (depth === -1) {
@@ -18046,7 +18077,7 @@ If you're a developer and you believe this is a bug in isomorphic-git, please fi
         }
         if (ref.startsWith("ref: ")) {
           ref = ref.slice("ref: ".length);
-          return _GitRefManager.resolve({ fs, gitdir, ref, depth });
+          return _GitRefManager.resolve({ fs, gitdir, ref, depth, visited });
         }
         if (ref.length === 40 && /[0-9a-f]{40}/.test(ref)) {
           return ref;
@@ -18059,7 +18090,19 @@ If you're a developer and you believe this is a bug in isomorphic-git, please fi
             async () => await fs.read(`${gitdir}/${ref2}`, { encoding: "utf8" }) || packedMap.get(ref2)
           );
           if (sha) {
-            return _GitRefManager.resolve({ fs, gitdir, ref: sha.trim(), depth });
+            if (visited.has(ref2)) {
+              throw new InternalError(
+                `Circular reference detected while resolving ref "${ref2}"`
+              );
+            }
+            visited.add(ref2);
+            return _GitRefManager.resolve({
+              fs,
+              gitdir,
+              ref: sha.trim(),
+              depth,
+              visited
+            });
           }
         }
         throw new NotFoundError(ref);
@@ -20164,8 +20207,8 @@ ${obj.gpgsig ? obj.gpgsig : ""}`;
     };
     pkg = {
       name: "isomorphic-git",
-      version: "1.38.5",
-      agent: "git/isomorphic-git@1.38.5"
+      version: "1.38.8",
+      agent: "git/isomorphic-git@1.38.8"
     };
     FIFO = class {
       constructor() {
@@ -23272,7 +23315,7 @@ var { blobSizeFromGit } = require_blob_size_reader();
 var { createRootIgnorePolicy, MAX_ROOT_IGNORE_BYTES } = require_rootIgnore();
 var { findUnportablePaths, isRestrictedNamePlatform, segmentHasReservedCharacters } = require_namePortability();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.7.13";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.7.14";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
