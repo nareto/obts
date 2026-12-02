@@ -133,6 +133,8 @@ export async function mobileHarness(root: string, serverUrl: string, options: { 
   };
 }
 
+export type MobileHarness = Awaited<ReturnType<typeof mobileHarness>>;
+
 export async function waitUntil(predicate: () => boolean | Promise<boolean>, timeout = 15000) {
   const end = Date.now() + timeout;
   while (!(await predicate())) {
@@ -144,4 +146,28 @@ export async function click(modal: any, text: string) {
   const button = modal.contentEl.buttons.find((candidate: any) => candidate.text === text);
   if (!button || button.disabled) throw new Error(`UI action unavailable: ${text}`);
   await button.click();
+}
+
+/**
+ * Runs one exclusive action and, if the plugin's own attempt holds the sync lease right
+ * now, runs it again once that attempt ends.
+ *
+ * The plugin runs one attempt at a time behind a single lease, and it schedules attempts
+ * of its own: the interval check, a watcher wake, and the settle wake that follows every
+ * attempt and the owed inventory after an applied poll. Nothing orders those against a
+ * test's action, so a test that drives the plugin's own seam can be refused with
+ * `sync_lease_blocked` — the correct product answer to a user who asked mid-attempt, and
+ * a race for a test that asked a millisecond earlier. Waiting for the lease keeps what
+ * the case asserts about the action without depending on which attempt got there first.
+ */
+export async function runOnceLeaseIsFree(h: MobileHarness, action: () => Promise<unknown>, deadlineMs = 30_000): Promise<unknown> {
+  const deadline = Date.now() + deadlineMs;
+  for (;;) {
+    try {
+      return await h.plugin.runExclusiveAction(action);
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'sync_lease_blocked' || Date.now() > deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
 }

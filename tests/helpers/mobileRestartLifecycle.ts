@@ -1,5 +1,24 @@
 import { fork, type ChildProcess, type ForkOptions } from 'node:child_process';
 
+/**
+ * How long a forked crash-image child may go without reporting progress before this fixture treats it as
+ * hung. The child reports progress for work it observes (an HTTP exchange, a new plugin operation label);
+ * a real crash-image run costs ~1.5 s on an idle CI host and ~11 s on a developer machine whose checkout
+ * is on NFS, so a stalled child is silent for a long time while a slow host still reports.
+ *
+ * A wall-clock budget for the whole child measured the host instead: pipeline 35 of this repository killed
+ * a child that was still polling its merge every 250 ms, and the same run's `phase1.test.ts` cases that
+ * normally cost seconds took 70-83 s.
+ */
+export const CHILD_STALL_MS = 20_000;
+
+/** A forked child's liveness report; anything else it sends is its boundary or final result. */
+export type ChildProgressMessage = { progress: string };
+
+export function isChildProgress(value: unknown): value is ChildProgressMessage {
+  return typeof (value as ChildProgressMessage | null)?.progress === 'string';
+}
+
 export async function within<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -59,15 +78,17 @@ export class MobileRestartLifecycle {
     }
   }
 
-  async child(script: string, args: string[], options: { timeoutMs?: number; closeMs?: number; forkOptions?: ForkOptions } = {}) {
+  async child(script: string, args: string[], options: { stallMs?: number; closeMs?: number; forkOptions?: ForkOptions } = {}) {
     this.assertOpen();
     const child = fork(script, args, { stdio: ['ignore', 'pipe', 'pipe', 'ipc'], ...options.forkOptions });
+    const stallMs = options.stallMs ?? CHILD_STALL_MS;
     let message: any;
     let received = false;
     let failure: Error | undefined;
     let code: number | null = null;
     let signal: NodeJS.Signals | null = null;
     let stderr = '';
+    let lastProgress = 'no progress reported yet';
     let resolveClosed!: () => void;
     let rejectDeadline!: (error: Error) => void;
     let closeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -82,10 +103,24 @@ export class MobileRestartLifecycle {
     child.stdout?.resume();
     child.stderr?.on('data', data => { stderr = (stderr + String(data)).slice(-4096); });
     child.on('error', error => { failure ??= error; terminate(); });
-    child.once('message', value => {
+    // Each progress report restarts the stall budget, so the budget measures a hung child and not a slow
+    // host. The child's stderr stays in the failure because a timeout without it cost this repository a
+    // full investigation of pipeline 35: the child had been reporting work the whole way.
+    const armStall = () => setTimeout(() => {
+      failure ??= new Error(`Child boundary/exit timeout: no progress for ${stallMs}ms (last: ${lastProgress}); stderr: ${stderr}`);
+      terminate();
+    }, stallMs);
+    let stallTimer = armStall();
+    child.on('message', (value: unknown) => {
+      if (isChildProgress(value)) {
+        lastProgress = value.progress;
+        clearTimeout(stallTimer);
+        stallTimer = armStall();
+        return;
+      }
       received = true;
       message = value;
-      if (message?.failed) { failure = new Error(`Child failed: ${message.failed}`); terminate(); }
+      if (message?.failed) { failure = new Error(`Child failed: ${message.failed}; stderr: ${stderr}`); terminate(); }
       else if (message?.boundary) terminate();
     });
     child.once('close', (exitCode, exitSignal) => {
@@ -94,7 +129,6 @@ export class MobileRestartLifecycle {
       this.children.delete(child);
       resolveClosed();
     });
-    const timer = setTimeout(() => { failure ??= new Error('Child boundary/exit timeout'); terminate(); }, options.timeoutMs ?? 25000);
     try {
       await Promise.race([closed, deadline]);
       if (failure) throw failure;
@@ -102,7 +136,7 @@ export class MobileRestartLifecycle {
       if (message?.boundary ? signal !== 'SIGKILL' : code !== 0) throw new Error(`Child failed: code=${code}, signal=${signal}; ${stderr}`);
       return { message, code, signal };
     } finally {
-      clearTimeout(timer);
+      clearTimeout(stallTimer);
       clearTimeout(closeTimer);
     }
   }

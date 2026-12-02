@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { createObtsServer, type ObtsServer } from '../src/server/app.js';
-import { click, mobileHarness, waitUntil } from './helpers/mobileOnboardingHarness.js';
+import { click, mobileHarness, runOnceLeaseIsFree, waitUntil } from './helpers/mobileOnboardingHarness.js';
 
 type Harness = Awaited<ReturnType<typeof mobileHarness>>;
 
@@ -75,7 +75,7 @@ async function pairedAndroidPhone(rewrite: (request: any) => void = () => undefi
 async function uploadNote(h: Harness, phoneRoot: string) {
   const before = (await request('GET', `/api/v1/vaults/${vaultId}/main`)).current_main;
   await writeFile(join(phoneRoot, 'phone note.md'), 'written on the phone\n');
-  await h.plugin.runExclusiveAction(() => h.core.syncOnce());
+  await runOnceLeaseIsFree(h, () => h.core.syncOnce());
   const state = await h.core.readState();
   expect(state.last_error_code).toBeNull();
   const after = (await request('GET', `/api/v1/vaults/${vaultId}/main`)).current_main;
@@ -113,7 +113,7 @@ describe('Android request framing', () => {
   it('labels every POST so the Android stack never picks a content type', async () => {
     const { h, phoneRoot, implicitPosts } = await pairedAndroidPhone();
     await uploadNote(h, phoneRoot);
-    await h.plugin.runExclusiveAction(() => h.core.unpairCurrentDevice());
+    await runOnceLeaseIsFree(h, () => h.core.unpairCurrentDevice());
     expect(implicitPosts).toEqual([]);
   }, 60_000);
 

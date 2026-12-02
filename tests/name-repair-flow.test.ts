@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { ObtsPluginClient } from '../src/client/core.js';
 import { createObtsServer, type ObtsServer } from '../src/server/app.js';
-import { click, mobileHarness, waitUntil } from './helpers/mobileOnboardingHarness.js';
+import { click, mobileHarness, runOnceLeaseIsFree, waitUntil } from './helpers/mobileOnboardingHarness.js';
 
 const require = createRequire(import.meta.url);
 
@@ -52,19 +52,9 @@ async function listFiles(dir: string, prefix = ''): Promise<string[]> {
 
 // The plugin runs one attempt at a time behind a single lease: an explicit action is refused with
 // `sync_lease_blocked` while its own background attempt (startup, interval, stale-horizon settle)
-// holds it, and nothing orders those attempts against this test's. Retrying the refusal keeps the
-// assertions about what the attempt must do without depending on which attempt gets there first.
-async function runOnceLeaseIsFree(h: Harness, action: () => Promise<unknown>): Promise<unknown> {
-  const deadline = Date.now() + 30_000;
-  for (;;) {
-    try {
-      return await h.plugin.runExclusiveAction(action);
-    } catch (error) {
-      if ((error as { code?: string }).code !== 'sync_lease_blocked' || Date.now() > deadline) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-  }
-}
+// holds it, and nothing orders those attempts against this test's. `runOnceLeaseIsFree` waits for
+// the lease, so the cases below assert what the attempt must do without depending on which attempt
+// got there first.
 
 beforeEach(async () => {
   await mkdir('tmp/name-repair', { recursive: true });

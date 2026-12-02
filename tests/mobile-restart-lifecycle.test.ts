@@ -29,8 +29,8 @@ function gate() {
 function close(owner: MobileRestartLifecycle, remove = async () => {}, drainMs = 1000) {
   return owner.close({ stop() {}, finish: async () => {}, remove, drainMs });
 }
-async function launch(owner: MobileRestartLifecycle, mode: string, timeoutMs = 2000) {
-  const result = owner.child(script, [mode], { timeoutMs });
+async function launch(owner: MobileRestartLifecycle, mode: string, stallMs = 2000) {
+  const result = owner.child(script, [mode], { stallMs });
   void result.catch(() => {});
   const child = [...owner.children.keys()][0]!;
   await within(new Promise<void>(resolve => child.stdout!.once('data', () => resolve())), 1500, 'Synthetic child ready');
@@ -168,6 +168,24 @@ describe('mobile restart test lifecycle', () => {
     child.once('close', () => { closed = true; });
     await expect(result).rejects.toThrow('boundary/exit timeout');
     expect(closed).toBe(true);
+    expect(child.signalCode).toBe('SIGKILL');
+    expect(owner.children.size).toBe(0);
+  });
+
+  it('keeps a child that is still reporting progress past a wall-clock budget', async () => {
+    const owner = scope();
+    const { child, result } = await launch(owner, 'progress', 400);
+    child.send('go');
+    expect(await result).toMatchObject({ message: { complete: true }, code: 0 });
+    expect(child.signalCode).toBeNull();
+    expect(owner.children.size).toBe(0);
+  });
+
+  it('still kills a child that reports progress and then goes silent', async () => {
+    const owner = scope();
+    const { child, result } = await launch(owner, 'progress-then-stall', 400);
+    child.send('go');
+    await expect(result).rejects.toThrow('no progress for 400ms (last: tick 3)');
     expect(child.signalCode).toBe('SIGKILL');
     expect(owner.children.size).toBe(0);
   });
