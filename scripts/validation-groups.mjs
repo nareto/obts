@@ -17,6 +17,7 @@ export const fastTests = [
   'tests/name-portability.test.ts',
   'tests/link-rewrite-parity.test.ts',
   'tests/bridge-batch-queue.test.ts',
+  'tests/commit-provenance.test.ts',
   'tests/uid-format.test.ts',
   'tests/uid-assign-predicate.test.ts',
   'tests/git-ancestry.test.ts'
