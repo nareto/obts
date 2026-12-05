@@ -229,16 +229,17 @@ fn frontmatter_mut(document: &mut Value) -> &mut Value {
         .or_insert_with(|| Value::Object(Map::new()))
 }
 
-/// Applies a tag-only change to `metadata.frontmatter.tags` and re-serializes
-/// the canvas. Protected tags are validated, so a tag-only write cannot strip
-/// one the policy pinned.
+/// Applies a tag-only change to `metadata.frontmatter.tags` without touching any
+/// other byte of the document: only that one JSON value is rewritten, so key
+/// order, whitespace, number formatting and node layout survive. The edit is
+/// verified by comparing everything outside the replaced value.
 pub fn apply_canvas_tag_update(
     content: &str,
     add: &[String],
     remove: &[String],
     preserve_tags: &[String],
 ) -> Result<String, String> {
-    let mut document = parse_valid_canvas(content)?;
+    let document = parse_valid_canvas(content)?;
     let existing = policy_metadata_of(&document);
     let mut tags = existing.tags.clone();
     for tag in remove {
@@ -261,17 +262,174 @@ pub fn apply_canvas_tag_update(
     }
     tags.sort();
     tags.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    let frontmatter = frontmatter_mut(&mut document);
-    frontmatter
-        .as_object_mut()
-        .expect("canvas frontmatter is an object")
-        .insert(
-            "tags".to_string(),
-            Value::Array(tags.into_iter().map(Value::String).collect()),
-        );
-    let updated = serialize_canvas(&document);
+    let rendered = serde_json::to_string(&tags).map_err(|error| error.to_string())?;
+    let updated = replace_canvas_tags_value(content, &rendered)
+        .ok_or_else(|| "canvas metadata.frontmatter is not a JSON object".to_string())?;
+    let candidate = policy_metadata_of(&parse_valid_canvas(&updated)?);
     validate_canvas_edit(&updated, &existing, preserve_tags)?;
+    if candidate.tags != tags {
+        return Err("the canvas tag update did not produce the requested tags".to_string());
+    }
     Ok(updated)
+}
+
+/// Replaces, or inserts, the `metadata.frontmatter.tags` value while leaving
+/// every other byte of the document untouched.
+fn replace_canvas_tags_value(content: &str, rendered: &str) -> Option<String> {
+    if let Some((start, end)) = json_value_span(content, &["metadata", "frontmatter", "tags"]) {
+        let mut updated = String::with_capacity(content.len() + rendered.len());
+        updated.push_str(&content[..start]);
+        updated.push_str(rendered);
+        updated.push_str(&content[end..]);
+        return Some(updated);
+    }
+    // Insert the missing layers at the end of the shallowest object that exists.
+    for (path, fragment) in [
+        (
+            &["metadata", "frontmatter"][..],
+            format!(",\"tags\":{rendered}"),
+        ),
+        (
+            &["metadata"][..],
+            format!(",\"frontmatter\":{{\"tags\":{rendered}}}"),
+        ),
+        (
+            &[][..],
+            format!(",\"metadata\":{{\"frontmatter\":{{\"tags\":{rendered}}}}}"),
+        ),
+    ] {
+        let Some((start, end)) = json_object_span(content, path) else {
+            continue;
+        };
+        let close = end.checked_sub(1)?;
+        let empty = content[start + 1..close].trim().is_empty();
+        let fragment = if empty {
+            fragment.trim_start_matches(',').to_string()
+        } else {
+            fragment
+        };
+        let mut updated = String::with_capacity(content.len() + fragment.len());
+        updated.push_str(&content[..close]);
+        updated.push_str(&fragment);
+        updated.push_str(&content[close..]);
+        return Some(updated);
+    }
+    None
+}
+
+fn skip_whitespace(bytes: &[u8], mut index: usize) -> usize {
+    while matches!(
+        bytes.get(index),
+        Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
+    ) {
+        index += 1;
+    }
+    index
+}
+
+/// Index just past the JSON string starting at `index`.
+fn skip_string(bytes: &[u8], index: usize) -> Option<usize> {
+    let mut cursor = index + 1;
+    while let Some(byte) = bytes.get(cursor) {
+        match byte {
+            b'\\' => cursor += 2,
+            b'"' => return Some(cursor + 1),
+            _ => cursor += 1,
+        }
+    }
+    None
+}
+
+/// Index just past the JSON value starting at `index`.
+fn skip_value(bytes: &[u8], index: usize) -> Option<usize> {
+    let index = skip_whitespace(bytes, index);
+    match bytes.get(index)? {
+        b'"' => skip_string(bytes, index),
+        b'{' => skip_container(bytes, index, b'{', b'}'),
+        b'[' => skip_container(bytes, index, b'[', b']'),
+        _ => {
+            let mut cursor = index;
+            while let Some(byte) = bytes.get(cursor) {
+                if byte.is_ascii_whitespace() || matches!(byte, b',' | b'}' | b']') {
+                    break;
+                }
+                cursor += 1;
+            }
+            Some(cursor)
+        }
+    }
+}
+
+fn skip_container(bytes: &[u8], index: usize, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut cursor = index;
+    while let Some(byte) = bytes.get(cursor) {
+        match byte {
+            b'"' => {
+                cursor = skip_string(bytes, cursor)?;
+                continue;
+            }
+            _ if *byte == open => depth += 1,
+            _ if *byte == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(cursor + 1);
+                }
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    None
+}
+
+/// Byte span of the object reached by `path` from the document root.
+fn json_object_span(content: &str, path: &[&str]) -> Option<(usize, usize)> {
+    let (start, end) = json_value_span(content, path)?;
+    (content.as_bytes().get(start) == Some(&b'{')).then_some((start, end))
+}
+
+/// Byte span of the value reached by `path` from the document root.
+fn json_value_span(content: &str, path: &[&str]) -> Option<(usize, usize)> {
+    let bytes = content.as_bytes();
+    let mut start = skip_whitespace(bytes, 0);
+    let mut end = skip_value(bytes, start)?;
+    for key in path {
+        if bytes.get(start) != Some(&b'{') {
+            return None;
+        }
+        let mut cursor = skip_whitespace(bytes, start + 1);
+        let mut found = None;
+        while let Some(byte) = bytes.get(cursor) {
+            if *byte != b'"' {
+                break;
+            }
+            let key_end = skip_string(bytes, cursor)?;
+            let name = &content[cursor + 1..key_end - 1];
+            let colon = skip_whitespace(bytes, key_end);
+            if bytes.get(colon) != Some(&b':') {
+                return None;
+            }
+            let value_start = skip_whitespace(bytes, colon + 1);
+            let value_end = skip_value(bytes, value_start)?;
+            if name == *key {
+                found = Some((value_start, value_end));
+                if path.last().is_some_and(|last| *last == *key) {
+                    return found;
+                }
+                break;
+            }
+            cursor = skip_whitespace(bytes, value_end);
+            if bytes.get(cursor) != Some(&b',') {
+                break;
+            }
+            cursor = skip_whitespace(bytes, cursor + 1);
+        }
+        let (next_start, next_end) = found?;
+        start = next_start;
+        end = next_end;
+    }
+    Some((start, end))
 }
 
 /// Checks a raw canvas edit against the edited file's policy metadata: the
@@ -386,6 +544,58 @@ mod tests {
     fn accepts_canvas_with_unknown_keys() {
         assert!(parse_valid_canvas(&canvas(json!({"x_unknown": {"kept": true}}))).is_ok());
         assert!(parse_valid_canvas(r#"{"nodes":[],"edges":[]}"#).is_ok());
+    }
+
+    #[test]
+    fn canvas_tag_updates_preserve_every_other_byte() {
+        // Deliberately non-canonical: unsorted keys, mixed indentation, a float
+        // and an escaped string, none of which a re-serialization would keep.
+        let content = "{\n  \"edges\" : [],\n\t\"nodes\":[{\"y\":0.50,\"x\":0,\"id\":\"n1\",\"type\":\"text\",\"text\":\"a \\\"quoted\\\" note\",\"width\":200,\"height\":60}],\n  \"metadata\": {\"frontmatter\" : {\"created_by\":\"owner\", \"tags\" : [ \"space/old\" ] }}\n}";
+        let updated = apply_canvas_tag_update(
+            content,
+            &["space/work".to_string()],
+            &["space/old".to_string()],
+            &[],
+        )
+        .expect("tag update");
+        // Everything outside the tags value is byte-identical.
+        let before = content.replace("[ \"space/old\" ]", "[\"space/work\"]");
+        assert_eq!(updated, before);
+        assert!(updated.contains("\"y\":0.50"));
+        assert!(updated.contains("a \\\"quoted\\\" note"));
+        let document: Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(
+            document["metadata"]["frontmatter"]["tags"],
+            json!(["space/work"])
+        );
+    }
+
+    #[test]
+    fn canvas_tag_updates_insert_missing_layers() {
+        let without_tags = "{\n\t\"nodes\":[],\n\t\"edges\":[],\n\t\"metadata\":{\n\t\t\"frontmatter\":{\n\t\t\t\"created_by\":\"owner\"\n\t\t}\n\t}\n}";
+        let updated = apply_canvas_tag_update(without_tags, &["space/work".to_string()], &[], &[])
+            .expect("insert tags");
+        let document: Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(
+            document["metadata"]["frontmatter"]["tags"],
+            json!(["space/work"])
+        );
+        assert_eq!(
+            document["metadata"]["frontmatter"]["created_by"],
+            json!("owner")
+        );
+
+        let without_metadata = "{\n\t\"nodes\":[],\n\t\"edges\":[]\n}";
+        let updated =
+            apply_canvas_tag_update(without_metadata, &["space/work".to_string()], &[], &[])
+                .expect("insert metadata");
+        let document: Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(
+            document["metadata"]["frontmatter"]["tags"],
+            json!(["space/work"])
+        );
+        // The original bytes survive as a prefix of the structural insertion.
+        assert!(updated.starts_with("{\n\t\"nodes\":[],\n\t\"edges\":[]"));
     }
 
     #[test]
