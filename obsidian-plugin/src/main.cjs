@@ -715,7 +715,11 @@ module.exports = class ObtsPlugin extends Plugin {
       }
       return outcome;
     }, true, "Adding uids");
-    if (!result) return;
+    if (!result) {
+      // runUserAction refuses silently when another operation holds the lease.
+      if (this.isSyncInProgress()) new Notice(`obts: ${this.syncBlockedMessage()}`, 15000);
+      return;
+    }
     if (result.stopped === "up_to_date") {
       new Notice("obts: every note and canvas already has a uid.");
       return;
@@ -774,16 +778,22 @@ module.exports = class ObtsPlugin extends Plugin {
       const target = plan.targets[index];
       if (this.unloaded) break;
       const kind = uidFileKind(target.path);
+      let changed = false;
       try {
         await this.writeVaultFile(target.file, (data) => {
           const present = kind === "md" ? markdownUid(data) : canvasUid(data);
           if (present && !target.replace) return data;
+          changed = true;
           return kind === "md"
             ? withMarkdownUid(data, newUid(), { replace: target.replace })
             : withCanvasUid(data, newUid(), { replace: target.replace });
         });
-        outcome.written += 1;
-        if (target.replace) outcome.reassigned += 1;
+        // A file that already gained a uid between the plan and the write is
+        // not a write this run made, and must not be counted or synced for.
+        if (changed) {
+          outcome.written += 1;
+          if (target.replace) outcome.reassigned += 1;
+        }
       } catch {
         outcome.failed += 1;
       }
@@ -839,14 +849,23 @@ module.exports = class ObtsPlugin extends Plugin {
 
   async obtsReferenceFor(file, kind, context) {
     const content = await this.app.vault.read(file);
+    const editorValue = kind === "md" ? this.openEditorValue(file.path) : null;
     let uid = kind === "md" ? markdownUid(content) : canvasUid(content);
     if (!isUid(uid)) {
-      const assigned = newUid();
-      uid = assigned;
-      await this.writeVaultFile(file, (data) => (
-        kind === "md" ? withMarkdownUid(data, assigned) : withCanvasUid(data, assigned)
-      ));
-      new Notice(`obts: added a uid to ${file.path}.`, 8000);
+      if (typeof editorValue === "string" && editorValue !== content) {
+        // The editor holds the note the owner is writing. A uid written to disk
+        // now disappears at its next save, and the copied link with it, so the
+        // reference names the path instead: that is what the path form is for.
+        new Notice(`obts: ${file.path} has unsaved changes, so this reference names its path. Save it, or run "Add missing uids", to make it a uid reference.`, 10000);
+        uid = null;
+      } else {
+        const assigned = newUid();
+        uid = assigned;
+        await this.writeVaultFile(file, (data) => (
+          kind === "md" ? withMarkdownUid(data, assigned) : withCanvasUid(data, assigned)
+        ));
+        new Notice(`obts: added a uid to ${file.path}.`, 8000);
+      }
     }
     const lines = kind === "md" ? this.selectionLinesFor(context) : null;
     const nodes = kind === "canvas" ? this.canvasSelectionFor(context.view || this.activeLeafView()) : null;
@@ -854,7 +873,9 @@ module.exports = class ObtsPlugin extends Plugin {
       uid,
       lines,
       nodes,
-      link: buildObtsReference({ uid, lines: lines || undefined, nodes: nodes && nodes.length > 0 ? nodes : undefined })
+      // The builder prefers the uid and falls back to the path, which is how a
+      // note whose buffer is ahead of the disk still gets a usable link.
+      link: buildObtsReference({ uid, path: file.path, lines: lines || undefined, nodes: nodes && nodes.length > 0 ? nodes : undefined })
     };
   }
 
@@ -916,17 +937,15 @@ module.exports = class ObtsPlugin extends Plugin {
     if (reference.nodes) await this.selectReferenceNodes(leaf, reference.nodes);
   }
 
+  // A `path` reference names one vault path, exactly as the bridge resolves it.
+  // Falling back to Obsidian's link resolution would open a different file than
+  // the reference names, and the handler only ever opens notes and canvases.
   vaultFileByPath(filePath) {
-    if (typeof filePath !== "string" || !filePath) return null;
+    if (typeof filePath !== "string" || !filePath.trim()) return null;
     const vault = this.app.vault;
-    const direct = typeof vault.getAbstractFileByPath === "function" ? vault.getAbstractFileByPath(filePath) : null;
-    if (direct && !Array.isArray(direct.children)) return direct;
-    const cache = this.app.metadataCache;
-    if (cache && typeof cache.getFirstLinkpathDest === "function") {
-      const resolved = cache.getFirstLinkpathDest(filePath, "");
-      if (resolved) return resolved;
-    }
-    return null;
+    const file = typeof vault.getAbstractFileByPath === "function" ? vault.getAbstractFileByPath(filePath) : null;
+    if (!file || typeof file.path !== "string" || Array.isArray(file.children)) return null;
+    return uidFileKind(file.path) ? file : null;
   }
 
   async resolveUidTarget(uid) {

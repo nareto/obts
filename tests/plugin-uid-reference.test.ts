@@ -28,6 +28,8 @@ async function fixture(options: { leafViewFor?: (path: string) => any } = {}) {
   roots.push(root);
   await mkdir(join(root, 'Notes'), { recursive: true });
   await mkdir(join(root, 'Boards'), { recursive: true });
+  await mkdir(join(root, 'assets'), { recursive: true });
+  await writeFile(join(root, 'assets', 'diagram.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   await writeFile(join(root, 'Notes', 'Plan.md'), NOTE);
   await writeFile(join(root, 'Notes', 'Addressed.md'), `---\nuid: ${UID}\n---\nbody\n`);
   await writeFile(join(root, 'Boards', 'Board.canvas'), JSON.stringify({
@@ -68,6 +70,28 @@ describe('copy obts reference', () => {
     const content = await readFile(join(root, 'Notes', 'Plan.md'), 'utf8');
     expect(content).toContain(`uid: ${link.split('uid=')[1]}`);
     expect(content.endsWith('line four\n')).toBe(true);
+  });
+
+  it('copies a path reference instead of writing a uid behind an unsaved buffer', async () => {
+    const { root, harness } = await fixture();
+    const unsaved = `${NOTE}unsaved line\n`;
+    harness.setActiveFile({ path: 'Notes/Plan.md' });
+    harness.setMarkdownLeaves([{ view: { file: { path: 'Notes/Plan.md' }, editor: { getValue: () => unsaved } } }]);
+    await harness.runCommand('obts-copy-reference');
+    expect(harness.clips).toEqual(['obsidian://obts?path=Notes%2FPlan.md']);
+    // Nothing was written: the editor's next save would have dropped the uid,
+    // and the copied link with it.
+    expect(await readFile(join(root, 'Notes', 'Plan.md'), 'utf8')).toBe(NOTE);
+    expect(harness.notices.some((notice) => notice.includes('has unsaved changes'))).toBe(true);
+  });
+
+  it('assigns the uid when the open editor holds exactly what the disk holds', async () => {
+    const { root, harness } = await fixture();
+    harness.setActiveFile({ path: 'Notes/Plan.md' });
+    harness.setMarkdownLeaves([{ view: { file: { path: 'Notes/Plan.md' }, editor: { getValue: () => NOTE } } }]);
+    await harness.runCommand('obts-copy-reference');
+    expect(harness.clips[0]).toMatch(/^obsidian:\/\/obts\?uid=[0-9A-HJKMNP-TV-Z]{26}$/u);
+    expect(await readFile(join(root, 'Notes', 'Plan.md'), 'utf8')).toContain('uid: ');
   });
 
   it('adds the selected lines from the editor menu', async () => {
@@ -162,6 +186,22 @@ describe('obsidian://obts handler', () => {
     const { harness } = await fixture();
     await harness.protocolHandlers.get('obts')!({ path: 'Notes/Plan.md' });
     expect(harness.openedFiles).toEqual(['Notes/Plan.md']);
+  });
+
+  it('resolves a path literally instead of through Obsidian link resolution', async () => {
+    const { harness } = await fixture();
+    // A link-style path names no file at the vault root, and the handler does
+    // not guess a match in a subfolder the way Obsidian's link resolution would.
+    await harness.protocolHandlers.get('obts')!({ path: 'Plan' });
+    expect(harness.openedFiles).toEqual([]);
+    expect(harness.notices.at(-1)).toBe('obts: no note or canvas is at Plan in this vault.');
+  });
+
+  it('refuses a path reference to a file that is not a note or a canvas', async () => {
+    const { harness } = await fixture();
+    await harness.protocolHandlers.get('obts')!({ path: 'assets/diagram.png' });
+    expect(harness.openedFiles).toEqual([]);
+    expect(harness.notices.at(-1)).toBe('obts: no note or canvas is at assets/diagram.png in this vault.');
   });
 
   it('refuses a uid that this vault does not have', async () => {

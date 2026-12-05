@@ -227,6 +227,34 @@ describe('add missing uids', () => {
     expect((await core.readState()).local_head).toBe(queued);
   });
 
+  it('says why it stopped when another operation owns the vault', async () => {
+    const { harness, plugin } = await fixture();
+    // The guard at the top of the command runs first; the lease is taken by
+    // another operation before the pass can start.
+    const realIsSyncInProgress = plugin.isSyncInProgress.bind(plugin);
+    let calls = 0;
+    plugin.isSyncInProgress = () => {
+      calls += 1;
+      return calls > 1 ? true : realIsSyncInProgress();
+    };
+    await harness.runCommand('obts-add-missing-uids');
+    plugin.isSyncInProgress = realIsSyncInProgress;
+    expect(harness.modals).toEqual([]);
+    expect(harness.notices.at(-1)).toBe(`obts: ${plugin.syncBlockedMessage()}`);
+  });
+
+  it('counts only the files it actually wrote', async () => {
+    const { vaultDir, harness, plugin } = await fixture();
+    // A file that gained its uid between the plan and the write is not a write
+    // this pass made, so it must not be counted (or synced for).
+    await writeFile(join(vaultDir, 'Notes', 'Addressed.md'), note('Addressed', `uid: ${EXISTING_UID}\ncreated: 2026-11-30T08:00:00+00:00\n`));
+    await harness.refreshFiles();
+    const file = harness.fileFor('Notes/Addressed.md');
+    const outcome = await plugin.applyUidAssignment({ targets: [{ file, path: 'Notes/Addressed.md', replace: false }] });
+    expect(outcome).toMatchObject({ written: 0, reassigned: 0, failed: 0 });
+    expect(await presentUid(join(vaultDir, 'Notes', 'Addressed.md'))).toBe(EXISTING_UID);
+  });
+
   it('writes nothing when the dialog is cancelled', async () => {
     const { vaultDir, harness, core } = await fixture();
     const head = (await core.readState()).local_head;
