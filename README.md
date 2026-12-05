@@ -183,6 +183,7 @@ A visible `.git` path is not silently excluded: it blocks synchronization with a
 - [Phase 3 operations](docs/phase3-operations.md) — history, restore, diagnostics, integrity, and maintenance
 - [Persistent state and backup](docs/persistent-state.md) — authoritative state and consistency requirements
 - [OBTS Bridge](docs/obts-bridge.md) — headless client, scoped REST/MCP, indexing, and agent access
+- [OBTS references](docs/obts-references.md) — uids and the `obsidian://obts` link grammar shared by the plugin and the Bridge
 - [Architecture authority](architecture/README.md) — source-of-truth map for behavior, safety, structure, and decisions
 - [Architecture overview](architecture/docs/01-overview.md) — current system boundaries, state ownership, and Git model
 - [OpenAPI contract](openapi/openapi.yaml) — executable HTTP shape, schema, and error contract

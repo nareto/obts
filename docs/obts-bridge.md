@@ -146,6 +146,32 @@ Bridge writes Markdown, Bases and JSON Canvas (`file_type: canvas`) files. Canva
 
 Containers do not automatically inherit the host timezone. Configure the runtime with a named timezone and zoneinfo data (for example `TZ=Europe/Rome`), or mount the host's `/etc/localtime` read-only. Named zones supply daylight-saving transitions rather than a fixed offset. Recreate the container after changing a host timezone bind mount so it picks up the new file.
 
+## References and uids
+
+Every note and canvas the Bridge creates gets a stable ULID `uid` (Markdown `uid` frontmatter, canvas `metadata.frontmatter.uid`), a caller-supplied uid is kept, and every note and vault-file read returns the uid the file carries. Bases files carry none.
+
+Every surface that takes a file id — `get_vault_file`, `get_neighbors`, `edit_vault_file`, the `obts-bridge://files/{id}` resource, and the REST note, neighbor, backlink, vault-file and context-seed surfaces — accepts a vault-relative path, a bare 26-character uid, or an `obsidian://obts?uid=…|path=…&lines=…|nodes=…` reference. A uid resolves through the caller's policy before the normal admission path, so an unreadable target is `404` exactly like an unreadable path, and several readable targets are a `409` naming only the readable candidates. See [OBTS references](obts-references.md) for the grammar and the full error list.
+
+A read through a reference that carries `lines` or `nodes` returns a `selection` block and omits `content` unless `include_content` is set; `revision` stays the whole-file revision. A selection cannot be edited. Line numbers count body lines, as Obsidian's editor does, and an over-long range is clamped and reported as `truncated`.
+
+## Image attachments
+
+`png`, `jpg`, `jpeg`, `gif` and `webp` attachments are readable through the same id surfaces (`svg` is not an image type here). REST returns the bytes with their `Content-Type` and an `ETag` (`304` on a matching `If-None-Match`); MCP returns an `image` content block after the metadata text block. `include_images` on a note or canvas read also returns the images the file displays — canvas image file nodes, and `![[image.png]]`, `![](image.png)` and image wikilinks in a note — resolved the way Obsidian resolves them. `nodes=` scopes both the selection and the images to the selected nodes.
+
+Images are never projected or indexed, are hashed per read in their own revision domain, and are never writable through the Bridge. Their policy is path policy (no frontmatter, no tags), plus one derived check: an image embedded or linked by a note or canvas this context cannot read is unreadable even when its own path is allowed. That check reads a rebuildable attachment index and fails closed, and its denial is the ordinary `404`.
+
+```yaml
+images:
+  enabled: true
+  max_long_side: 1568          # px, the side a downscaled image is fitted to
+  max_bytes: 1572864           # per returned image after downscaling (1.5 MiB)
+  max_source_bytes: 33554432   # refuse to decode a larger original (32 MiB)
+  max_per_call: 12             # images per read
+  types: [png, jpg, jpeg, gif, webp]
+```
+
+A downscaled image reports `downscaled`; a byte budget that survives the resize attempts reports `byte_cap_exceeded`; an animated GIF serves its first frame and reports `animated_truncated`. Reaching the per-call cap sets `images_truncated` and counts `images_omitted`; images the context may not read are omitted and counted in `images_denied`.
+
 ## Batches
 
 `apply_vault_changes` (REST `POST /api/v1/vault-changes`, MCP `apply_vault_changes`) applies many non-content changes in one call:
