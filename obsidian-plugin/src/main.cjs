@@ -16,6 +16,7 @@ const { createByteBudget, runBoundedWork } = require("./work-pool.cjs");
 const { blobSizeFromGit } = require("./blob-size-reader.cjs");
 const { createRootIgnorePolicy, MAX_ROOT_IGNORE_BYTES } = require("../../src/shared/rootIgnore.cjs");
 const { findUnportablePaths, isRestrictedNamePlatform, segmentHasReservedCharacters } = require("../../src/shared/namePortability.cjs");
+const { canvasUid, markdownUid, newUid, uidAssignmentDecision, uidFileKind, withCanvasUid, withMarkdownUid } = require("./uid.cjs");
 
 const API_VERSION = obtsRuntime.obtsApiVersion || "__OBTS_API_VERSION__";
 const PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "__OBTS_PLUGIN_VERSION__";
@@ -142,6 +143,16 @@ const SETUP_SNAPSHOT_RETRY_MS = 250;
 const APPLY_TAIL_SCAN_ATTEMPTS = 3;
 const RETIRED_OPERATION_GRACE_MS = 1500;
 const REF_LOCK_STALE_MS = 30 * 1000;
+// A new note reaches the disk in several steps (creation, then the first save),
+// so the automatic uid pass waits out the burst before it writes anything.
+const UID_ASSIGN_DEBOUNCE_MS = 1000;
+const UID_ASSIGN_DEFERRAL_MS = 2000;
+// A file open in an editor with unsaved text is retried a few times and then
+// left to its next save, so a long editing session is not a write loop.
+const UID_ASSIGN_MAX_DEFERRALS = 5;
+// Applied paths are remembered for the session: desktop watcher events for them
+// can land after the apply released the vault.
+const RECENTLY_APPLIED_MAX_PATHS = 20000;
 const PLUGIN_UPDATE_URL = "obsidian://brat?plugin=nareto%2Fobts";
 const DIAGNOSTIC_CONSENT_VERSION = 2;
 const TROUBLESHOOTING_DEDUP_MS = 15 * 60 * 1000;
@@ -200,6 +211,12 @@ module.exports = class ObtsPlugin extends Plugin {
     this.sessionAttemptBaselineAt = Date.now();
     this.lastCheckingProgressAt = 0;
     this.isApplying = false;
+    // obts#80: files this session applied from the server, so the automatic uid
+    // pass never rewrites them mid-apply or right after it.
+    this.recentlyAppliedPaths = new Set();
+    this.pendingUidPaths = new Set();
+    this.uidAssignmentTimer = null;
+    this.uidDeferrals = new Map();
     this.pluginCompatibilityNoticeKey = null;
     this.pluginUpdateUrl = PLUGIN_UPDATE_URL;
     this.unloaded = false;
@@ -440,8 +457,12 @@ module.exports = class ObtsPlugin extends Plugin {
     this.registerEvent(this.app.vault.on("create", (file) => {
       this.queueSyncFromWatcher(file && file.path);
       this.guardPortableName(file, null);
+      this.scheduleUidAssignment(file);
     }));
-    this.registerEvent(this.app.vault.on("modify", (file) => this.queueSyncFromWatcher(file && file.path)));
+    this.registerEvent(this.app.vault.on("modify", (file) => {
+      this.queueSyncFromWatcher(file && file.path);
+      this.scheduleUidAssignment(file);
+    }));
     this.registerEvent(this.app.vault.on("delete", (file) => this.queueSyncFromWatcher(file && file.path)));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
       queueRenameWatcherEvent(this, file, oldPath);
@@ -483,6 +504,140 @@ module.exports = class ObtsPlugin extends Plugin {
     new Notice(`"${decision.path}" cannot be stored on your ${platforms} device (${unportableReasonText(decision.reasons)}). Rename it, or repair names from the obts dashboard.`, 10000);
   }
 
+  /**
+   * obts#80: a note or canvas gets its uid from the plugin, not only from the
+   * bridge, so a note written here can be referenced before it is ever synced.
+   * The pass is deferred and coalesced because a create arrives before the first
+   * save, and it never touches a file the plugin is applying or one whose editor
+   * buffer is ahead of the disk.
+   */
+  scheduleUidAssignment(file) {
+    if (this.unloaded || this.isApplying || !file || typeof file.path !== "string") return;
+    if (!uidFileKind(file.path) || !isSyncableVaultPath(file.path)) return;
+    if (this.recentlyAppliedPaths.has(file.path)) return;
+    this.pendingUidPaths.add(file.path);
+    this.restartUidAssignmentTimer(UID_ASSIGN_DEBOUNCE_MS);
+  }
+
+  restartUidAssignmentTimer(delay) {
+    if (this.uidAssignmentTimer !== null) window.clearTimeout(this.uidAssignmentTimer);
+    this.uidAssignmentTimer = window.setTimeout(() => {
+      this.uidAssignmentTimer = null;
+      void this.flushUidAssignments();
+    }, delay);
+  }
+
+  async flushUidAssignments() {
+    if (this.unloaded || this.isApplying || this.pendingUidPaths.size === 0) return;
+    const paths = [...this.pendingUidPaths];
+    this.pendingUidPaths.clear();
+    let policy;
+    try {
+      policy = (await this.client.readRootIgnorePolicy()).policy;
+    } catch {
+      // Without the root policy there is no proof a file is not excluded, so the
+      // next watcher event retries instead of guessing.
+      for (const filePath of paths) this.pendingUidPaths.add(filePath);
+      this.restartUidAssignmentTimer(UID_ASSIGN_DEFERRAL_MS);
+      return;
+    }
+    for (const filePath of paths) {
+      const file = this.uidCandidateFile(filePath);
+      if (!file) continue;
+      try {
+        await this.assignUidToFile(file, policy);
+      } catch {
+        // An unreadable or unwritable file keeps its state; its next save retries.
+      }
+    }
+  }
+
+  uidCandidateFile(filePath) {
+    const vault = this.app && this.app.vault;
+    if (!vault || typeof vault.getAbstractFileByPath !== "function") return null;
+    const file = vault.getAbstractFileByPath(filePath);
+    if (!file || typeof file.path !== "string" || Array.isArray(file.children)) return null;
+    return file;
+  }
+
+  openEditorValue(filePath) {
+    const workspace = this.app && this.app.workspace;
+    if (!workspace || typeof workspace.getLeavesOfType !== "function") return null;
+    for (const leaf of workspace.getLeavesOfType("markdown") || []) {
+      const view = leaf && leaf.view;
+      const editor = view && view.editor;
+      if (!view || !view.file || view.file.path !== filePath || !editor || typeof editor.getValue !== "function") continue;
+      return editor.getValue();
+    }
+    return null;
+  }
+
+  cachedUidFor(file) {
+    const cache = this.app && this.app.metadataCache;
+    if (!cache || typeof cache.getFileCache !== "function") return null;
+    const value = cache.getFileCache(file)?.frontmatter?.uid;
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  }
+
+  async assignUidToFile(file, policy) {
+    if (this.unloaded || this.isApplying || this.recentlyAppliedPaths.has(file.path)) return;
+    if (policy && policy.ignores(file.path)) return;
+    const kind = uidFileKind(file.path);
+    if (!kind) return;
+    const diskContent = await this.app.vault.read(file);
+    const decision = uidAssignmentDecision({
+      path: file.path,
+      isApplying: this.isApplying,
+      recentlyApplied: this.recentlyAppliedPaths.has(file.path),
+      cachedUid: kind === "md" ? this.cachedUidFor(file) : null,
+      diskContent,
+      editorValue: this.openEditorValue(file.path)
+    });
+    if (decision.action === "skip") return;
+    if (decision.action === "defer") {
+      this.deferUidAssignment(file.path);
+      return;
+    }
+    const withUid = (data) => {
+      if (kind === "md" ? markdownUid(data) : canvasUid(data)) return data;
+      return kind === "md" ? withMarkdownUid(data, newUid()) : withCanvasUid(data, newUid());
+    };
+    await this.writeVaultFile(file, withUid);
+    this.uidDeferrals.delete(file.path);
+  }
+
+  deferUidAssignment(filePath) {
+    const attempts = (this.uidDeferrals.get(filePath) || 0) + 1;
+    if (attempts > UID_ASSIGN_MAX_DEFERRALS) {
+      this.uidDeferrals.delete(filePath);
+      return;
+    }
+    this.uidDeferrals.set(filePath, attempts);
+    this.pendingUidPaths.add(filePath);
+    this.restartUidAssignmentTimer(UID_ASSIGN_DEFERRAL_MS);
+  }
+
+  // Obsidian's own write path: it keeps the metadata cache and open views
+  // coherent and takes the adapter gate, so an apply and this never interleave.
+  async writeVaultFile(file, transform) {
+    const vault = this.app.vault;
+    if (typeof vault.process === "function") return await vault.process(file, transform);
+    const data = await vault.read(file);
+    const next = transform(data);
+    if (next !== data) await vault.modify(file, next);
+    return next;
+  }
+
+  noteAppliedPaths(paths) {
+    for (const filePath of paths || []) {
+      if (typeof filePath !== "string" || !filePath) continue;
+      this.recentlyAppliedPaths.add(filePath);
+    }
+    while (this.recentlyAppliedPaths.size > RECENTLY_APPLIED_MAX_PATHS) {
+      this.recentlyAppliedPaths.delete(this.recentlyAppliedPaths.values().next().value);
+    }
+  }
+
   retirePathMutationGate() {
     const lease = operationRegistry().get(this.app.vault.adapter);
     if (operationLeaseOwner(lease) === this && lease && lease.owner) lease.retiring = true;
@@ -505,6 +660,12 @@ module.exports = class ObtsPlugin extends Plugin {
       this.queuedSyncTimer = null;
     }
     this.clearStaleSettleTimer();
+    if (this.uidAssignmentTimer !== null) {
+      window.clearTimeout(this.uidAssignmentTimer);
+      this.uidAssignmentTimer = null;
+    }
+    this.pendingUidPaths.clear();
+    this.uidDeferrals.clear();
     if (this.retiredOperationTimer !== null) {
       window.clearTimeout(this.retiredOperationTimer);
       this.retiredOperationTimer = null;
@@ -8622,6 +8783,7 @@ class ObtsObsidianClient {
     if (journal.journal_version >= 5 && !(await this.validateApplyJournalPolicy(journal, scope))) {
       throw new ObtsBlockedError("target_policy_changed", "The pinned target policy or retained local-only paths changed.");
     }
+    this.plugin.noteAppliedPaths?.(journal.affected_paths);
     const activePathMutations = [];
     const withPathMutationLock = async (filePath, operation) => {
       while (true) {

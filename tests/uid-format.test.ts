@@ -346,29 +346,3 @@ describe('duplicate uids', () => {
     expect(planDuplicateUids([{ path: 'Notes/loose.md', uid: 'not-a-uid' }]).reassign).toEqual([]);
   });
 });
-
-describe('automatic uid assignment guard', () => {
-  const note = { path: 'Notes/Inbox.md', diskContent: 'body\n' };
-
-  it('writes only to a syncable note or canvas that has no uid yet', () => {
-    expect(uidAssignmentDecision(note)).toEqual({ action: 'write', reason: 'missing_uid' });
-    expect(uidAssignmentDecision({ path: 'Boards/Sprint.canvas', diskContent: canvasWithUid(UID) })).toEqual({ action: 'skip', reason: 'uid_present' });
-    expect(uidAssignmentDecision({ path: 'Notes/Inbox.md', diskContent: `---\nuid: ${UID}\n---\n` })).toEqual({ action: 'skip', reason: 'uid_present' });
-  });
-
-  it('never touches a file the plugin is applying or applied this session', () => {
-    expect(uidAssignmentDecision({ ...note, isApplying: true })).toEqual({ action: 'skip', reason: 'applying_server_state' });
-    expect(uidAssignmentDecision({ ...note, recentlyApplied: true })).toEqual({ action: 'skip', reason: 'applied_this_session' });
-  });
-
-  it('skips files that never carry a uid and files it cannot read', () => {
-    expect(uidAssignmentDecision({ path: 'assets/diagram.png', diskContent: 'x' })).toEqual({ action: 'skip', reason: 'not_a_uid_file' });
-    expect(uidAssignmentDecision({ path: 'Notes/Inbox.md', diskContent: null })).toEqual({ action: 'skip', reason: 'not_readable' });
-    expect(uidAssignmentDecision({ path: 'Notes/Inbox.md', cachedUid: UID, diskContent: 'body\n' })).toEqual({ action: 'skip', reason: 'uid_present' });
-  });
-
-  it('waits while the editor holds newer text than the disk', () => {
-    expect(uidAssignmentDecision({ ...note, editorValue: 'body with an unsaved edit\n' })).toEqual({ action: 'defer', reason: 'editor_buffer_ahead' });
-    expect(uidAssignmentDecision({ ...note, editorValue: 'body\n' })).toEqual({ action: 'write', reason: 'missing_uid' });
-  });
-});

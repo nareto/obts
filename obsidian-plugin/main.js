@@ -23295,6 +23295,436 @@ var require_namePortability = __commonJS({
   }
 });
 
+// obsidian-plugin/src/uid.cjs
+var require_uid = __commonJS({
+  "obsidian-plugin/src/uid.cjs"(exports2, module2) {
+    "use strict";
+    var CROCKFORD_BASE32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    var UID_PATTERN = /^[0-9A-HJKMNP-TV-Z]{26}$/u;
+    var UID_TIME_MAX_MS = 2 ** 48 - 1;
+    var FRONTMATTER_DELIMITER = /^(?:---|\.\.\.)[ \t]*$/u;
+    var TOP_LEVEL_UID_KEY = /^uid[ \t]*:/mu;
+    var MAX_REFERENCE_NODES = 500;
+    var NODE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
+    var LINE_RANGE_PATTERN = /^(\d{1,7})(?:-(\d{1,7}))?$/u;
+    var BOM = "\uFEFF";
+    var ObtsReferenceError = class extends Error {
+      constructor(code, message) {
+        super(message);
+        this.name = "ObtsReferenceError";
+        this.code = code;
+      }
+    };
+    function newUid2(now = Date.now(), randomBytes = null) {
+      const random = randomBytes || secureRandomBytes(10);
+      if (!(random instanceof Uint8Array) || random.length !== 10) {
+        throw new TypeError("newUid expects 10 random bytes");
+      }
+      const time = Number.isSafeInteger(now) ? Math.max(0, Math.min(UID_TIME_MAX_MS, now)) : 0;
+      const bytes = new Uint8Array(16);
+      let remaining = time;
+      for (let index2 = 5; index2 >= 0; index2 -= 1) {
+        bytes[index2] = remaining % 256;
+        remaining = Math.floor(remaining / 256);
+      }
+      bytes.set(random, 6);
+      let uid = "";
+      let accumulator = 0;
+      let bits = 2;
+      for (const byte of bytes) {
+        accumulator = accumulator << 8 | byte;
+        bits += 8;
+        while (bits >= 5) {
+          bits -= 5;
+          uid += CROCKFORD_BASE32[accumulator >>> bits & 31];
+          accumulator &= (1 << bits) - 1;
+        }
+      }
+      return uid;
+    }
+    function secureRandomBytes(length) {
+      const crypto2 = globalThis.crypto;
+      if (!crypto2 || typeof crypto2.getRandomValues !== "function") {
+        throw new Error("This device provides no cryptographic random source, so obts cannot create a uid.");
+      }
+      return crypto2.getRandomValues(new Uint8Array(length));
+    }
+    function isUid(value) {
+      return typeof value === "string" && UID_PATTERN.test(value);
+    }
+    function uidFileKind2(filePath) {
+      if (typeof filePath !== "string") return null;
+      const lower2 = filePath.toLowerCase();
+      if (lower2.endsWith(".md")) return "md";
+      if (lower2.endsWith(".canvas")) return "canvas";
+      return null;
+    }
+    function frontmatterBlock(content) {
+      if (typeof content !== "string") return null;
+      const bom = content.startsWith(BOM) ? BOM : "";
+      const text = content.slice(bom.length);
+      const firstBreak = text.indexOf("\n");
+      if (firstBreak === -1 || !FRONTMATTER_DELIMITER.test(stripCarriageReturn(text.slice(0, firstBreak)))) return null;
+      const eol = text[firstBreak - 1] === "\r" ? "\r\n" : "\n";
+      const openEnd = firstBreak + 1;
+      let cursor = openEnd;
+      while (cursor <= text.length) {
+        const lineBreak = text.indexOf("\n", cursor);
+        const lineEnd = lineBreak === -1 ? text.length : lineBreak;
+        if (FRONTMATTER_DELIMITER.test(stripCarriageReturn(text.slice(cursor, lineEnd)))) {
+          return { bom, eol, openEnd, frontmatter: text.slice(openEnd, cursor), text };
+        }
+        if (lineBreak === -1) break;
+        cursor = lineBreak + 1;
+      }
+      return null;
+    }
+    function stripCarriageReturn(line) {
+      return line.endsWith("\r") ? line.slice(0, -1) : line;
+    }
+    function markdownUid2(content) {
+      const block = frontmatterBlock(content);
+      if (!block) return null;
+      const match = /^uid[ \t]*:[ \t]*(.*)$/mu.exec(block.frontmatter);
+      return match ? unquoteScalar(match[1]) : null;
+    }
+    function withMarkdownUid2(content, uid) {
+      if (!isUid(uid)) throw new ObtsReferenceError("invalid_uid", `"${uid}" is not a uid.`);
+      if (typeof content !== "string") throw new TypeError("withMarkdownUid expects note text");
+      const block = frontmatterBlock(content);
+      if (!block) {
+        const bom = content.startsWith(BOM) ? BOM : "";
+        const eol = content.includes("\r\n") ? "\r\n" : "\n";
+        return `${bom}---${eol}uid: ${uid}${eol}---${eol}${content.slice(bom.length)}`;
+      }
+      if (TOP_LEVEL_UID_KEY.test(block.frontmatter)) return content;
+      return `${block.bom}${block.text.slice(0, block.openEnd)}uid: ${uid}${block.eol}${block.text.slice(block.openEnd)}`;
+    }
+    function canvasFrontmatter(content) {
+      let document2;
+      try {
+        document2 = JSON.parse(content);
+      } catch {
+        return null;
+      }
+      if (!document2 || typeof document2 !== "object" || Array.isArray(document2)) return null;
+      const metadata = document2.metadata;
+      if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return null;
+      const frontmatter = metadata.frontmatter;
+      if (!frontmatter || typeof frontmatter !== "object" || Array.isArray(frontmatter)) return null;
+      return frontmatter;
+    }
+    function canvasUid2(content) {
+      const frontmatter = canvasFrontmatter(content);
+      if (!frontmatter) return null;
+      const value = frontmatter.uid;
+      return typeof value === "string" && value.trim() ? value.trim() : null;
+    }
+    function withCanvasUid2(content, uid) {
+      if (!isUid(uid)) throw new ObtsReferenceError("invalid_uid", `"${uid}" is not a uid.`);
+      let document2;
+      try {
+        document2 = JSON.parse(content);
+      } catch {
+        throw new ObtsReferenceError("invalid_canvas", "Canvas content is not valid JSON.");
+      }
+      if (!document2 || typeof document2 !== "object" || Array.isArray(document2)) {
+        throw new ObtsReferenceError("invalid_canvas", "Canvas content must be a JSON object.");
+      }
+      if (canvasUid2(content)) return content;
+      if (!document2.metadata || typeof document2.metadata !== "object" || Array.isArray(document2.metadata)) {
+        document2.metadata = {};
+      }
+      const metadata = document2.metadata;
+      if (!metadata.frontmatter || typeof metadata.frontmatter !== "object" || Array.isArray(metadata.frontmatter)) {
+        metadata.frontmatter = {};
+      }
+      metadata.frontmatter.uid = uid;
+      return serializeCanvas(document2);
+    }
+    function serializeCanvas(document2) {
+      const out = [];
+      writeCanvasValue(out, document2, 0);
+      return out.join("");
+    }
+    function writeCanvasValue(out, value, depth) {
+      const newline = (level) => {
+        out.push("\n");
+        for (let index2 = 0; index2 < level; index2 += 1) out.push("	");
+      };
+      if (isPlainObject(value)) {
+        const keys = Object.keys(value);
+        if (keys.length === 0) {
+          out.push("{}");
+          return;
+        }
+        out.push("{");
+        keys.sort(compareCodePoints);
+        keys.forEach((key, index2) => {
+          if (index2 > 0) out.push(",");
+          newline(depth + 1);
+          out.push(compactJson(key), ":");
+          writeCanvasValue(out, value[key], depth + 1);
+        });
+        newline(depth);
+        out.push("}");
+        return;
+      }
+      if (Array.isArray(value)) {
+        if (!value.some((item) => item !== null && typeof item === "object")) {
+          out.push(compactJson(value));
+          return;
+        }
+        out.push("[");
+        value.forEach((item, index2) => {
+          if (index2 > 0) out.push(",");
+          newline(depth + 1);
+          out.push(compactJson(item));
+        });
+        newline(depth);
+        out.push("]");
+        return;
+      }
+      out.push(compactJson(value));
+    }
+    function isPlainObject(value) {
+      return value !== null && typeof value === "object" && !Array.isArray(value);
+    }
+    function compactJson(value) {
+      if (value === null) return "null";
+      if (typeof value === "boolean") return value ? "true" : "false";
+      if (typeof value === "number") return formatJsonNumber(value);
+      if (typeof value === "string") return quoteJsonString(value);
+      if (Array.isArray(value)) return `[${value.map(compactJson).join(",")}]`;
+      if (isPlainObject(value)) {
+        return `{${Object.keys(value).sort(compareCodePoints).map((key) => `${quoteJsonString(key)}:${compactJson(value[key])}`).join(",")}}`;
+      }
+      throw new TypeError(`Canvas content holds a value JSON cannot represent: ${String(value)}`);
+    }
+    function quoteJsonString(value) {
+      let out = '"';
+      for (const character of value) {
+        const code = character.codePointAt(0);
+        if (character === '"') out += '\\"';
+        else if (character === "\\") out += "\\\\";
+        else if (character === "\b") out += "\\b";
+        else if (character === "\f") out += "\\f";
+        else if (character === "\n") out += "\\n";
+        else if (character === "\r") out += "\\r";
+        else if (character === "	") out += "\\t";
+        else if (code < 32) out += `\\u${code.toString(16).padStart(4, "0")}`;
+        else out += character;
+      }
+      return `${out}"`;
+    }
+    function formatJsonNumber(value) {
+      if (!Number.isFinite(value)) throw new TypeError("Canvas content holds a non-finite number.");
+      if (Object.is(value, -0)) return "-0.0";
+      if (Number.isInteger(value) && Math.abs(value) < 2 ** 53) return String(value);
+      const negative = value < 0;
+      const text = String(Math.abs(value));
+      const [mantissa, exponent] = text.split("e");
+      const [integerPart, fractionPart = ""] = mantissa.split(".");
+      const leadingStripped = (integerPart + fractionPart).replace(/^0+/u, "") || "0";
+      const digits = leadingStripped.replace(/0+$/u, "") || "0";
+      const scale = (exponent === void 0 ? 0 : Number(exponent)) - fractionPart.length + (leadingStripped.length - digits.length);
+      const kk = digits.length + scale;
+      let formatted;
+      if (kk > -5 && kk <= 16) {
+        if (kk <= 0) formatted = `0.${"0".repeat(-kk)}${digits}`;
+        else if (kk >= digits.length) formatted = `${digits}${"0".repeat(kk - digits.length)}`;
+        else formatted = `${digits.slice(0, kk)}.${digits.slice(kk)}`;
+      } else {
+        const fraction = digits.length > 1 ? `.${digits.slice(1)}` : "";
+        const power = kk - 1;
+        formatted = `${digits[0]}${fraction}e${power >= 0 ? "+" : ""}${power}`;
+      }
+      return negative ? `-${formatted}` : formatted;
+    }
+    function compareCodePoints(left, right) {
+      const a = Array.from(left);
+      const b = Array.from(right);
+      for (let index2 = 0; index2 < Math.min(a.length, b.length); index2 += 1) {
+        const diff = a[index2].codePointAt(0) - b[index2].codePointAt(0);
+        if (diff !== 0) return diff;
+      }
+      return a.length - b.length;
+    }
+    function unquoteScalar(raw) {
+      const value = (raw || "").trim();
+      if (value.length >= 2 && (value[0] === '"' || value[0] === "'") && value.endsWith(value[0])) {
+        return value.slice(1, -1);
+      }
+      return value;
+    }
+    function buildObtsReference(reference) {
+      const params = [];
+      if (isUid(reference.uid)) params.push(`uid=${encodeURIComponent(reference.uid)}`);
+      else if (typeof reference.path === "string" && reference.path.trim()) params.push(`path=${encodeURIComponent(reference.path)}`);
+      else throw new ObtsReferenceError("missing_target", "A reference needs a uid or a vault path.");
+      if (reference.lines) {
+        const { start, end } = reference.lines;
+        if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) {
+          throw new ObtsReferenceError("invalid_lines", `"${start}-${end}" is not a line range.`);
+        }
+        params.push(`lines=${start}-${end}`);
+      }
+      if (reference.nodes && reference.nodes.length > 0) {
+        validateNodeIds(reference.nodes);
+        params.push(`nodes=${reference.nodes.map((id) => encodeURIComponent(id)).join(",")}`);
+      }
+      if (typeof reference.vault === "string" && reference.vault.trim()) params.push(`vault=${encodeURIComponent(reference.vault)}`);
+      return `obsidian://obts?${params.join("&")}`;
+    }
+    function parseObtsReference(link) {
+      if (typeof link !== "string") throw new ObtsReferenceError("not_obts_reference", "A reference must be a string.");
+      const match = /^obsidian:\/\/([^/?#]+)(?:[?#](.*))?$/iu.exec(link.trim());
+      if (!match) throw new ObtsReferenceError("not_obts_reference", "Not an obsidian:// link.");
+      if (match[1].toLowerCase() !== "obts") throw new ObtsReferenceError("not_obts_reference", `obsidian://${match[1]} is not an obts reference.`);
+      const params = {};
+      for (const pair of (match[2] || "").split("&")) {
+        if (!pair) continue;
+        const separator = pair.indexOf("=");
+        const name = (separator === -1 ? pair : pair.slice(0, separator)).toLowerCase();
+        const raw = separator === -1 ? "" : pair.slice(separator + 1);
+        if (name in params) throw new ObtsReferenceError("duplicate_parameter", `"${name}" appears twice in the reference.`);
+        params[name] = raw;
+      }
+      return parseObtsParams(params, { decode: true });
+    }
+    function parseObtsParams(params, options = {}) {
+      const known = /* @__PURE__ */ new Set(["uid", "path", "lines", "nodes", "vault"]);
+      const decode = (raw) => {
+        if (!options.decode) return raw;
+        try {
+          return decodeURIComponent(raw);
+        } catch {
+          throw new ObtsReferenceError("invalid_encoding", "A reference parameter is not percent-encoded correctly.");
+        }
+      };
+      for (const name of Object.keys(params)) {
+        if (!known.has(name)) throw new ObtsReferenceError("unknown_parameter", `"${name}" is not a reference parameter.`);
+      }
+      const uid = typeof params.uid === "string" ? decode(params.uid).trim() : null;
+      const path2 = typeof params.path === "string" ? decode(params.path).trim() : null;
+      if (uid && path2) throw new ObtsReferenceError("ambiguous_target", "A reference names either a uid or a path, not both.");
+      if (!uid && !path2) throw new ObtsReferenceError("missing_target", "A reference needs a uid or a path.");
+      if (uid && !isUid(uid)) throw new ObtsReferenceError("invalid_uid", `"${uid}" is not a uid.`);
+      const lines = typeof params.lines === "string" ? parseLineRange(params.lines) : null;
+      const nodes = typeof params.nodes === "string" ? parseNodeIds(params.nodes, decode) : null;
+      if (lines && nodes) throw new ObtsReferenceError("conflicting_selection", "A reference selects lines or canvas nodes, not both.");
+      const vault = typeof params.vault === "string" ? decode(params.vault).trim() : null;
+      if (vault === "") throw new ObtsReferenceError("invalid_vault", "A reference's vault name cannot be empty.");
+      return { uid: uid || null, path: path2 || null, lines, nodes, vault };
+    }
+    function parseLineRange(raw) {
+      const match = LINE_RANGE_PATTERN.exec(raw.trim());
+      if (!match) throw new ObtsReferenceError("invalid_lines", `"${raw}" is not a line range.`);
+      const start = Number(match[1]);
+      const end = match[2] === void 0 ? start : Number(match[2]);
+      if (start < 1 || end < start) throw new ObtsReferenceError("invalid_lines", `"${raw}" is not a line range.`);
+      return { start, end };
+    }
+    function parseNodeIds(raw, decode) {
+      const ids = raw.replace(/%2c/giu, ",").split(",").map((id) => decode(id).trim()).filter(Boolean);
+      validateNodeIds(ids);
+      return ids;
+    }
+    function validateNodeIds(ids) {
+      if (!Array.isArray(ids) || ids.length === 0) throw new ObtsReferenceError("invalid_nodes", "A node selection needs at least one node id.");
+      if (ids.length > MAX_REFERENCE_NODES) throw new ObtsReferenceError("invalid_nodes", `A node selection holds at most ${MAX_REFERENCE_NODES} ids.`);
+      for (const id of ids) {
+        if (typeof id !== "string" || !NODE_ID_PATTERN.test(id)) throw new ObtsReferenceError("invalid_nodes", `"${id}" is not a canvas node id.`);
+      }
+    }
+    function selectionLines(from, to) {
+      if (!from || !to || !Number.isInteger(from.line) || !Number.isInteger(to.line)) return null;
+      const start = Math.min(from.line, to.line) + 1;
+      const end = Math.max(from.line, to.line) + 1;
+      return { start, end };
+    }
+    function readCanvasSelection(view) {
+      const canvas = view && view.canvas;
+      if (!canvas || typeof canvas !== "object") return null;
+      const selection = canvas.selection;
+      if (!(selection instanceof Set)) return null;
+      const ids = [];
+      for (const id of selection) {
+        if (typeof id !== "string") return null;
+        ids.push(id);
+      }
+      return ids;
+    }
+    function planDuplicateUids(entries) {
+      const groups = /* @__PURE__ */ new Map();
+      for (const entry of entries || []) {
+        if (!entry || typeof entry.path !== "string" || !isUid(entry.uid)) continue;
+        if (!groups.has(entry.uid)) groups.set(entry.uid, []);
+        groups.get(entry.uid).push(entry);
+      }
+      const keep = /* @__PURE__ */ new Map();
+      const reassign = [];
+      for (const [uid, group] of groups) {
+        const ordered = [...group].sort(compareDuplicateKeeper);
+        keep.set(uid, ordered[0].path);
+        for (const entry of ordered.slice(1)) reassign.push({ path: entry.path, uid });
+      }
+      return { keep, reassign };
+    }
+    function compareDuplicateKeeper(left, right) {
+      const createdDiff = orderKey(left.created) - orderKey(right.created);
+      if (createdDiff !== 0 && Number.isFinite(createdDiff)) return createdDiff;
+      const mtimeDiff = orderKey(left.mtime) - orderKey(right.mtime);
+      if (mtimeDiff !== 0 && Number.isFinite(mtimeDiff)) return mtimeDiff;
+      const lowerDiff = left.path.toLowerCase().localeCompare(right.path.toLowerCase());
+      if (lowerDiff !== 0) return lowerDiff;
+      return left.path < right.path ? -1 : left.path > right.path ? 1 : 0;
+    }
+    function orderKey(field) {
+      if (typeof field === "number" && Number.isFinite(field)) return field;
+      if (typeof field === "string" && field) {
+        const parsed = Date.parse(field);
+        if (Number.isFinite(parsed)) return parsed;
+      }
+      return Number.POSITIVE_INFINITY;
+    }
+    function uidAssignmentDecision2(input) {
+      const kind = uidFileKind2(input && input.path);
+      if (!kind) return { action: "skip", reason: "not_a_uid_file" };
+      if (input.isApplying) return { action: "skip", reason: "applying_server_state" };
+      if (input.recentlyApplied) return { action: "skip", reason: "applied_this_session" };
+      if (typeof input.diskContent !== "string") return { action: "skip", reason: "not_readable" };
+      if (input.cachedUid) return { action: "skip", reason: "uid_present" };
+      const present = kind === "md" ? markdownUid2(input.diskContent) : canvasUid2(input.diskContent);
+      if (present) return { action: "skip", reason: "uid_present" };
+      if (typeof input.editorValue === "string" && input.editorValue !== input.diskContent) {
+        return { action: "defer", reason: "editor_buffer_ahead" };
+      }
+      return { action: "write", reason: "missing_uid" };
+    }
+    module2.exports = {
+      ObtsReferenceError,
+      MAX_REFERENCE_NODES,
+      UID_PATTERN,
+      buildObtsReference,
+      canvasUid: canvasUid2,
+      isUid,
+      markdownUid: markdownUid2,
+      newUid: newUid2,
+      parseObtsParams,
+      parseObtsReference,
+      planDuplicateUids,
+      readCanvasSelection,
+      selectionLines,
+      serializeCanvas,
+      uidAssignmentDecision: uidAssignmentDecision2,
+      uidFileKind: uidFileKind2,
+      withCanvasUid: withCanvasUid2,
+      withMarkdownUid: withMarkdownUid2
+    };
+  }
+});
+
 // obsidian-plugin/src/main.js
 var obtsRuntime = globalThis.__OBTS_CLIENT_RUNTIME__ || require("obsidian");
 var { Plugin, PluginSettingTab, Setting, Notice, Modal, Platform, requestUrl, apiVersion } = obtsRuntime;
@@ -23314,6 +23744,7 @@ var { createByteBudget, runBoundedWork } = require_work_pool();
 var { blobSizeFromGit } = require_blob_size_reader();
 var { createRootIgnorePolicy, MAX_ROOT_IGNORE_BYTES } = require_rootIgnore();
 var { findUnportablePaths, isRestrictedNamePlatform, segmentHasReservedCharacters } = require_namePortability();
+var { canvasUid, markdownUid, newUid, uidAssignmentDecision, uidFileKind, withCanvasUid, withMarkdownUid } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
 var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.7.14";
 var SYNC_DEBOUNCE_MS = 1500;
@@ -23409,6 +23840,10 @@ var SETUP_SNAPSHOT_RETRY_MS = 250;
 var APPLY_TAIL_SCAN_ATTEMPTS = 3;
 var RETIRED_OPERATION_GRACE_MS = 1500;
 var REF_LOCK_STALE_MS = 30 * 1e3;
+var UID_ASSIGN_DEBOUNCE_MS = 1e3;
+var UID_ASSIGN_DEFERRAL_MS = 2e3;
+var UID_ASSIGN_MAX_DEFERRALS = 5;
+var RECENTLY_APPLIED_MAX_PATHS = 2e4;
 var PLUGIN_UPDATE_URL = "obsidian://brat?plugin=nareto%2Fobts";
 var DIAGNOSTIC_CONSENT_VERSION = 2;
 var TROUBLESHOOTING_DEDUP_MS = 15 * 60 * 1e3;
@@ -23451,6 +23886,10 @@ module.exports = class ObtsPlugin extends Plugin {
     this.sessionAttemptBaselineAt = Date.now();
     this.lastCheckingProgressAt = 0;
     this.isApplying = false;
+    this.recentlyAppliedPaths = /* @__PURE__ */ new Set();
+    this.pendingUidPaths = /* @__PURE__ */ new Set();
+    this.uidAssignmentTimer = null;
+    this.uidDeferrals = /* @__PURE__ */ new Map();
     this.pluginCompatibilityNoticeKey = null;
     this.pluginUpdateUrl = PLUGIN_UPDATE_URL;
     this.unloaded = false;
@@ -23668,8 +24107,12 @@ module.exports = class ObtsPlugin extends Plugin {
     this.registerEvent(this.app.vault.on("create", (file) => {
       this.queueSyncFromWatcher(file && file.path);
       this.guardPortableName(file, null);
+      this.scheduleUidAssignment(file);
     }));
-    this.registerEvent(this.app.vault.on("modify", (file) => this.queueSyncFromWatcher(file && file.path)));
+    this.registerEvent(this.app.vault.on("modify", (file) => {
+      this.queueSyncFromWatcher(file && file.path);
+      this.scheduleUidAssignment(file);
+    }));
     this.registerEvent(this.app.vault.on("delete", (file) => this.queueSyncFromWatcher(file && file.path)));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
       queueRenameWatcherEvent(this, file, oldPath);
@@ -23707,6 +24150,127 @@ module.exports = class ObtsPlugin extends Plugin {
     this.portableNameWarnings.add(decision.path);
     new Notice(`"${decision.path}" cannot be stored on your ${platforms} device (${unportableReasonText(decision.reasons)}). Rename it, or repair names from the obts dashboard.`, 1e4);
   }
+  /**
+   * obts#80: a note or canvas gets its uid from the plugin, not only from the
+   * bridge, so a note written here can be referenced before it is ever synced.
+   * The pass is deferred and coalesced because a create arrives before the first
+   * save, and it never touches a file the plugin is applying or one whose editor
+   * buffer is ahead of the disk.
+   */
+  scheduleUidAssignment(file) {
+    if (this.unloaded || this.isApplying || !file || typeof file.path !== "string") return;
+    if (!uidFileKind(file.path) || !isSyncableVaultPath(file.path)) return;
+    if (this.recentlyAppliedPaths.has(file.path)) return;
+    this.pendingUidPaths.add(file.path);
+    this.restartUidAssignmentTimer(UID_ASSIGN_DEBOUNCE_MS);
+  }
+  restartUidAssignmentTimer(delay) {
+    if (this.uidAssignmentTimer !== null) window.clearTimeout(this.uidAssignmentTimer);
+    this.uidAssignmentTimer = window.setTimeout(() => {
+      this.uidAssignmentTimer = null;
+      void this.flushUidAssignments();
+    }, delay);
+  }
+  async flushUidAssignments() {
+    if (this.unloaded || this.isApplying || this.pendingUidPaths.size === 0) return;
+    const paths = [...this.pendingUidPaths];
+    this.pendingUidPaths.clear();
+    let policy;
+    try {
+      policy = (await this.client.readRootIgnorePolicy()).policy;
+    } catch {
+      for (const filePath of paths) this.pendingUidPaths.add(filePath);
+      this.restartUidAssignmentTimer(UID_ASSIGN_DEFERRAL_MS);
+      return;
+    }
+    for (const filePath of paths) {
+      const file = this.uidCandidateFile(filePath);
+      if (!file) continue;
+      try {
+        await this.assignUidToFile(file, policy);
+      } catch {
+      }
+    }
+  }
+  uidCandidateFile(filePath) {
+    const vault = this.app && this.app.vault;
+    if (!vault || typeof vault.getAbstractFileByPath !== "function") return null;
+    const file = vault.getAbstractFileByPath(filePath);
+    if (!file || typeof file.path !== "string" || Array.isArray(file.children)) return null;
+    return file;
+  }
+  openEditorValue(filePath) {
+    const workspace = this.app && this.app.workspace;
+    if (!workspace || typeof workspace.getLeavesOfType !== "function") return null;
+    for (const leaf of workspace.getLeavesOfType("markdown") || []) {
+      const view = leaf && leaf.view;
+      const editor = view && view.editor;
+      if (!view || !view.file || view.file.path !== filePath || !editor || typeof editor.getValue !== "function") continue;
+      return editor.getValue();
+    }
+    return null;
+  }
+  cachedUidFor(file) {
+    const cache = this.app && this.app.metadataCache;
+    if (!cache || typeof cache.getFileCache !== "function") return null;
+    const value = cache.getFileCache(file)?.frontmatter?.uid;
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  }
+  async assignUidToFile(file, policy) {
+    if (this.unloaded || this.isApplying || this.recentlyAppliedPaths.has(file.path)) return;
+    if (policy && policy.ignores(file.path)) return;
+    const kind = uidFileKind(file.path);
+    if (!kind) return;
+    const diskContent = await this.app.vault.read(file);
+    const decision = uidAssignmentDecision({
+      path: file.path,
+      isApplying: this.isApplying,
+      recentlyApplied: this.recentlyAppliedPaths.has(file.path),
+      cachedUid: kind === "md" ? this.cachedUidFor(file) : null,
+      diskContent,
+      editorValue: this.openEditorValue(file.path)
+    });
+    if (decision.action === "skip") return;
+    if (decision.action === "defer") {
+      this.deferUidAssignment(file.path);
+      return;
+    }
+    const withUid = (data) => {
+      if (kind === "md" ? markdownUid(data) : canvasUid(data)) return data;
+      return kind === "md" ? withMarkdownUid(data, newUid()) : withCanvasUid(data, newUid());
+    };
+    await this.writeVaultFile(file, withUid);
+    this.uidDeferrals.delete(file.path);
+  }
+  deferUidAssignment(filePath) {
+    const attempts = (this.uidDeferrals.get(filePath) || 0) + 1;
+    if (attempts > UID_ASSIGN_MAX_DEFERRALS) {
+      this.uidDeferrals.delete(filePath);
+      return;
+    }
+    this.uidDeferrals.set(filePath, attempts);
+    this.pendingUidPaths.add(filePath);
+    this.restartUidAssignmentTimer(UID_ASSIGN_DEFERRAL_MS);
+  }
+  // Obsidian's own write path: it keeps the metadata cache and open views
+  // coherent and takes the adapter gate, so an apply and this never interleave.
+  async writeVaultFile(file, transform) {
+    const vault = this.app.vault;
+    if (typeof vault.process === "function") return await vault.process(file, transform);
+    const data = await vault.read(file);
+    const next = transform(data);
+    if (next !== data) await vault.modify(file, next);
+    return next;
+  }
+  noteAppliedPaths(paths) {
+    for (const filePath of paths || []) {
+      if (typeof filePath !== "string" || !filePath) continue;
+      this.recentlyAppliedPaths.add(filePath);
+    }
+    while (this.recentlyAppliedPaths.size > RECENTLY_APPLIED_MAX_PATHS) {
+      this.recentlyAppliedPaths.delete(this.recentlyAppliedPaths.values().next().value);
+    }
+  }
   retirePathMutationGate() {
     const lease = operationRegistry().get(this.app.vault.adapter);
     if (operationLeaseOwner(lease) === this && lease && lease.owner) lease.retiring = true;
@@ -23727,6 +24291,12 @@ module.exports = class ObtsPlugin extends Plugin {
       this.queuedSyncTimer = null;
     }
     this.clearStaleSettleTimer();
+    if (this.uidAssignmentTimer !== null) {
+      window.clearTimeout(this.uidAssignmentTimer);
+      this.uidAssignmentTimer = null;
+    }
+    this.pendingUidPaths.clear();
+    this.uidDeferrals.clear();
     if (this.retiredOperationTimer !== null) {
       window.clearTimeout(this.retiredOperationTimer);
       this.retiredOperationTimer = null;
@@ -31035,6 +31605,7 @@ var ObtsObsidianClient = class {
     if (journal.journal_version >= 5 && !await this.validateApplyJournalPolicy(journal, scope)) {
       throw new ObtsBlockedError("target_policy_changed", "The pinned target policy or retained local-only paths changed.");
     }
+    this.plugin.noteAppliedPaths?.(journal.affected_paths);
     const activePathMutations = [];
     const withPathMutationLock = async (filePath, operation) => {
       while (true) {
