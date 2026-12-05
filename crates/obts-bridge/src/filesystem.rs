@@ -831,6 +831,128 @@ impl FilesystemSource {
         Ok(revision)
     }
 
+    /// Moves a file inside the vault, preserving its bytes. The destination must
+    /// not exist yet and its folder must already exist.
+    pub async fn rename_file(&self, from: &str, to: &str) -> Result<(), FilesystemError> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let source = self.safe_target(from)?;
+        let destination = self.safe_target(to)?;
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            if !source.is_file() {
+                return Err(FilesystemError::NotFound);
+            }
+            if destination.exists() {
+                return Err(FilesystemError::AlreadyExists);
+            }
+            let parent = destination.parent().ok_or(FilesystemError::PathEscape)?;
+            if !parent.is_dir() {
+                return Err(FilesystemError::DirectoryNotFound);
+            }
+            if !parent.canonicalize()?.starts_with(root.as_path()) {
+                return Err(FilesystemError::PathEscape);
+            }
+            fs::rename(&source, &destination)?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| FilesystemError::Task(error.to_string()))??;
+        self.record_local_mutation(&[to.to_string(), from.to_string()]);
+        Ok(())
+    }
+
+    /// Creates one empty folder. The parent must exist.
+    pub async fn create_dir(&self, path: &str) -> Result<(), FilesystemError> {
+        let path = self.ensure_relative_dir_path(path)?;
+        let target = self.root.join(&path);
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let parent = target.parent().ok_or(FilesystemError::PathEscape)?;
+            if !parent.is_dir() {
+                return Err(FilesystemError::DirectoryNotFound);
+            }
+            if !parent.canonicalize()?.starts_with(root.as_path()) {
+                return Err(FilesystemError::PathEscape);
+            }
+            if target.exists() {
+                return Err(FilesystemError::AlreadyExists);
+            }
+            fs::create_dir(&target)?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| FilesystemError::Task(error.to_string()))??;
+        Ok(())
+    }
+
+    /// Removes one empty folder. The bridge never deletes files.
+    pub async fn remove_empty_dir(&self, path: &str) -> Result<(), FilesystemError> {
+        let path = self.ensure_relative_dir_path(path)?;
+        let target = self.root.join(&path);
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let metadata = match fs::symlink_metadata(&target) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(FilesystemError::DirectoryNotFound);
+                }
+                Err(error) => return Err(FilesystemError::Io(error)),
+            };
+            if metadata.file_type().is_symlink() {
+                return Err(FilesystemError::Symlink);
+            }
+            if !metadata.is_dir() {
+                return Err(FilesystemError::DirectoryNotFound);
+            }
+            if !target.canonicalize()?.starts_with(root.as_path()) {
+                return Err(FilesystemError::PathEscape);
+            }
+            if fs::read_dir(&target)?.next().is_some() {
+                return Err(FilesystemError::DirectoryNotEmpty);
+            }
+            fs::remove_dir(&target)?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| FilesystemError::Task(error.to_string()))??;
+        Ok(())
+    }
+
+    /// Removes one file.
+    pub async fn remove_file(&self, path: &str) -> Result<(), FilesystemError> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let target = self.safe_target(path)?;
+        let path = normalize_relative_path(path)?;
+        tokio::task::spawn_blocking(move || match fs::remove_file(&target) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(FilesystemError::NotFound),
+            Err(error) => Err(FilesystemError::Io(error)),
+        })
+        .await
+        .map_err(|error| FilesystemError::Task(error.to_string()))??;
+        self.record_local_mutation(&[path]);
+        Ok(())
+    }
+
+    fn ensure_relative_dir_path(&self, path: &str) -> Result<String, FilesystemError> {
+        let path = normalize_relative_path(path)?;
+        if is_excluded_path(&path) {
+            return Err(FilesystemError::UnsupportedPath(path));
+        }
+        Ok(path)
+    }
+
+    /// Marks local paths as unpublished so the projection re-reads them.
+    fn record_local_mutation(&self, paths: &[String]) {
+        let mut watermark = self.watermark.write().expect("filesystem watermark lock");
+        watermark.generation = watermark.generation.wrapping_add(1);
+        watermark.observed = "dirty".to_string();
+        for path in paths {
+            watermark.unpublished_local_files.insert(path.clone());
+            watermark.pending_local_files.insert(path.clone(), None);
+        }
+    }
+
     fn commit_visible_write(
         &self,
         target: &Path,
@@ -2038,6 +2160,10 @@ pub enum FilesystemError {
     NotFound,
     #[error("vault file changed (expected {expected}, found {actual})")]
     Changed { expected: String, actual: String },
+    #[error("vault directory does not exist")]
+    DirectoryNotFound,
+    #[error("vault directory is not empty")]
+    DirectoryNotEmpty,
     #[error("vault file is not UTF-8 text: {0}")]
     InvalidUtf8(String),
     #[error("failed to project filesystem state: {0}")]
@@ -2083,6 +2209,8 @@ impl FilesystemError {
             | Self::UnsupportedPath(_)
             | Self::AlreadyExists
             | Self::NotFound
+            | Self::DirectoryNotFound
+            | Self::DirectoryNotEmpty
             | Self::Changed { .. }
             | Self::InvalidUtf8(_) => "filesystem_state_error",
         }
@@ -2202,6 +2330,169 @@ mod tests {
         assert!(matches!(
             source.ensure_supported_path("/absolute/Note.md"),
             Err(FilesystemError::PathEscape)
+        ));
+    }
+
+    #[tokio::test]
+    async fn rename_preserves_bytes_and_metadata() {
+        let root = tempdir().unwrap();
+        let source = FilesystemSource::new(root.path()).unwrap();
+        fs::create_dir_all(root.path().join("Notes/Inbox")).unwrap();
+        source
+            .create("Notes/Inbox/Note.md", "# Note\nbody\n")
+            .await
+            .unwrap();
+        let before = source.read("Notes/Inbox/Note.md").await.unwrap();
+
+        source
+            .rename_file("Notes/Inbox/Note.md", "Notes/Inbox/Renamed.md")
+            .await
+            .unwrap();
+
+        let after = source.read("Notes/Inbox/Renamed.md").await.unwrap();
+        assert_eq!(after.content, before.content);
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.oid, before.oid);
+        assert!(matches!(
+            source.read("Notes/Inbox/Note.md").await,
+            Err(FilesystemError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn rename_refuses_existing_destination_and_missing_folder() {
+        let root = tempdir().unwrap();
+        let source = FilesystemSource::new(root.path()).unwrap();
+        fs::create_dir_all(root.path().join("Notes")).unwrap();
+        source.create("Notes/A.md", "# A\n").await.unwrap();
+        source.create("Notes/B.md", "# B\n").await.unwrap();
+
+        assert!(matches!(
+            source.rename_file("Notes/A.md", "Notes/B.md").await,
+            Err(FilesystemError::AlreadyExists)
+        ));
+        assert!(matches!(
+            source.rename_file("Notes/A.md", "Missing/A.md").await,
+            Err(FilesystemError::DirectoryNotFound)
+        ));
+        assert!(matches!(
+            source.rename_file("Notes/Missing.md", "Notes/C.md").await,
+            Err(FilesystemError::NotFound)
+        ));
+        assert_eq!(source.read("Notes/A.md").await.unwrap().content, "# A\n");
+    }
+
+    #[tokio::test]
+    async fn create_dir_fails_on_an_existing_file_and_missing_parent() {
+        let root = tempdir().unwrap();
+        let source = FilesystemSource::new(root.path()).unwrap();
+        fs::create_dir_all(root.path().join("Notes")).unwrap();
+        source.create("Notes/Note.md", "# Note\n").await.unwrap();
+
+        assert!(matches!(
+            source.create_dir("Notes/Note.md").await,
+            Err(FilesystemError::AlreadyExists)
+        ));
+        assert!(matches!(
+            source.create_dir("Notes/Deep/Nested").await,
+            Err(FilesystemError::DirectoryNotFound)
+        ));
+        source.create_dir("Notes/Inbox").await.unwrap();
+        assert!(root.path().join("Notes/Inbox").is_dir());
+    }
+
+    #[tokio::test]
+    async fn remove_empty_dir_refuses_a_folder_with_content() {
+        let root = tempdir().unwrap();
+        let source = FilesystemSource::new(root.path()).unwrap();
+        fs::create_dir_all(root.path().join("Notes/Inbox")).unwrap();
+        source
+            .create("Notes/Inbox/Note.md", "# Note\n")
+            .await
+            .unwrap();
+        source.create_dir("Notes/Empty").await.unwrap();
+
+        assert!(matches!(
+            source.remove_empty_dir("Notes/Inbox").await,
+            Err(FilesystemError::DirectoryNotEmpty)
+        ));
+        assert!(matches!(
+            source.remove_empty_dir("Notes/Missing").await,
+            Err(FilesystemError::DirectoryNotFound)
+        ));
+        source.remove_empty_dir("Notes/Empty").await.unwrap();
+        assert!(!root.path().join("Notes/Empty").exists());
+    }
+
+    #[tokio::test]
+    async fn mutating_primitives_refuse_escapes_exclusions_and_symlinks() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let source = FilesystemSource::new(root.path()).unwrap();
+        fs::create_dir_all(root.path().join("Notes")).unwrap();
+        source.create("Notes/Note.md", "# Note\n").await.unwrap();
+        fs::create_dir_all(root.path().join(".obts")).unwrap();
+        fs::write(outside.path().join("Outside.md"), "# Outside\n").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("Outside.md"),
+            root.path().join("Notes/Link.md"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("Notes/LinkDir")).unwrap();
+
+        for result in [
+            source.create_dir("../Escape").await,
+            source.create_dir(".obts/State").await,
+            source.remove_empty_dir("../Escape").await,
+            source.remove_file("../Escape.md").await,
+            source.rename_file("Notes/Note.md", "../Escape.md").await,
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(FilesystemError::PathEscape | FilesystemError::UnsupportedPath(_))
+                ),
+                "{result:?}"
+            );
+        }
+        assert!(matches!(
+            source.remove_file("Notes/Link.md").await,
+            Err(FilesystemError::Symlink)
+        ));
+        assert!(matches!(
+            source.rename_file("Notes/Link.md", "Notes/Copy.md").await,
+            Err(FilesystemError::Symlink | FilesystemError::NotFound)
+        ));
+        assert!(matches!(
+            source.remove_empty_dir("Notes/LinkDir").await,
+            Err(FilesystemError::Symlink)
+        ));
+        assert_eq!(
+            fs::read_to_string(outside.path().join("Outside.md")).unwrap(),
+            "# Outside\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn mutating_primitives_leave_the_projection_stale() {
+        let root = tempdir().unwrap();
+        let source = FilesystemSource::new(root.path()).unwrap();
+        fs::create_dir_all(root.path().join("Notes")).unwrap();
+        source.create("Notes/Note.md", "# Note\n").await.unwrap();
+        source.mark_dirty();
+        source.finish_local_projection("Notes/Note.md", true);
+
+        source
+            .rename_file("Notes/Note.md", "Notes/Renamed.md")
+            .await
+            .unwrap();
+
+        // A renamed path is unpublished on both ends: the source is gone and the
+        // destination has never been projected.
+        assert!(!source.is_index_current());
+        assert!(matches!(
+            source.read_attested("Notes/Note.md", "sha256:unused").await,
+            Err(FilesystemError::NotFound)
         ));
     }
 

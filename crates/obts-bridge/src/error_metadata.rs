@@ -289,6 +289,20 @@ fn write_error_metadata(error: &WriteError) -> ErrorMetadata {
             error.to_string(),
         )
         .with_http_status(400),
+        // The working tree is back to the bytes it had before the batch; the
+        // caller can retry, but nothing partial reached the vault.
+        WriteError::BatchRolledBack { reason } => ErrorMetadata::new(
+            ErrorCategory::Transient,
+            true,
+            "batch rolled back",
+            "The batch could not be applied completely and every applied change was undone",
+        )
+        .with_http_status(503)
+        .with_details(serde_json::json!({
+            "phase": "batch_apply",
+            "sourceCommitted": false,
+            "rollback": reason
+        })),
         WriteError::Persistence { kind } => {
             let (description, action) = match kind {
                 crate::new_note::PersistenceFailureKind::InsufficientStorage => (

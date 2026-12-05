@@ -171,6 +171,8 @@ pub enum WriteError {
     },
     #[error("persistence failed")]
     Persistence { kind: PersistenceFailureKind },
+    #[error("the batch was rolled back: {reason}")]
+    BatchRolledBack { reason: String },
 }
 
 pub(crate) fn frontmatter_timestamp(now: DateTime<Utc>) -> String {
