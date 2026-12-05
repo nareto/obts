@@ -185,8 +185,9 @@ impl VaultLinkIndex {
     }
 }
 
-/// One link rewriting pass: `map` renames resolved old paths, and both indices
-/// answer what a link text means before and after the batch.
+/// One link rewriting pass: `renamed` maps old paths to their new path, and
+/// both indices answer what a link text means before and after the batch.
+#[derive(Clone, Copy)]
 pub struct LinkRewriteContext<'a> {
     pub source_old: &'a str,
     pub source_new: &'a str,

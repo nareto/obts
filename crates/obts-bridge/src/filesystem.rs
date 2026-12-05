@@ -1045,6 +1045,17 @@ impl FilesystemSource {
         .map_err(|error| FilesystemError::Task(error.to_string()))?
     }
 
+    /// Every supported file path in the vault, sorted.
+    pub async fn list_supported_files(&self) -> Result<Vec<String>, FilesystemError> {
+        let mut paths = self
+            .supported_metadata()
+            .await?
+            .into_keys()
+            .collect::<Vec<_>>();
+        paths.sort();
+        Ok(paths)
+    }
+
     /// Supported file paths under `prefix`: the whole subtree when `recursive`,
     /// otherwise its direct files. Excluded and root-ignored paths are not
     /// listed. A missing directory is `NotFound`.
@@ -1071,6 +1082,73 @@ impl FilesystemSource {
             let policy = RootIgnorePolicy::read(&root)?;
             let mut paths = Vec::new();
             collect_paths_under(&root, &prefix, recursive, &policy, &mut paths)?;
+            paths.sort();
+            Ok(paths)
+        })
+        .await
+        .map_err(|error| FilesystemError::Task(error.to_string()))?
+    }
+
+    /// Every file under `prefix`, supported or not, honouring the same exclusion
+    /// and root-ignore rules as the projection.
+    pub async fn list_all_files_under(
+        &self,
+        prefix: &str,
+        recursive: bool,
+    ) -> Result<Vec<String>, FilesystemError> {
+        self.list_under_filtered(prefix, recursive, false).await
+    }
+
+    /// Every folder under `prefix`, shallowest first, excluding internal state.
+    pub async fn list_dirs_under(&self, prefix: &str) -> Result<Vec<String>, FilesystemError> {
+        let prefix = normalize_relative_path(prefix)?;
+        if is_excluded_path(&prefix) {
+            return Err(FilesystemError::UnsupportedPath(prefix));
+        }
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let policy = RootIgnorePolicy::read(&root)?;
+            let mut directories = Vec::new();
+            collect_dirs_under(&root, &prefix, &policy, &mut directories)?;
+            directories.sort();
+            directories.sort_by_key(|directory| directory.matches('/').count());
+            Ok(directories)
+        })
+        .await
+        .map_err(|error| FilesystemError::Task(error.to_string()))?
+    }
+
+    async fn list_under_filtered(
+        &self,
+        prefix: &str,
+        recursive: bool,
+        supported_only: bool,
+    ) -> Result<Vec<String>, FilesystemError> {
+        let prefix = normalize_relative_path(prefix)?;
+        if is_excluded_path(&prefix) {
+            return Err(FilesystemError::UnsupportedPath(prefix));
+        }
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let directory = root.join(&prefix);
+            match fs::metadata(&directory) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => return Ok(Vec::new()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(FilesystemError::NotFound);
+                }
+                Err(error) => return Err(FilesystemError::Io(error)),
+            }
+            let policy = RootIgnorePolicy::read(&root)?;
+            let mut paths = Vec::new();
+            collect_paths_under_with(
+                &root,
+                &prefix,
+                recursive,
+                supported_only,
+                &policy,
+                &mut paths,
+            )?;
             paths.sort();
             Ok(paths)
         })
@@ -1872,10 +1950,50 @@ fn walk_metadata(
     Ok(())
 }
 
+fn collect_dirs_under(
+    root: &Path,
+    prefix: &str,
+    policy: &RootIgnorePolicy,
+    directories: &mut Vec<String>,
+) -> Result<(), FilesystemError> {
+    let mut entries = fs::read_dir(root.join(prefix))?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let relative = path_to_slashes(
+            path.strip_prefix(root)
+                .map_err(|_| FilesystemError::PathEscape)?,
+        )?;
+        if is_excluded_path(&relative) || policy.ignores(&relative, file_type.is_dir())? {
+            continue;
+        }
+        if file_type.is_dir() {
+            directories.push(relative.clone());
+            collect_dirs_under(root, &relative, policy, directories)?;
+        }
+    }
+    Ok(())
+}
+
 fn collect_paths_under(
     root: &Path,
     prefix: &str,
     recursive: bool,
+    policy: &RootIgnorePolicy,
+    paths: &mut Vec<String>,
+) -> Result<(), FilesystemError> {
+    collect_paths_under_with(root, prefix, recursive, true, policy, paths)
+}
+
+fn collect_paths_under_with(
+    root: &Path,
+    prefix: &str,
+    recursive: bool,
+    supported_only: bool,
     policy: &RootIgnorePolicy,
     paths: &mut Vec<String>,
 ) -> Result<(), FilesystemError> {
@@ -1896,9 +2014,16 @@ fn collect_paths_under(
         }
         if file_type.is_dir() {
             if recursive {
-                collect_paths_under(root, &relative, recursive, policy, paths)?;
+                collect_paths_under_with(
+                    root,
+                    &relative,
+                    recursive,
+                    supported_only,
+                    policy,
+                    paths,
+                )?;
             }
-        } else if file_type.is_file() && is_supported_path(&relative) {
+        } else if file_type.is_file() && (!supported_only || is_supported_path(&relative)) {
             paths.push(relative);
         }
     }

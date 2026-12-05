@@ -91,6 +91,9 @@ pub struct NewNoteRequest {
     pub template_id: Option<String>,
     #[serde(default)]
     pub file_type: NewNoteFileType,
+    /// Existing folder to create the file in instead of `new_note.base_path`.
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,16 +273,43 @@ impl NewNoteRequest {
             return Err(WriteError::EmptyTitle);
         }
 
-        let path = self.generate_path_with_settings_at(now, settings);
-        let configured_prefix = format!("{}/", normalize_base_path(&settings.base_path));
-        let allowed =
-            path.starts_with(&configured_prefix) && is_safe_new_file_path(&path, self.file_type);
+        let generated = self.generate_path_with_settings_at(now, settings);
+        let path = match self.folder_path()? {
+            Some(folder) => {
+                let name = generated
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&generated)
+                    .to_string();
+                format!("{folder}/{name}")
+            }
+            None => generated,
+        };
+        let allowed = match self.folder_path()? {
+            // A chosen folder replaces the configured base path; create rights
+            // are checked on the resulting path.
+            Some(_) => is_safe_new_file_path(&path, self.file_type),
+            None => {
+                let configured_prefix = format!("{}/", normalize_base_path(&settings.base_path));
+                path.starts_with(&configured_prefix) && is_safe_new_file_path(&path, self.file_type)
+            }
+        };
 
         if !allowed {
             return Err(WriteError::PathNotAllowed { path });
         }
 
         Ok(path)
+    }
+
+    /// The validated destination folder, when the caller chose one.
+    pub fn folder_path(&self) -> Result<Option<String>, WriteError> {
+        self.folder
+            .as_deref()
+            .map(str::trim)
+            .filter(|folder| !folder.is_empty())
+            .map(validate_folder_path)
+            .transpose()
     }
 
     /// Records creation metadata (timestamp, policy-added tags, owner) in the
@@ -615,6 +645,53 @@ fn truncate_filename_segment(segment: &str, max_len: usize) -> (String, bool) {
     }
 }
 
+/// Validates a vault-relative folder path used as an operation target.
+pub fn validate_folder_path(folder: &str) -> Result<String, WriteError> {
+    let normalized = folder.trim().trim_matches('/').replace('\\', "/");
+    if normalized.is_empty() || !normalized.split('/').all(is_safe_path_segment) {
+        return Err(WriteError::InvalidUpdate {
+            reason: format!("'{folder}' is not a valid vault folder path"),
+        });
+    }
+    Ok(normalized)
+}
+
+/// Validates a literal file name for a rename. Obsidian names are literal (no
+/// slugification), so spaces and capitals are kept; the file type's extension
+/// is preserved and cannot change.
+pub fn resolve_rename_name(name: &str, file_type: NewNoteFileType) -> Result<String, WriteError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(WriteError::InvalidUpdate {
+            reason: "a rename takes one file name, not a path".to_string(),
+        });
+    }
+    let extension = format!(".{}", file_type.extension());
+    let lower = trimmed.to_ascii_lowercase();
+    let name = match NewNoteFileType::ALL.into_iter().find_map(|other| {
+        let other_extension = format!(".{}", other.extension());
+        lower
+            .ends_with(&other_extension)
+            .then_some((other, other_extension))
+    }) {
+        Some((other, other_extension)) if other != file_type => {
+            return Err(WriteError::InvalidUpdate {
+                reason: format!(
+                    "a rename preserves the file type: expected {extension}, not {other_extension}"
+                ),
+            });
+        }
+        Some((_, _)) => trimmed.to_string(),
+        None => format!("{trimmed}{extension}"),
+    };
+    if !is_safe_path_segment(&name) {
+        return Err(WriteError::InvalidUpdate {
+            reason: format!("'{name}' is not a valid vault file name"),
+        });
+    }
+    Ok(name)
+}
+
 /// The note title Obsidian shows for a created file: its name without folder
 /// and without the file-type extension.
 pub fn created_file_title(path: &str, file_type: NewNoteFileType) -> String {
@@ -727,6 +804,7 @@ mod tests {
             content: String::new(),
             template_id: None,
             file_type: NewNoteFileType::Md,
+            folder: None,
         }
     }
 

@@ -173,6 +173,7 @@ async fn postgres_create_then_edit_waits_for_healthy_maintenance() {
                 content: "# Original\n\nBefore edit.\n".into(),
                 template_id: None,
                 file_type: crate::new_note::NewNoteFileType::Md,
+                folder: None,
             },
         )
         .await
@@ -254,6 +255,7 @@ async fn postgres_canvas_policy_columns_gate_agent_edits() {
                 content: r#"{"nodes":[{"id":"a1","type":"text","text":"Step","x":0,"y":0,"width":200,"height":60}],"edges":[]}"#.into(),
                 template_id: None,
                 file_type: crate::new_note::NewNoteFileType::Canvas,
+                folder: None,
             },
         )
         .await
@@ -946,6 +948,7 @@ done"#,
                 content: "# Fresh local create\n\nImmediately projected.\n".into(),
                 template_id: None,
                 file_type: Default::default(),
+                folder: None,
             },
         )
         .await
@@ -1708,6 +1711,7 @@ async fn postgres_paged_totals_semantic_blocks_and_successful_cas_writes() {
                 content: "# SQL Created\n\nCreated body.\n".to_string(),
                 template_id: None,
                 file_type: NewNoteFileType::Md,
+                folder: None,
             },
         )
         .await

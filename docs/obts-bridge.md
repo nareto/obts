@@ -146,6 +146,26 @@ Bridge writes Markdown, Bases and JSON Canvas (`file_type: canvas`) files. Canva
 
 Containers do not automatically inherit the host timezone. Configure the runtime with a named timezone and zoneinfo data (for example `TZ=Europe/Rome`), or mount the host's `/etc/localtime` read-only. Named zones supply daylight-saving transitions rather than a fixed offset. Recreate the container after changing a host timezone bind mount so it picks up the new file.
 
+## Moves, renames and folders
+
+The bridge performs the path changes Obsidian would otherwise perform while it is running, so an agent can reorganize a vault offline:
+
+| Operation | Right | Effect |
+| --- | --- | --- |
+| `move_vault_file` | `move` on the source file and on the destination folder | Changes the folder only; the file name is kept |
+| `rename_vault_file` | `edit` on the file | Changes the name only, keeps the folder; the extension is preserved and cannot change |
+| `create_vault_file` with `folder` | `create` on the destination path | Creates in an existing folder instead of `new_note.base_path` |
+| `create_vault_folder` | `folders.create` | Creates one empty folder |
+| `rename_vault_folder` | `folders.rename` on the folder and the destination | Renames a folder; every file inside moves with it |
+| `move_vault_folder` | `folders.move` on the folder and the destination | Moves a folder under another existing folder |
+| `delete_vault_folder` | `folders.delete` | Removes one empty folder; the bridge never deletes files |
+
+A move or rename is refused when the destination exists, when the destination folder is missing, when the context may not read the file at its destination, or when the folder operation would cross into or out of a folder the context cannot read. A folder rename or move is refused, without naming the file, when the folder holds a file the context cannot read. Unsigned folder operations never create missing parents: a folder that will be a destination is created first, through `folders.create`, and is then usable in the same batch.
+
+Links are rewritten exactly as the server's dashboard name repair rewrites them: wikilinks and embeds, Markdown links and embeds (relative, vault-absolute, percent-encoded, angle-bracketed), and Canvas `"file"` references, with aliases, headings and blocks preserved and code spans untouched. The rewrite is mechanical, so it also happens in files this context cannot read; those files are reported only as `rewritten_unreadable_count`, never by path. Files where content changed and that the context may read are listed in `rewritten`.
+
+The move, the rename, the link rewrites and the folder intents are prepared before the first byte is written and applied as one batch: one filesystem guard, one local-change hint (`queue-local-changes`), one commit, and one sync wave. If any step fails, the batch is rolled back to the bytes it started from and the request fails with `batch rolled back`, so the vault never stays half-relocated.
+
 ## Markdown export
 
 `GET /api/v1/vault-files/export?include=markdown` returns the current policy-visible, exact-source Markdown set as a deterministic schema-2 ZIP. `manifest.json` is first, paths are bytewise sorted and safe, each entry carries its whole-file revision and SHA-256, and denied paths/counts are never disclosed. Exact bodies unavailable from the pinned projection are omitted with only an aggregate count; PostgreSQL lexical text is never reconstructed as a body fallback. Strong ETags and weak `If-None-Match` matching support 304 responses.

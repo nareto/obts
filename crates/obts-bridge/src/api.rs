@@ -10,7 +10,7 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,10 @@ use crate::model::NoteId;
 use crate::new_note::{NewNoteRequest, UpdateNoteRequest};
 use crate::runtime_config::{AuthConfigSnapshot, RuntimeAuthConfig, RuntimeConfigState};
 use crate::search::SearchMode;
-use crate::service::{ServiceError, VaultBridgeService};
+use crate::service::{
+    CreateVaultFolderRequest, MoveVaultFileRequest, MoveVaultFolderRequest, RenameVaultFileRequest,
+    RenameVaultFolderRequest, ServiceError, VaultBridgeService,
+};
 use crate::store::{
     MAX_GRAPH_TRAVERSAL_DEPTH, MAX_NOTE_LIST_LIMIT, NeighborDirection, NoteTimeFilter,
     QueryNotesRequest, StatusResponse,
@@ -523,6 +526,24 @@ pub fn app_router(state: AppState) -> Router {
         .route("/api/v1/notes", post(create_note))
         .route("/api/v1/notes/{*id}", get(get_note).put(update_note))
         .route("/api/v1/vault-files", post(create_vault_file_endpoint))
+        .route("/api/v1/vault-files/move", post(move_vault_file_endpoint))
+        .route(
+            "/api/v1/vault-files/rename",
+            post(rename_vault_file_endpoint),
+        )
+        .route("/api/v1/vault-folders", post(create_vault_folder_endpoint))
+        .route(
+            "/api/v1/vault-folders/rename",
+            post(rename_vault_folder_endpoint),
+        )
+        .route(
+            "/api/v1/vault-folders/move",
+            post(move_vault_folder_endpoint),
+        )
+        .route(
+            "/api/v1/vault-folders/{*path}",
+            delete(delete_vault_folder_endpoint),
+        )
         .route(
             "/api/v1/vault-files/export",
             get(export_vault_files_endpoint),
@@ -1114,6 +1135,143 @@ async fn edit_vault_file_endpoint(
     Ok(write_response(response.local_projection, response))
 }
 
+async fn move_vault_file_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<MoveVaultFileRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let auth = auth_from_headers(&state, &headers).await?;
+    let request = decode_json(payload)?;
+    let response = state
+        .service
+        .move_vault_file(&auth, request)
+        .await
+        .map_err(map_service_error)?;
+    log_access(
+        &state,
+        &auth,
+        "/api/v1/vault-files/move",
+        &json!({"id": response.id, "action": "move"}),
+        std::slice::from_ref(&response.id),
+    )
+    .await;
+    Ok(write_response(response.local_projection, response))
+}
+
+async fn rename_vault_file_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<RenameVaultFileRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let auth = auth_from_headers(&state, &headers).await?;
+    let request = decode_json(payload)?;
+    let response = state
+        .service
+        .rename_vault_file(&auth, request)
+        .await
+        .map_err(map_service_error)?;
+    log_access(
+        &state,
+        &auth,
+        "/api/v1/vault-files/rename",
+        &json!({"id": response.id, "action": "rename"}),
+        std::slice::from_ref(&response.id),
+    )
+    .await;
+    Ok(write_response(response.local_projection, response))
+}
+
+async fn create_vault_folder_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<CreateVaultFolderRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let auth = auth_from_headers(&state, &headers).await?;
+    let request = decode_json(payload)?;
+    let response = state
+        .service
+        .create_vault_folder(&auth, request)
+        .await
+        .map_err(map_service_error)?;
+    log_access(
+        &state,
+        &auth,
+        "/api/v1/vault-folders",
+        &json!({"action": "create"}),
+        &[],
+    )
+    .await;
+    Ok(write_response(response.local_projection, response))
+}
+
+async fn rename_vault_folder_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<RenameVaultFolderRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let auth = auth_from_headers(&state, &headers).await?;
+    let request = decode_json(payload)?;
+    let response = state
+        .service
+        .rename_vault_folder(&auth, request)
+        .await
+        .map_err(map_service_error)?;
+    log_access(
+        &state,
+        &auth,
+        "/api/v1/vault-folders/rename",
+        &json!({"action": "rename"}),
+        &[],
+    )
+    .await;
+    Ok(write_response(response.local_projection, response))
+}
+
+async fn move_vault_folder_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<MoveVaultFolderRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let auth = auth_from_headers(&state, &headers).await?;
+    let request = decode_json(payload)?;
+    let response = state
+        .service
+        .move_vault_folder(&auth, request)
+        .await
+        .map_err(map_service_error)?;
+    log_access(
+        &state,
+        &auth,
+        "/api/v1/vault-folders/move",
+        &json!({"action": "move"}),
+        &[],
+    )
+    .await;
+    Ok(write_response(response.local_projection, response))
+}
+
+async fn delete_vault_folder_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+) -> Result<Response, ApiError> {
+    let auth = auth_from_headers(&state, &headers).await?;
+    let response = state
+        .service
+        .delete_vault_folder(&auth, &path)
+        .await
+        .map_err(map_service_error)?;
+    log_access(
+        &state,
+        &auth,
+        "/api/v1/vault-folders/{path}",
+        &json!({"action": "delete"}),
+        &[],
+    )
+    .await;
+    Ok(write_response(response.local_projection, response))
+}
+
 fn write_response<T: Serialize>(local_projection: &str, response: T) -> Response {
     let status = if local_projection == "pending" {
         StatusCode::ACCEPTED
@@ -1612,7 +1770,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::{
-        ApiError, ApiTokenState, AppState, auth_from_headers, build_info_metric_line,
+        ApiError, ApiTokenState, AppState, app_router, auth_from_headers, build_info_metric_line,
         commit_from_image_tag, prometheus_label_escape, render_prometheus_metrics, write_response,
     };
     use crate::authorization::AccessPolicy;
@@ -1622,6 +1780,171 @@ mod tests {
     use crate::runtime_config::{AuthConfigSnapshot, RuntimeConfigState};
     use crate::service::{ServiceError, VaultBridgeService};
     use crate::store::{HeadlessProcessStatus, RecoveredVaultFileState, VaultStore};
+
+    async fn relocation_state(source: &std::sync::Arc<FilesystemSource>) -> (AppState, VaultStore) {
+        let runtime_config = RuntimeConfigState::for_tests(&AppConfig {
+            contexts: BTreeMap::from([("admin".to_string(), AccessPolicy::admin())]),
+            ..AppConfig::default()
+        });
+        let store = VaultStore::new(10);
+        store
+            .set_authorization_config(BTreeMap::from([(
+                "admin".to_string(),
+                AccessPolicy::admin(),
+            )]))
+            .await;
+        let state = AppState {
+            service: VaultBridgeService::new_with_filesystem(store.clone(), source.clone(), None),
+            api_tokens: ApiTokenState::for_tests([("agent", "secret-token", "admin")]),
+            mcp: None,
+            runtime_config,
+        };
+        (state, store)
+    }
+
+    async fn project_file(root: &std::path::Path, store: &VaultStore, path: &str, content: &str) {
+        if let Some(parent) = std::path::Path::new(path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(root.join(parent)).unwrap();
+        }
+        std::fs::write(root.join(path), content).unwrap();
+        store
+            .project_filesystem_file(RecoveredVaultFileState {
+                path: path.to_string(),
+                content: content.to_string(),
+                file_type: NewNoteFileType::from_path(path).unwrap(),
+                couchdb_rev: "sha256:test".to_string(),
+                created_at: Some(Utc::now()),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn move_and_rename_endpoints_return_the_new_path() {
+        let root = tempdir().unwrap();
+        let source = std::sync::Arc::new(FilesystemSource::new(root.path()).unwrap());
+        std::fs::create_dir_all(root.path().join("Areas")).unwrap();
+        let (state, store) = relocation_state(&source).await;
+        project_file(root.path(), &store, "Notes/Note.md", "# Note\n").await;
+        let app = app_router(state);
+
+        let moved = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/vault-files/move")
+                    .header("x-api-key", "secret-token")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"id": "Notes/Note.md", "to_folder": "Areas"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = moved.status();
+        let body = moved.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            status == StatusCode::OK || status == StatusCode::ACCEPTED,
+            "{status}"
+        );
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["id"], json!("Areas/Note.md"));
+        assert_eq!(body["status"], json!("moved"));
+
+        let renamed = app
+            .oneshot(
+                Request::post("/api/v1/vault-files/rename")
+                    .header("x-api-key", "secret-token")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"id": "Areas/Note.md", "name": "Renamed"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = renamed.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["id"], json!("Areas/Renamed.md"));
+        assert_eq!(body["status"], json!("renamed"));
+    }
+
+    #[tokio::test]
+    async fn folder_endpoints_create_rename_move_and_delete() {
+        let root = tempdir().unwrap();
+        let source = std::sync::Arc::new(FilesystemSource::new(root.path()).unwrap());
+        std::fs::create_dir_all(root.path().join("Areas")).unwrap();
+        let (state, _store) = relocation_state(&source).await;
+        let app = app_router(state);
+        let call = |path: &'static str, method: &'static str, body: Value| {
+            let request = match method {
+                "post" => Request::post(path),
+                _ => Request::delete(path),
+            };
+            request
+                .header("x-api-key", "secret-token")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(if body.is_null() {
+                    String::new()
+                } else {
+                    body.to_string()
+                }))
+                .unwrap()
+        };
+
+        let created = app
+            .clone()
+            .oneshot(call(
+                "/api/v1/vault-folders",
+                "post",
+                json!({"path": "Areas/Project"}),
+            ))
+            .await
+            .unwrap();
+        assert!(created.status() == StatusCode::OK || created.status() == StatusCode::ACCEPTED);
+        assert!(root.path().join("Areas/Project").is_dir());
+
+        let renamed = app
+            .clone()
+            .oneshot(call(
+                "/api/v1/vault-folders/rename",
+                "post",
+                json!({"path": "Areas/Project", "name": "Programme"}),
+            ))
+            .await
+            .unwrap();
+        let body = renamed.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["path"], json!("Areas/Programme"));
+        assert_eq!(body["status"], json!("renamed"));
+
+        std::fs::create_dir_all(root.path().join("Archive")).unwrap();
+        let moved = app
+            .clone()
+            .oneshot(call(
+                "/api/v1/vault-folders/move",
+                "post",
+                json!({"path": "Areas/Programme", "parent": "Archive"}),
+            ))
+            .await
+            .unwrap();
+        assert!(moved.status() == StatusCode::OK || moved.status() == StatusCode::ACCEPTED);
+        assert!(root.path().join("Archive/Programme").is_dir());
+
+        let deleted = app
+            .oneshot(call(
+                "/api/v1/vault-folders/Archive/Programme",
+                "delete",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert!(deleted.status() == StatusCode::OK || deleted.status() == StatusCode::ACCEPTED);
+        assert!(!root.path().join("Archive/Programme").exists());
+    }
 
     async fn api_error_body(error: ApiError) -> (StatusCode, Value) {
         let response = error.into_response();

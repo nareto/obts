@@ -21,6 +21,7 @@ pub mod mcp;
 pub mod model;
 pub mod new_note;
 pub mod persistence;
+pub mod relocation;
 pub mod root_ignore;
 pub mod runtime_config;
 pub mod search;

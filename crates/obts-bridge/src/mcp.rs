@@ -29,7 +29,10 @@ use crate::error_metadata::{ErrorCategory, ErrorMetadata, service_error_metadata
 use crate::model::NoteId;
 use crate::new_note::{NewNoteRequest, UpdateNoteRequest, WriteError};
 use crate::runtime_config::{AuthConfigSnapshot, RuntimeAuthConfig};
-use crate::service::{ServiceError, VaultBridgeService};
+use crate::service::{
+    CreateVaultFolderRequest, MoveVaultFileRequest, MoveVaultFolderRequest, RenameVaultFileRequest,
+    RenameVaultFolderRequest, ServiceError, VaultBridgeService,
+};
 use crate::store::{
     MAX_GRAPH_TRAVERSAL_DEPTH, MAX_NOTE_LIST_LIMIT, NeighborDirection, NoteTimeFilter,
     QueryNotesRequest,
@@ -55,6 +58,12 @@ const TOOL_CAPABILITIES: &[(&str, ToolCapability)] = &[
     ("list_tags", ToolCapability::Read),
     ("create_vault_file", ToolCapability::Create),
     ("edit_vault_file", ToolCapability::Edit),
+    ("rename_vault_file", ToolCapability::Edit),
+    ("move_vault_file", ToolCapability::Move),
+    ("create_vault_folder", ToolCapability::Folder),
+    ("rename_vault_folder", ToolCapability::Folder),
+    ("move_vault_folder", ToolCapability::Folder),
+    ("delete_vault_folder", ToolCapability::Folder),
 ];
 
 static EMBEDDED_IMAGE_DATA_URI_RE: Lazy<Regex> = Lazy::new(|| {
@@ -821,13 +830,10 @@ enum ToolCapability {
     Read,
     Create,
     Edit,
-    // Granted by the move, tag and folder rights; their tools join
-    // `TOOL_CAPABILITIES` with the rights that expose them.
-    #[allow(dead_code)]
-    Move,
+    // Granted by the tag right; its tool joins `TOOL_CAPABILITIES` with it.
     #[allow(dead_code)]
     Tag,
-    #[allow(dead_code)]
+    Move,
     Folder,
 }
 
@@ -1100,6 +1106,60 @@ async fn execute_tool_call(
             let response = state
                 .service
                 .edit_vault_file(auth, &NoteId::new(note_id), request)
+                .await
+                .map_err(McpError::Service)?;
+            to_tool_value(response)
+        }
+        "move_vault_file" => {
+            let request = deserialize_arguments::<MoveVaultFileRequest>(tool_name, arguments)?;
+            let response = state
+                .service
+                .move_vault_file(auth, request)
+                .await
+                .map_err(McpError::Service)?;
+            to_tool_value(response)
+        }
+        "rename_vault_file" => {
+            let request = deserialize_arguments::<RenameVaultFileRequest>(tool_name, arguments)?;
+            let response = state
+                .service
+                .rename_vault_file(auth, request)
+                .await
+                .map_err(McpError::Service)?;
+            to_tool_value(response)
+        }
+        "create_vault_folder" => {
+            let request = deserialize_arguments::<CreateVaultFolderRequest>(tool_name, arguments)?;
+            let response = state
+                .service
+                .create_vault_folder(auth, request)
+                .await
+                .map_err(McpError::Service)?;
+            to_tool_value(response)
+        }
+        "rename_vault_folder" => {
+            let request = deserialize_arguments::<RenameVaultFolderRequest>(tool_name, arguments)?;
+            let response = state
+                .service
+                .rename_vault_folder(auth, request)
+                .await
+                .map_err(McpError::Service)?;
+            to_tool_value(response)
+        }
+        "move_vault_folder" => {
+            let request = deserialize_arguments::<MoveVaultFolderRequest>(tool_name, arguments)?;
+            let response = state
+                .service
+                .move_vault_folder(auth, request)
+                .await
+                .map_err(McpError::Service)?;
+            to_tool_value(response)
+        }
+        "delete_vault_folder" => {
+            let folder = required_string(arguments, "path")?;
+            let response = state
+                .service
+                .delete_vault_folder(auth, &folder)
                 .await
                 .map_err(McpError::Service)?;
             to_tool_value(response)
@@ -2123,6 +2183,73 @@ mod tests {
     }
 
     #[test]
+    fn a_context_without_a_right_does_not_see_its_tools() {
+        use crate::authorization::{AccessMatcher, AccessPolicy, AccessRule, FolderPolicy};
+
+        let move_only = AccessPolicy {
+            r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            ..AccessPolicy::default()
+        };
+        let names = super::tool_names_for_capabilities(super::capabilities_for_policy(&move_only));
+        assert!(names.contains(&"move_vault_file".to_string()), "{names:?}");
+        assert!(!names.contains(&"rename_vault_file".to_string()));
+        assert!(!names.contains(&"create_vault_folder".to_string()));
+
+        let folder_delete_only = AccessPolicy {
+            folders: FolderPolicy {
+                delete: vec![AccessRule::allow(AccessMatcher::allow_all())],
+                ..FolderPolicy::default()
+            },
+            ..AccessPolicy::default()
+        };
+        let names =
+            super::tool_names_for_capabilities(super::capabilities_for_policy(&folder_delete_only));
+        assert_eq!(
+            names,
+            vec![
+                "get_status".to_string(),
+                "create_vault_folder".to_string(),
+                "rename_vault_folder".to_string(),
+                "move_vault_folder".to_string(),
+                "delete_vault_folder".to_string(),
+            ]
+        );
+
+        let admin = AccessPolicy::admin();
+        let names = super::tool_names_for_capabilities(super::capabilities_for_policy(&admin));
+        for tool in [
+            "move_vault_file",
+            "rename_vault_file",
+            "create_vault_folder",
+            "rename_vault_folder",
+            "move_vault_folder",
+            "delete_vault_folder",
+        ] {
+            assert!(
+                names.contains(&tool.to_string()),
+                "{tool} missing from {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_new_tool_has_a_schema_and_a_description() {
+        for tool in [
+            "move_vault_file",
+            "rename_vault_file",
+            "create_vault_folder",
+            "rename_vault_folder",
+            "move_vault_folder",
+            "delete_vault_folder",
+        ] {
+            let definition = tool_named(tool);
+            assert_eq!(definition.input_schema["type"], "object");
+            assert_eq!(definition.input_schema["additionalProperties"], false);
+            assert!(definition.description.contains("Example:"), "{tool}");
+        }
+    }
+
+    #[test]
     fn capability_table_classifies_every_capability_bearing_tool() {
         for tool in tool_definitions() {
             if tool.name == super::STATUS_TOOL_NAME {
@@ -2163,11 +2290,17 @@ mod tests {
         assert!(!capabilities.read);
         assert!(!capabilities.create);
         assert!(!capabilities.edit);
-        // No move, tag or folder tool is declared yet, so the advertised tool
-        // list stays content-free.
+        // The new rights expose their own tools and no content tools.
         assert_eq!(
             super::tool_names_for_capabilities(capabilities),
-            vec!["get_status".to_string()]
+            vec![
+                "get_status".to_string(),
+                "move_vault_file".to_string(),
+                "create_vault_folder".to_string(),
+                "rename_vault_folder".to_string(),
+                "move_vault_folder".to_string(),
+                "delete_vault_folder".to_string(),
+            ]
         );
     }
 

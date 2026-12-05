@@ -291,3 +291,93 @@ tools:
           type: object
           description: "Frontmatter metadata keys to add or update (only valid for .md files)."
       required: [id, expected_revision]
+
+  - id: move_vault_file
+    name: move_vault_file
+    description: "Move one readable vault file into another existing folder, keeping its name, if the context's `move` rules allow the source file and the destination folder. Links to the file are rewritten across the vault, including in files this context cannot read; those are reported only as a count. Moving never changes content other than those link rewrites. Optional `expected_revision` is the revision of the source bytes. Example: `{ \"id\": \"Notes/Inbox/Note.md\", \"to_folder\": \"Areas/Project\" }`."
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          description: "Vault-relative file ID to move"
+        to_folder:
+          type: string
+          description: "Existing destination folder"
+        expected_revision:
+          type: string
+          description: "Optional opaque revision of the source bytes"
+      required: [id, to_folder]
+
+  - id: rename_vault_file
+    name: rename_vault_file
+    description: "Rename one file in place if the context may edit it. `name` is a literal file name (spaces and capitals are allowed, no slugification); the extension is preserved and cannot change, and an existing name is refused. Links to the renamed file are rewritten across the vault, including in files this context cannot read; those are reported only as a count. Example: `{ \"id\": \"Notes/Inbox/draft.md\", \"name\": \"Inbox plan.md\" }`."
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          description: "Vault-relative file ID to rename"
+        name:
+          type: string
+          description: "New literal file name; the extension is preserved"
+        expected_revision:
+          type: string
+          description: "Optional opaque revision of the source bytes"
+      required: [id, name]
+
+  - id: create_vault_folder
+    name: create_vault_folder
+    description: "Create one empty folder if the context's `folders.create` rules allow it. A folder created here is immediately usable as a destination for moves and for create-in-folder; it reaches other devices as a directory intent in the same commit as the rest of the batch. Example: `{ \"path\": \"Areas/Project\" }`."
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        path:
+          type: string
+          description: "Vault-relative folder path to create; its parent must exist"
+      required: [path]
+
+  - id: rename_vault_folder
+    name: rename_vault_folder
+    description: "Rename one folder in place if `folders.rename` allows the folder and its destination. Every file inside moves with it and its links are rewritten across the vault. Refused, without naming any file, when the folder holds a file this context cannot read. Example: `{ \"path\": \"Areas/Project\", \"name\": \"Programme\" }`."
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        path:
+          type: string
+          description: "Vault-relative folder path"
+        name:
+          type: string
+          description: "New folder name, without a path"
+      required: [path, name]
+
+  - id: move_vault_folder
+    name: move_vault_folder
+    description: "Move one folder under another existing folder if `folders.move` allows the folder and its destination. Every file inside moves with it and its links are rewritten across the vault. Refused, without naming any file, when the folder holds a file this context cannot read. Example: `{ \"path\": \"Areas/Project\", \"parent\": \"Archive\" }`."
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        path:
+          type: string
+          description: "Vault-relative folder path to move"
+        parent:
+          type: string
+          description: "Existing destination parent folder"
+      required: [path, parent]
+
+  - id: delete_vault_folder
+    name: delete_vault_folder
+    description: "Delete one empty folder if `folders.delete` allows it. The bridge never deletes files: a folder that still holds anything is refused. Example: `{ \"path\": \"Areas/Project/Old\" }`."
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        path:
+          type: string
+          description: "Vault-relative folder path; it must be empty"
+      required: [path]

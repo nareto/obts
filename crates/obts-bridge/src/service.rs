@@ -14,6 +14,7 @@ use crate::base_query::{QueryBaseRequest, QueryBaseResponse};
 use crate::context::{AssembleContextRequest, AssembleContextResponse};
 use crate::filesystem::{FilesystemError, FilesystemSource};
 use crate::headless::{HeadlessClient, HeadlessError, HeadlessFilesystemGuard};
+use crate::links::RenameMap;
 use crate::model::{Note, NoteId, VaultFile};
 use crate::new_note::{
     NewNoteRequest, PersistenceFailureKind, UpdateNoteRequest, WriteError, created_file_title,
@@ -71,6 +72,105 @@ fn maintenance_status(busy: bool, error_code: Option<&str>) -> serde_json::Value
         _ if busy => serde_json::json!({ "status": "progressing" }),
         _ => serde_json::json!({ "status": "idle" }),
     }
+}
+
+/// Request for `move_vault_file`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveVaultFileRequest {
+    pub id: String,
+    pub to_folder: String,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+}
+
+/// Request for `rename_vault_file`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameVaultFileRequest {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+}
+
+/// Request for `create_vault_folder`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateVaultFolderRequest {
+    pub path: String,
+}
+
+/// Request for `rename_vault_folder`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameVaultFolderRequest {
+    pub path: String,
+    pub name: String,
+}
+
+/// Request for `move_vault_folder`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveVaultFolderRequest {
+    pub path: String,
+    pub parent: String,
+}
+
+/// Result of a file move or rename.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VaultFileRelocationResponse {
+    pub id: NoteId,
+    pub revision: String,
+    pub status: &'static str,
+    pub operation_id: String,
+    pub local_projection: &'static str,
+    /// Rewritten files this context may read.
+    pub rewritten: Vec<String>,
+    /// Rewritten files it may not read, disclosed only as a count.
+    pub rewritten_unreadable_count: usize,
+}
+
+/// Result of a folder operation.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VaultFolderResponse {
+    pub path: String,
+    pub status: &'static str,
+    pub local_projection: &'static str,
+    pub files_moved: Vec<String>,
+    pub files_moved_unreadable_count: usize,
+    pub rewritten: Vec<String>,
+    pub rewritten_unreadable_count: usize,
+    pub operation_id: String,
+}
+
+struct AppliedRelocation {
+    revisions: std::collections::BTreeMap<String, String>,
+    rewritten: Vec<String>,
+    rewritten_unreadable: usize,
+    moved_readable: Vec<String>,
+    operation_id: String,
+}
+
+fn validate_folder_target(path: &str) -> Result<String, WriteError> {
+    crate::new_note::validate_folder_path(path)
+}
+
+/// Parent folder of a vault path, or the path itself when it has none.
+fn parent_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(0) => String::new(),
+        Some(index) => path[..index].to_string(),
+        None => path.to_string(),
+    }
+}
+
+/// Deepest paths first, so nested folders are removed before their parents.
+fn deepest_first(mut paths: Vec<String>) -> Vec<String> {
+    paths.sort();
+    paths.dedup();
+    paths.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
+    paths
 }
 
 impl VaultBridgeService {
@@ -802,6 +902,20 @@ impl VaultBridgeService {
         let deadline = self.write_deadline();
         let _vault_write_guard = self.write_guard(deadline).await?;
         let now = Utc::now();
+        let chosen_folder = request.folder_path().map_err(ServiceError::Write)?;
+        // A chosen destination folder must already exist: creating it is a
+        // separate folder operation with its own right.
+        if let Some(folder) = chosen_folder.as_deref()
+            && !self
+                .filesystem()?
+                .dir_exists(folder)
+                .await
+                .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!("folder '{folder}' does not exist"),
+            }));
+        }
         let path = self
             .store
             .validate_new_note_write_at(&request, now)
@@ -937,6 +1051,597 @@ impl VaultBridgeService {
             local_projection: projection.state(),
             operation_id,
         })
+    }
+
+    /// Creates one empty folder. An empty folder lives only as a directory
+    /// intent in the client, so this queues a directory reconcile and no file
+    /// hint at all.
+    pub async fn create_vault_folder(
+        &self,
+        auth: &AuthContext,
+        request: CreateVaultFolderRequest,
+    ) -> Result<VaultFolderResponse, ServiceError> {
+        let path = validate_folder_target(&request.path).map_err(ServiceError::Write)?;
+        let deadline = self.write_deadline();
+        let _vault_write_guard = self.write_guard(deadline).await?;
+        self.store
+            .authorize_vault_folder_operation(auth, "folders:create", &path, None, Utc::now())
+            .await
+            .map_err(ServiceError::Write)?;
+        let mut guard = self.lock_headless_write(deadline).await?;
+        let filesystem = self.filesystem()?.clone();
+        let _projection_guard = filesystem.projection_lock.write().await;
+        let parent = parent_of(&path);
+        if parent != path
+            && !filesystem
+                .dir_exists(&parent)
+                .await
+                .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!("folder '{parent}' does not exist"),
+            }));
+        }
+        if filesystem
+            .dir_exists(&path)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::AlreadyExists { path }));
+        }
+        filesystem
+            .create_dir(&path)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?;
+        self.notify_headless_batch(guard.as_mut(), &[], &[], true)
+            .await;
+        drop(guard);
+        Ok(VaultFolderResponse {
+            path,
+            status: "created",
+            local_projection: "pending",
+            files_moved: Vec::new(),
+            files_moved_unreadable_count: 0,
+            rewritten: Vec::new(),
+            rewritten_unreadable_count: 0,
+            operation_id: String::new(),
+        })
+    }
+
+    /// Renames one folder, keeping its parent.
+    pub async fn rename_vault_folder(
+        &self,
+        auth: &AuthContext,
+        request: RenameVaultFolderRequest,
+    ) -> Result<VaultFolderResponse, ServiceError> {
+        let path = validate_folder_target(&request.path).map_err(ServiceError::Write)?;
+        let name = validate_folder_target(&request.name).map_err(ServiceError::Write)?;
+        if name.contains('/') {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: "a folder rename takes one folder name, not a path".to_string(),
+            }));
+        }
+        let parent = parent_of(&path);
+        let destination = if parent == path || parent.is_empty() {
+            name
+        } else {
+            format!("{parent}/{name}")
+        };
+        self.relocate_vault_folder(auth, &path, &destination, "folders:rename", "renamed")
+            .await
+    }
+
+    /// Moves one folder under another existing folder.
+    pub async fn move_vault_folder(
+        &self,
+        auth: &AuthContext,
+        request: MoveVaultFolderRequest,
+    ) -> Result<VaultFolderResponse, ServiceError> {
+        let path = validate_folder_target(&request.path).map_err(ServiceError::Write)?;
+        let parent = validate_folder_target(&request.parent).map_err(ServiceError::Write)?;
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let destination = format!("{parent}/{name}");
+        if destination == path || destination.starts_with(&format!("{path}/")) {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: "a folder cannot be moved into itself".to_string(),
+            }));
+        }
+        self.relocate_vault_folder(auth, &path, &destination, "folders:move", "moved")
+            .await
+    }
+
+    /// Removes one empty folder. The bridge never deletes files.
+    pub async fn delete_vault_folder(
+        &self,
+        auth: &AuthContext,
+        path: &str,
+    ) -> Result<VaultFolderResponse, ServiceError> {
+        let path = validate_folder_target(path).map_err(ServiceError::Write)?;
+        let deadline = self.write_deadline();
+        let _vault_write_guard = self.write_guard(deadline).await?;
+        self.store
+            .authorize_vault_folder_operation(auth, "folders:delete", &path, None, Utc::now())
+            .await
+            .map_err(ServiceError::Write)?;
+        let mut guard = self.lock_headless_write(deadline).await?;
+        let filesystem = self.filesystem()?.clone();
+        let _projection_guard = filesystem.projection_lock.write().await;
+        if !filesystem
+            .dir_exists(&path)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::NotFound { path }));
+        }
+        let entries = filesystem
+            .list_all_files_under(&path, true)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?;
+        let subdirectories = filesystem
+            .list_dirs_under(&path)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?;
+        if !entries.is_empty() || !subdirectories.is_empty() {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!("folder '{path}' is not empty"),
+            }));
+        }
+        filesystem
+            .remove_empty_dir(&path)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?;
+        self.notify_headless_batch(guard.as_mut(), &[], &[], true)
+            .await;
+        drop(guard);
+        Ok(VaultFolderResponse {
+            path,
+            status: "deleted",
+            local_projection: "pending",
+            files_moved: Vec::new(),
+            files_moved_unreadable_count: 0,
+            rewritten: Vec::new(),
+            rewritten_unreadable_count: 0,
+            operation_id: String::new(),
+        })
+    }
+
+    async fn relocate_vault_folder(
+        &self,
+        auth: &AuthContext,
+        path: &str,
+        destination: &str,
+        operation: &'static str,
+        status: &'static str,
+    ) -> Result<VaultFolderResponse, ServiceError> {
+        let deadline = self.write_deadline();
+        let _vault_write_guard = self.write_guard(deadline).await?;
+        self.store
+            .authorize_vault_folder_operation(auth, operation, path, Some(destination), Utc::now())
+            .await
+            .map_err(ServiceError::Write)?;
+        let filesystem = self.filesystem()?.clone();
+        if !filesystem
+            .dir_exists(path)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::NotFound {
+                path: path.to_string(),
+            }));
+        }
+        if filesystem
+            .dir_exists(destination)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::AlreadyExists {
+                path: destination.to_string(),
+            }));
+        }
+        let destination_parent = parent_of(destination);
+        if destination_parent != destination
+            && !filesystem
+                .dir_exists(&destination_parent)
+                .await
+                .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!("folder '{destination_parent}' does not exist"),
+            }));
+        }
+
+        let all_files = filesystem
+            .list_all_files_under(path, true)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?;
+        let supported_files = filesystem
+            .list_under(path, true)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?;
+        if all_files.len() != supported_files.len() {
+            // The bridge moves the file types it can read and validate; a folder
+            // holding anything else cannot be relocated completely.
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!("folder '{path}' contains files the bridge does not support"),
+            }));
+        }
+        for file in &supported_files {
+            let entry = filesystem
+                .read(file)
+                .await
+                .map_err(ServiceError::FilesystemWrite)?;
+            if !self.store.source_file_readable(auth, &entry).await {
+                // Refused without naming the file: the caller may not learn which
+                // file it cannot read.
+                return Err(ServiceError::Write(WriteError::PolicyDenied {
+                    operation,
+                    path: path.to_string(),
+                    reason: "the folder contains a file this context cannot read".to_string(),
+                }));
+            }
+        }
+
+        let renames = supported_files
+            .iter()
+            .map(|file| {
+                (
+                    file.clone(),
+                    format!("{destination}{}", &file[path.len()..]),
+                )
+            })
+            .collect::<RenameMap>();
+        let directories = filesystem
+            .list_dirs_under(path)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?;
+        let mut plan = crate::relocation::plan_relocation(&self.store, auth, &filesystem, renames)
+            .await
+            .map_err(ServiceError::Write)?;
+        // The destination folder itself, then every folder inside it.
+        plan.directory_creates.push(destination.to_string());
+        for directory in &directories {
+            plan.directory_creates
+                .push(format!("{destination}{}", &directory[path.len()..]));
+            plan.directory_removes.push(directory.clone());
+        }
+        plan.directory_removes.push(path.to_string());
+        plan.directory_creates.sort();
+        plan.directory_creates.dedup();
+        plan.directory_removes = deepest_first(plan.directory_removes);
+        let moved = plan.creates.len();
+        let applied = self.apply_relocation(plan, true, deadline).await?;
+        let files_moved_unreadable_count = moved.saturating_sub(applied.moved_readable.len());
+        Ok(VaultFolderResponse {
+            path: destination.to_string(),
+            status,
+            local_projection: "pending",
+            files_moved: applied.moved_readable,
+            files_moved_unreadable_count,
+            rewritten: applied.rewritten,
+            rewritten_unreadable_count: applied.rewritten_unreadable,
+            operation_id: applied.operation_id,
+        })
+    }
+
+    /// Moves one file into an existing folder, keeping its name.
+    pub async fn move_vault_file(
+        &self,
+        auth: &AuthContext,
+        request: MoveVaultFileRequest,
+    ) -> Result<VaultFileRelocationResponse, ServiceError> {
+        let file_id = NoteId::new(request.id.clone());
+        let file_id = &file_id;
+        let folder = validate_folder_target(&request.to_folder).map_err(ServiceError::Write)?;
+        if !self
+            .filesystem()?
+            .dir_exists(&folder)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!("folder '{folder}' does not exist"),
+            }));
+        }
+        let name = file_id
+            .as_str()
+            .rsplit('/')
+            .next()
+            .unwrap_or(file_id.as_str())
+            .to_string();
+        let destination = format!("{folder}/{name}");
+        self.relocate_vault_file(
+            auth,
+            file_id,
+            destination,
+            Some(folder),
+            request.expected_revision.as_deref(),
+            "moved",
+        )
+        .await
+    }
+
+    /// Renames one file, keeping its folder.
+    pub async fn rename_vault_file(
+        &self,
+        auth: &AuthContext,
+        request: RenameVaultFileRequest,
+    ) -> Result<VaultFileRelocationResponse, ServiceError> {
+        let file_id = NoteId::new(request.id.clone());
+        let file_id = &file_id;
+        let file_type = crate::store::file_type_from_path(file_id.as_str());
+        let name = crate::new_note::resolve_rename_name(&request.name, file_type)
+            .map_err(ServiceError::Write)?;
+        let parent = parent_of(file_id.as_str());
+        let destination = if parent == file_id.as_str() || parent.is_empty() {
+            name
+        } else {
+            format!("{parent}/{name}")
+        };
+        self.relocate_vault_file(
+            auth,
+            file_id,
+            destination,
+            None,
+            request.expected_revision.as_deref(),
+            "renamed",
+        )
+        .await
+    }
+
+    async fn relocate_vault_file(
+        &self,
+        auth: &AuthContext,
+        file_id: &NoteId,
+        destination: String,
+        destination_folder: Option<String>,
+        expected_revision: Option<&str>,
+        status: &'static str,
+    ) -> Result<VaultFileRelocationResponse, ServiceError> {
+        let deadline = self.write_deadline();
+        let write_lock = self.vault_file_repair_lock(file_id.as_str()).await;
+        let _write_guard = tokio::time::timeout_at(deadline, write_lock.lock())
+            .await
+            .map_err(|_| ServiceError::Headless(HeadlessError::Busy))?;
+        let _vault_write_guard = self.write_guard(deadline).await?;
+        let file = self.ensure_vault_file_available(auth, file_id).await?;
+        if let Some(expected) = expected_revision
+            && expected != file.revision
+        {
+            return Err(ServiceError::Write(WriteError::RevisionMismatch));
+        }
+        let now = Utc::now();
+        match destination_folder.as_deref() {
+            Some(folder) => self
+                .store
+                .authorize_vault_file_move(
+                    auth,
+                    &file.path,
+                    &file.content,
+                    file.created_at,
+                    file.updated_at,
+                    folder,
+                    now,
+                )
+                .await
+                .map_err(ServiceError::Write)?,
+            None => self
+                .store
+                .authorize_vault_file_rename(
+                    auth,
+                    &file.path,
+                    &file.content,
+                    file.created_at,
+                    file.updated_at,
+                    &destination,
+                    now,
+                )
+                .await
+                .map_err(ServiceError::Write)?,
+        }
+        let filesystem = self.filesystem()?.clone();
+        if filesystem
+            .path_exists(&destination)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?
+            || filesystem
+                .dir_exists(&destination)
+                .await
+                .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::AlreadyExists {
+                path: destination,
+            }));
+        }
+        let renames = RenameMap::from([(file.path.clone(), destination.clone())]);
+        let plan = crate::relocation::plan_relocation(&self.store, auth, &filesystem, renames)
+            .await
+            .map_err(ServiceError::Write)?;
+        let applied = self.apply_relocation(plan, false, deadline).await?;
+        let revision = applied
+            .revisions
+            .get(&destination)
+            .cloned()
+            .unwrap_or_else(|| file.revision.clone());
+        Ok(VaultFileRelocationResponse {
+            id: NoteId::new(destination),
+            revision,
+            status,
+            operation_id: applied.operation_id,
+            local_projection: "pending",
+            rewritten: applied.rewritten,
+            rewritten_unreadable_count: applied.rewritten_unreadable,
+        })
+    }
+
+    fn filesystem(&self) -> Result<&Arc<FilesystemSource>, ServiceError> {
+        self.filesystem
+            .as_ref()
+            .ok_or_else(|| ServiceError::BadRequest("filesystem source is disabled".to_string()))
+    }
+
+    async fn lock_headless_write(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<HeadlessFilesystemGuard<'_>>, ServiceError> {
+        match self.headless.as_ref() {
+            Some(headless) => Ok(Some(
+                headless
+                    .lock_foreground_write_until(deadline)
+                    .await
+                    .map_err(ServiceError::Headless)?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Applies a relocation as one batch under one filesystem guard, projects
+    /// every result, and queues exactly one local-change entry for the batch.
+    async fn apply_relocation(
+        &self,
+        plan: crate::relocation::RelocationPlan,
+        directories_changed: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<AppliedRelocation, ServiceError> {
+        let filesystem = self.filesystem()?.clone();
+        let mut guard = self.lock_headless_write(deadline).await?;
+        let _projection_guard = filesystem.projection_lock.write().await;
+        let mut batch = crate::batch::VaultWriteBatch::new();
+        if let Err(error) =
+            crate::relocation::apply_relocation(&plan, &mut batch, &filesystem).await
+        {
+            return Err(ServiceError::Write(
+                batch.rollback(&filesystem).await.err().unwrap_or(error),
+            ));
+        }
+
+        let mut revisions = std::collections::BTreeMap::new();
+        let mut writes = Vec::new();
+        for create in &plan.creates {
+            revisions.insert(
+                create.path.clone(),
+                filesystem
+                    .read(&create.path)
+                    .await
+                    .map_err(ServiceError::FilesystemWrite)?
+                    .revision,
+            );
+            writes.push(
+                self.store
+                    .prepare_relocated_vault_write(
+                        &create.path,
+                        &create.content,
+                        create.created_at,
+                        create.updated_at,
+                    )
+                    .await,
+            );
+        }
+        for update in &plan.updates {
+            revisions.insert(
+                update.path.clone(),
+                filesystem
+                    .read(&update.path)
+                    .await
+                    .map_err(ServiceError::FilesystemWrite)?
+                    .revision,
+            );
+            writes.push(
+                self.store
+                    .prepare_relocated_vault_write(
+                        &update.path,
+                        &update.content,
+                        update.created_at,
+                        update.updated_at,
+                    )
+                    .await,
+            );
+        }
+
+        self.notify_headless_batch(
+            guard.as_mut(),
+            &plan.changed_paths(),
+            &plan.rename_pairs,
+            directories_changed,
+        )
+        .await;
+
+        let operation_id = writes
+            .first()
+            .map(|write| write.operation_id.clone())
+            .unwrap_or_default();
+        for write in writes {
+            let path = write.path.clone();
+            let revision = revisions.get(&path).cloned().unwrap_or_default();
+            self.finalize_prepared_write(write, &revision).await?;
+        }
+        for path in &plan.removes {
+            self.project_relocated_removal(path).await?;
+        }
+        drop(guard);
+        Ok(AppliedRelocation {
+            revisions,
+            rewritten: plan.rewritten,
+            rewritten_unreadable: plan.rewritten_unreadable,
+            moved_readable: plan.creates.iter().map(|c| c.path.clone()).collect(),
+            operation_id,
+        })
+    }
+
+    async fn project_relocated_removal(&self, path: &str) -> Result<(), ServiceError> {
+        let filesystem = self.filesystem()?;
+        match filesystem.is_path_ignored(path) {
+            Ok(true) => {
+                self.store.clear_local_projection_pending(path).await;
+                Ok(())
+            }
+            Ok(false) => {
+                self.store
+                    .delete_filesystem_file(&NoteId::new(path.to_string()))
+                    .await
+                    .map_err(ServiceError::Write)?;
+                self.store.clear_local_projection_pending(path).await;
+                Ok(())
+            }
+            Err(error) => {
+                warn!(error = %error, path_hash = %lookup_fingerprint("vault_file", path), "local removal committed, projection policy unavailable");
+                self.store
+                    .mark_local_projection_pending(
+                        path.to_string(),
+                        "",
+                        PersistenceFailureKind::Unknown,
+                    )
+                    .await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn notify_headless_batch(
+        &self,
+        mut guard: Option<&mut HeadlessFilesystemGuard<'_>>,
+        paths: &[String],
+        rename_pairs: &[crate::headless::LocalRenamePair],
+        directories_changed: bool,
+    ) {
+        let Some(headless) = self.headless.as_ref() else {
+            return;
+        };
+        if paths.is_empty() && rename_pairs.is_empty() && !directories_changed {
+            return;
+        }
+        let hint = crate::headless::LocalChangesHint {
+            paths: paths.to_vec(),
+            rename_pairs: rename_pairs.to_vec(),
+            directories_changed,
+            commit_trailers: Vec::new(),
+        };
+        let result = match guard.as_deref_mut() {
+            Some(guard) => guard.notify_local_changes(headless, &hint).await,
+            None => headless.notify_local_changes(&hint).await,
+        };
+        if let Err(error) = result {
+            warn!(error = %error, "batch is durable locally but the headless change hint was not recorded");
+        }
     }
 
     async fn sql_update(
@@ -1338,6 +2043,580 @@ pub enum ServiceError {
 }
 
 #[cfg(test)]
+mod relocation_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use chrono::Utc;
+    use tempfile::tempdir;
+
+    use super::{
+        CreateVaultFolderRequest, MoveVaultFileRequest, MoveVaultFolderRequest,
+        RenameVaultFileRequest, RenameVaultFolderRequest, ServiceError, VaultBridgeService,
+    };
+    use crate::authorization::{AccessMatcher, AccessPolicy, AccessRule, AuthContext, ContextName};
+    use crate::filesystem::FilesystemSource;
+    use crate::new_note::{NewNoteFileType, NewNoteRequest, WriteError};
+    use crate::store::{RecoveredVaultFileState, VaultStore};
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        source: Arc<FilesystemSource>,
+        store: VaultStore,
+        service: VaultBridgeService,
+        auth: AuthContext,
+    }
+
+    async fn fixture(policy: AccessPolicy) -> Fixture {
+        let store = VaultStore::new(10);
+        store
+            .set_authorization_config(BTreeMap::from([("agent".to_string(), policy)]))
+            .await;
+        let root = tempdir().unwrap();
+        let source = Arc::new(FilesystemSource::new(root.path()).unwrap());
+        let service = VaultBridgeService::new_with_filesystem(store.clone(), source.clone(), None);
+        let auth = AuthContext::new(ContextName::new("agent"), "test:agent".into());
+        Fixture {
+            root,
+            source,
+            store,
+            service,
+            auth,
+        }
+    }
+
+    async fn add_file(fixture: &Fixture, path: &str, content: &str) {
+        if let Some(parent) = std::path::Path::new(path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(fixture.root.path().join(parent)).unwrap();
+        }
+        let revision = fixture.source.create(path, content).await.unwrap();
+        fixture
+            .store
+            .project_filesystem_file(RecoveredVaultFileState {
+                path: path.to_string(),
+                content: content.to_string(),
+                file_type: NewNoteFileType::from_path(path).unwrap(),
+                couchdb_rev: revision,
+                created_at: Some(Utc::now()),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    fn readable_only() -> AccessPolicy {
+        AccessPolicy {
+            read: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            ..AccessPolicy::default()
+        }
+    }
+
+    fn move_and_edit_policy() -> AccessPolicy {
+        AccessPolicy {
+            read: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            create: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            edit: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            folders: crate::authorization::FolderPolicy {
+                create: vec![AccessRule::allow(AccessMatcher::allow_all())],
+                rename: vec![AccessRule::allow(AccessMatcher::allow_all())],
+                r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+                delete: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            },
+            ..AccessPolicy::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn move_works_on_a_readable_file_without_edit_rights() {
+        let fixture = fixture(AccessPolicy {
+            r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            ..readable_only()
+        })
+        .await;
+        add_file(&fixture, "Notes/Inbox/Note.md", "# Note\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas/Project")).unwrap();
+
+        let response = fixture
+            .service
+            .move_vault_file(
+                &fixture.auth,
+                MoveVaultFileRequest {
+                    id: "Notes/Inbox/Note.md".to_string(),
+                    to_folder: "Areas/Project".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect("a readable file may be moved without edit rights");
+
+        assert_eq!(response.id.as_str(), "Areas/Project/Note.md");
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Areas/Project/Note.md")).unwrap(),
+            "# Note\n"
+        );
+        assert!(!fixture.root.path().join("Notes/Inbox/Note.md").exists());
+    }
+
+    #[tokio::test]
+    async fn rename_requires_edit_rights() {
+        let fixture = fixture(AccessPolicy {
+            r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            ..readable_only()
+        })
+        .await;
+        add_file(&fixture, "Notes/Inbox/Note.md", "# Note\n").await;
+
+        let error = fixture
+            .service
+            .rename_vault_file(
+                &fixture.auth,
+                RenameVaultFileRequest {
+                    id: "Notes/Inbox/Note.md".to_string(),
+                    name: "Renamed".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect_err("rename follows edit");
+        assert!(
+            matches!(
+                error,
+                ServiceError::Write(WriteError::PolicyDenied {
+                    operation: "edit",
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        assert!(fixture.root.path().join("Notes/Inbox/Note.md").exists());
+    }
+
+    #[tokio::test]
+    async fn rename_keeps_the_folder_and_preserves_the_extension() {
+        let fixture = fixture(move_and_edit_policy()).await;
+        add_file(&fixture, "Notes/Inbox/draft.md", "# Draft\n").await;
+
+        let response = fixture
+            .service
+            .rename_vault_file(
+                &fixture.auth,
+                RenameVaultFileRequest {
+                    id: "Notes/Inbox/draft.md".to_string(),
+                    name: "Inbox plan".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect("rename");
+
+        assert_eq!(response.id.as_str(), "Notes/Inbox/Inbox plan.md");
+        assert_eq!(response.status, "renamed");
+        assert!(!fixture.root.path().join("Notes/Inbox/draft.md").exists());
+    }
+
+    #[tokio::test]
+    async fn move_refuses_a_missing_destination_folder_and_a_collision() {
+        let fixture = fixture(move_and_edit_policy()).await;
+        add_file(&fixture, "Notes/Note.md", "# Note\n").await;
+        add_file(&fixture, "Areas/Note.md", "# Other\n").await;
+
+        let missing = fixture
+            .service
+            .move_vault_file(
+                &fixture.auth,
+                MoveVaultFileRequest {
+                    id: "Notes/Note.md".to_string(),
+                    to_folder: "Missing".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect_err("missing folder");
+        assert!(matches!(
+            missing,
+            ServiceError::Write(WriteError::InvalidUpdate { .. })
+        ));
+
+        let collision = fixture
+            .service
+            .move_vault_file(
+                &fixture.auth,
+                MoveVaultFileRequest {
+                    id: "Notes/Note.md".to_string(),
+                    to_folder: "Areas".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect_err("collision");
+        assert!(matches!(
+            collision,
+            ServiceError::Write(WriteError::AlreadyExists { .. })
+        ));
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Notes/Note.md")).unwrap(),
+            "# Note\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_rewrites_links_everywhere_including_unreadable_files() {
+        let fixture = fixture(AccessPolicy {
+            read: vec![
+                AccessRule::deny(AccessMatcher {
+                    path_prefix: Some("Private".to_string()),
+                    ..Default::default()
+                }),
+                AccessRule::allow(AccessMatcher::allow_all()),
+            ],
+            r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            folders: crate::authorization::FolderPolicy {
+                create: vec![AccessRule::allow(AccessMatcher::allow_all())],
+                ..Default::default()
+            },
+            ..AccessPolicy::default()
+        })
+        .await;
+        add_file(&fixture, "Notes/Alpha.md", "# Alpha\n").await;
+        add_file(
+            &fixture,
+            "Notes/Index.md",
+            "See [[Notes/Alpha]] and [x](../Notes/Alpha.md).\n",
+        )
+        .await;
+        add_file(&fixture, "Private/Secret.md", "Also [[Notes/Alpha]].\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+
+        let response = fixture
+            .service
+            .move_vault_file(
+                &fixture.auth,
+                MoveVaultFileRequest {
+                    id: "Notes/Alpha.md".to_string(),
+                    to_folder: "Areas".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect("move");
+
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Notes/Index.md")).unwrap(),
+            "See [[Areas/Alpha]] and [x](../Areas/Alpha.md).\n"
+        );
+        assert_eq!(response.rewritten, vec!["Notes/Index.md".to_string()]);
+        // The unreadable file is rewritten, but disclosed only as a count.
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Private/Secret.md")).unwrap(),
+            "Also [[Areas/Alpha]].\n"
+        );
+        assert_eq!(response.rewritten_unreadable_count, 1);
+    }
+
+    #[tokio::test]
+    async fn canvas_files_move_and_rewrite_references() {
+        let fixture = fixture(move_and_edit_policy()).await;
+        let canvas = |file: &str| {
+            format!(
+                "{{\n\t\"nodes\":[\n\t\t{{\"id\":\"n1\",\"type\":\"file\",\"file\":\"{file}\",\"x\":0,\"y\":0,\"width\":400,\"height\":400}}\n\t],\n\t\"edges\":[]\n}}"
+            )
+        };
+        add_file(&fixture, "Notes/Note?.md", "# Note\n").await;
+        add_file(&fixture, "Notes/Board.canvas", &canvas("Notes/Note?.md")).await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+
+        let response = fixture
+            .service
+            .move_vault_file(
+                &fixture.auth,
+                MoveVaultFileRequest {
+                    id: "Notes/Note?.md".to_string(),
+                    to_folder: "Areas".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect("canvas move");
+
+        assert_eq!(response.id.as_str(), "Areas/Note?.md");
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Notes/Board.canvas")).unwrap(),
+            canvas("Areas/Note?.md")
+        );
+    }
+
+    #[tokio::test]
+    async fn folder_create_uses_depth_rules_and_refuses_top_level() {
+        let fixture = fixture(AccessPolicy {
+            folders: crate::authorization::FolderPolicy {
+                create: vec![AccessRule::allow(AccessMatcher {
+                    min_depth: Some(2),
+                    ..Default::default()
+                })],
+                ..Default::default()
+            },
+            ..AccessPolicy::default()
+        })
+        .await;
+
+        let refused = fixture
+            .service
+            .create_vault_folder(
+                &fixture.auth,
+                CreateVaultFolderRequest {
+                    path: "Projects".to_string(),
+                },
+            )
+            .await
+            .expect_err("a top-level folder is refused by min_depth");
+        assert!(matches!(
+            refused,
+            ServiceError::Write(WriteError::PolicyDenied {
+                operation: "folders:create",
+                ..
+            })
+        ));
+
+        std::fs::create_dir_all(fixture.root.path().join("Projects")).unwrap();
+        let created = fixture
+            .service
+            .create_vault_folder(
+                &fixture.auth,
+                CreateVaultFolderRequest {
+                    path: "Projects/2026".to_string(),
+                },
+            )
+            .await
+            .expect("a subfolder is allowed");
+        assert_eq!(created.status, "created");
+        assert!(fixture.root.path().join("Projects/2026").is_dir());
+    }
+
+    #[tokio::test]
+    async fn a_created_folder_is_usable_as_a_move_destination_and_for_create() {
+        let fixture = fixture(move_and_edit_policy()).await;
+        add_file(&fixture, "Notes/Note.md", "# Note\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+        fixture
+            .service
+            .create_vault_folder(
+                &fixture.auth,
+                CreateVaultFolderRequest {
+                    path: "Areas/Project".to_string(),
+                },
+            )
+            .await
+            .expect("create folder");
+
+        let moved = fixture
+            .service
+            .move_vault_file(
+                &fixture.auth,
+                MoveVaultFileRequest {
+                    id: "Notes/Note.md".to_string(),
+                    to_folder: "Areas/Project".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect("move into the created folder");
+        assert_eq!(moved.id.as_str(), "Areas/Project/Note.md");
+
+        let created = fixture
+            .service
+            .create_vault_file(
+                &fixture.auth,
+                NewNoteRequest {
+                    title: "From agent".to_string(),
+                    content: "# New\n".to_string(),
+                    template_id: None,
+                    file_type: NewNoteFileType::Md,
+                    folder: Some("Areas/Project".to_string()),
+                },
+            )
+            .await
+            .expect("create in the created folder");
+        assert!(created.id.as_str().starts_with("Areas/Project/"));
+    }
+
+    #[tokio::test]
+    async fn create_in_a_missing_folder_is_refused() {
+        let fixture = fixture(move_and_edit_policy()).await;
+        let error = fixture
+            .service
+            .create_vault_file(
+                &fixture.auth,
+                NewNoteRequest {
+                    title: "Note".to_string(),
+                    content: "# New\n".to_string(),
+                    template_id: None,
+                    file_type: NewNoteFileType::Md,
+                    folder: Some("Missing".to_string()),
+                },
+            )
+            .await
+            .expect_err("the folder must exist");
+        assert!(
+            matches!(
+                error,
+                ServiceError::Write(WriteError::InvalidUpdate { .. })
+                    | ServiceError::Write(WriteError::PathNotAllowed { .. })
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn folder_delete_refuses_a_folder_with_content() {
+        let fixture = fixture(move_and_edit_policy()).await;
+        add_file(&fixture, "Areas/Project/Note.md", "# Note\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas/Empty")).unwrap();
+
+        let refused = fixture
+            .service
+            .delete_vault_folder(&fixture.auth, "Areas/Project")
+            .await
+            .expect_err("a folder with a file is not empty");
+        assert!(matches!(
+            refused,
+            ServiceError::Write(WriteError::InvalidUpdate { .. })
+        ));
+
+        fixture
+            .service
+            .delete_vault_folder(&fixture.auth, "Areas/Empty")
+            .await
+            .expect("an empty folder is deleted");
+        assert!(!fixture.root.path().join("Areas/Empty").exists());
+    }
+
+    #[tokio::test]
+    async fn folder_rename_moves_every_file_and_rewrites_links() {
+        let fixture = fixture(move_and_edit_policy()).await;
+        add_file(&fixture, "Areas/Project/Note.md", "# Note\n").await;
+        add_file(&fixture, "Areas/Project/Deep/Idea.md", "Up: [[../Note]]\n").await;
+        add_file(&fixture, "Notes/Index.md", "Link [[Areas/Project/Note]].\n").await;
+
+        let response = fixture
+            .service
+            .rename_vault_folder(
+                &fixture.auth,
+                RenameVaultFolderRequest {
+                    path: "Areas/Project".to_string(),
+                    name: "Programme".to_string(),
+                },
+            )
+            .await
+            .expect("folder rename");
+
+        assert_eq!(response.path, "Areas/Programme");
+        assert!(fixture.root.path().join("Areas/Programme/Note.md").exists());
+        assert!(
+            fixture
+                .root
+                .path()
+                .join("Areas/Programme/Deep/Idea.md")
+                .exists()
+        );
+        assert!(!fixture.root.path().join("Areas/Project").exists());
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Notes/Index.md")).unwrap(),
+            "Link [[Areas/Programme/Note]].\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Areas/Programme/Deep/Idea.md"))
+                .unwrap(),
+            "Up: [[../Note]]\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn folder_move_refuses_when_the_destination_rules_fail() {
+        let fixture = fixture(AccessPolicy {
+            read: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            folders: crate::authorization::FolderPolicy {
+                r#move: vec![
+                    AccessRule::deny(AccessMatcher {
+                        path_prefix: Some("Archive".to_string()),
+                        ..Default::default()
+                    }),
+                    AccessRule::allow(AccessMatcher::allow_all()),
+                ],
+                ..Default::default()
+            },
+            ..AccessPolicy::default()
+        })
+        .await;
+        add_file(&fixture, "Areas/Project/Note.md", "# Note\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Archive")).unwrap();
+
+        let error = fixture
+            .service
+            .move_vault_folder(
+                &fixture.auth,
+                MoveVaultFolderRequest {
+                    path: "Areas/Project".to_string(),
+                    parent: "Archive".to_string(),
+                },
+            )
+            .await
+            .expect_err("the destination rule denies the move");
+        assert!(matches!(
+            error,
+            ServiceError::Write(WriteError::PolicyDenied {
+                operation: "folders:move",
+                ..
+            })
+        ));
+        assert!(fixture.root.path().join("Areas/Project/Note.md").exists());
+    }
+
+    #[tokio::test]
+    async fn folder_rename_is_refused_without_naming_an_unreadable_file() {
+        let fixture = fixture(AccessPolicy {
+            read: vec![
+                AccessRule::deny(AccessMatcher {
+                    path_prefix: Some("Areas/Project/Private".to_string()),
+                    ..Default::default()
+                }),
+                AccessRule::allow(AccessMatcher::allow_all()),
+            ],
+            r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            folders: crate::authorization::FolderPolicy {
+                rename: vec![AccessRule::allow(AccessMatcher::allow_all())],
+                ..Default::default()
+            },
+            ..AccessPolicy::default()
+        })
+        .await;
+        add_file(&fixture, "Areas/Project/Note.md", "# Note\n").await;
+        add_file(&fixture, "Areas/Project/Private/Hidden.md", "# Hidden\n").await;
+
+        let error = fixture
+            .service
+            .rename_vault_folder(
+                &fixture.auth,
+                RenameVaultFolderRequest {
+                    path: "Areas/Project".to_string(),
+                    name: "Programme".to_string(),
+                },
+            )
+            .await
+            .expect_err("an unreadable file inside refuses the rename");
+        let message = format!("{error:?}");
+        assert!(!message.contains("Hidden.md"), "{message}");
+        assert!(matches!(
+            error,
+            ServiceError::Write(WriteError::PolicyDenied { .. })
+        ));
+        assert!(fixture.root.path().join("Areas/Project/Note.md").exists());
+    }
+}
+
+#[cfg(test)]
 mod obts_tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -1409,6 +2688,7 @@ mod obts_tests {
             .into(),
             template_id: None,
             file_type,
+            folder: None,
         };
         let note = service
             .create_note(&auth, new_request(NewNoteFileType::Md))
@@ -1913,6 +3193,7 @@ mod obts_tests {
             content: "Body".into(),
             template_id: None,
             file_type: NewNoteFileType::Md,
+            folder: None,
         };
 
         let long = service
@@ -2006,6 +3287,7 @@ mod obts_tests {
                         content: r#"{"nodes":[{"id":"a"}]}"#.into(),
                         template_id: None,
                         file_type: NewNoteFileType::Canvas,
+                        folder: None,
                     },
                 )
                 .await,
@@ -2019,7 +3301,8 @@ mod obts_tests {
                     content: r#"{"nodes":[{"id":"a1","type":"text","text":"Step one","x":0,"y":0,"width":200,"height":60}],"edges":[]}"#.into(),
                     template_id: None,
                     file_type: NewNoteFileType::Canvas,
-                },
+                folder: None,
+            },
             )
             .await
             .unwrap();

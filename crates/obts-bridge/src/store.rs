@@ -3810,6 +3810,195 @@ impl VaultStore {
         Ok(response)
     }
 
+    /// Authorization view of one vault file: the indexed note when it is a
+    /// Markdown note, otherwise the raw file's own policy metadata.
+    pub(crate) async fn policy_note_for_vault_file(
+        &self,
+        path: &str,
+        content: &str,
+        created_at: Option<DateTime<Utc>>,
+        updated_at: DateTime<Utc>,
+    ) -> PolicyNote {
+        if crate::livesync::is_markdown_note_path(path) {
+            let guard = self.inner.read().await;
+            if let Some(note) = guard.notes.get(&NoteId::new(path.to_string())) {
+                return policy_note_from_stored(note);
+            }
+        }
+        raw_file_policy_note(path, content, created_at, updated_at)
+    }
+
+    /// A move needs `move` on the source file and on the destination folder, and
+    /// the context must be able to read the file at its destination: a move may
+    /// not cross into or out of a folder the context cannot read.
+    pub(crate) async fn authorize_vault_file_move(
+        &self,
+        auth: &AuthContext,
+        path: &str,
+        content: &str,
+        created_at: Option<DateTime<Utc>>,
+        updated_at: DateTime<Utc>,
+        destination_folder: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), WriteError> {
+        let config = self.authorization_config().await;
+        let note = self
+            .policy_note_for_vault_file(path, content, created_at, updated_at)
+            .await;
+        if !policy_allows(&config, auth, "read", &note, now) {
+            return Err(WriteError::NotFound {
+                path: path.to_string(),
+            });
+        }
+        if !policy_allows(&config, auth, "move", &note, now) {
+            return Err(WriteError::PolicyDenied {
+                operation: "move",
+                path: path.to_string(),
+                reason: "no matching move rule for the source file".to_string(),
+            });
+        }
+        if !policy_allows(
+            &config,
+            auth,
+            "move",
+            PolicyTarget::Folder {
+                path: destination_folder,
+            },
+            now,
+        ) {
+            return Err(WriteError::PolicyDenied {
+                operation: "move",
+                path: destination_folder.to_string(),
+                reason: "no matching move rule for the destination folder".to_string(),
+            });
+        }
+        let mut destination_note = note;
+        destination_note.path = destination_path_in(destination_folder, path);
+        if !policy_allows(&config, auth, "read", &destination_note, now) {
+            return Err(WriteError::PolicyDenied {
+                operation: "move",
+                path: destination_folder.to_string(),
+                reason: "the destination folder is not readable in this context".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// A rename keeps the folder and changes the name, so it follows the `edit`
+    /// right, and the context must still be able to read the new path.
+    pub(crate) async fn authorize_vault_file_rename(
+        &self,
+        auth: &AuthContext,
+        path: &str,
+        content: &str,
+        created_at: Option<DateTime<Utc>>,
+        updated_at: DateTime<Utc>,
+        destination_path: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), WriteError> {
+        let config = self.authorization_config().await;
+        let note = self
+            .policy_note_for_vault_file(path, content, created_at, updated_at)
+            .await;
+        if !policy_allows(&config, auth, "read", &note, now) {
+            return Err(WriteError::NotFound {
+                path: path.to_string(),
+            });
+        }
+        if !policy_allows(&config, auth, "edit", &note, now) {
+            return Err(WriteError::PolicyDenied {
+                operation: "edit",
+                path: path.to_string(),
+                reason: "no matching edit rule for the renamed file".to_string(),
+            });
+        }
+        let mut destination_note = note;
+        destination_note.path = destination_path.to_string();
+        if !policy_allows(&config, auth, "read", &destination_note, now) {
+            return Err(WriteError::PolicyDenied {
+                operation: "edit",
+                path: path.to_string(),
+                reason: "the renamed file would not be readable in this context".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Folder operations are decided by the `folders:` rules on the folder path,
+    /// and for rename and move on the destination folder as well.
+    pub(crate) async fn authorize_vault_folder_operation(
+        &self,
+        auth: &AuthContext,
+        operation: &'static str,
+        path: &str,
+        destination: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(), WriteError> {
+        let config = self.authorization_config().await;
+        if !policy_allows(&config, auth, operation, PolicyTarget::Folder { path }, now) {
+            return Err(WriteError::PolicyDenied {
+                operation,
+                path: path.to_string(),
+                reason: format!("no matching {operation} rule for the folder"),
+            });
+        }
+        if let Some(destination) = destination
+            && !policy_allows(
+                &config,
+                auth,
+                operation,
+                PolicyTarget::Folder { path: destination },
+                now,
+            )
+        {
+            return Err(WriteError::PolicyDenied {
+                operation,
+                path: destination.to_string(),
+                reason: format!("no matching {operation} rule for the destination folder"),
+            });
+        }
+        Ok(())
+    }
+
+    /// A prepared projection for a file that changed path or content outside the
+    /// ordinary create/edit requests: a moved file or one whose links changed.
+    pub(crate) async fn prepare_relocated_vault_write(
+        &self,
+        path: &str,
+        content: &str,
+        created_at: Option<DateTime<Utc>>,
+        updated_at: DateTime<Utc>,
+    ) -> PreparedVaultWrite {
+        let file_type = file_type_from_path(path);
+        let note = file_type.is_markdown().then(|| {
+            let max_link_context_chars = self
+                .settings
+                .try_read()
+                .map(|settings| settings.max_link_context_chars)
+                .unwrap_or(0);
+            note_input_from_raw_markdown(
+                path,
+                content,
+                "",
+                created_at,
+                updated_at,
+                max_link_context_chars,
+            )
+        });
+        PreparedVaultWrite {
+            body_lease: None,
+            path: path.to_string(),
+            content: content.to_string(),
+            file_type,
+            created_at,
+            updated_at,
+            note,
+            mark_created: false,
+            expected_couchdb_rev: None,
+            operation_id: write_operation_id(path, content, updated_at),
+        }
+    }
+
     pub async fn prepare_edit_vault_file_write(
         &self,
         auth: &AuthContext,
@@ -5107,6 +5296,12 @@ fn vault_file_readable_for_policy_from_inner(
 
 /// Authorization view of a non-Markdown vault file. Canvas files carry tags and
 /// an owner in `metadata.frontmatter`; Bases files carry neither.
+/// The vault path a file would have inside `folder`, keeping its file name.
+fn destination_path_in(folder: &str, path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    format!("{folder}/{name}")
+}
+
 pub(crate) fn raw_file_policy_note(
     path: &str,
     content: &str,

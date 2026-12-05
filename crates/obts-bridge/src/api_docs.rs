@@ -476,6 +476,10 @@ pub(crate) fn openapi_spec() -> Value {
                             "type": "string",
                             "enum": ["md", "base", "canvas"],
                             "default": "md"
+                        },
+                        "folder": {
+                            "type": "string",
+                            "description": "Existing vault folder to create the file in instead of new_note.base_path."
                         }
                     }
                 },
@@ -491,6 +495,87 @@ pub(crate) fn openapi_spec() -> Value {
                         "file_type": {"type": "string", "enum": ["md", "base", "canvas"]},
                         "indexed_as_note": {"type": "boolean"},
                         "local_projection": {"type": "string", "enum": ["applied", "pending"]},
+                        "operation_id": {"type": "string"}
+                    }
+                },
+                "MoveVaultFileRequest": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "to_folder"],
+                    "properties": {
+                        "id": {"type": "string", "description": "Vault-relative file path to move."},
+                        "to_folder": {"type": "string", "description": "Existing destination folder."},
+                        "expected_revision": {"type": "string", "pattern": "^v1:sha256:[0-9a-f]{64}$", "description": "Optional revision of the source bytes."}
+                    }
+                },
+                "RenameVaultFileRequest": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "name"],
+                    "properties": {
+                        "id": {"type": "string", "description": "Vault-relative file path to rename."},
+                        "name": {"type": "string", "description": "Literal new file name; the extension is preserved and cannot change."},
+                        "expected_revision": {"type": "string", "pattern": "^v1:sha256:[0-9a-f]{64}$", "description": "Optional revision of the source bytes."}
+                    }
+                },
+                "CreateVaultFolderRequest": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path"],
+                    "properties": {
+                        "path": {"type": "string", "description": "Vault-relative folder path whose parent exists."}
+                    }
+                },
+                "RenameVaultFolderRequest": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path", "name"],
+                    "properties": {
+                        "path": {"type": "string"},
+                        "name": {"type": "string", "description": "New folder name, without a path."}
+                    }
+                },
+                "MoveVaultFolderRequest": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path", "parent"],
+                    "properties": {
+                        "path": {"type": "string"},
+                        "parent": {"type": "string", "description": "Existing destination parent folder."}
+                    }
+                },
+                "VaultFileRelocationResponse": {
+                    "type": "object",
+                    "required": ["id", "revision", "status", "operation_id", "local_projection", "rewritten", "rewritten_unreadable_count"],
+                    "properties": {
+                        "id": {"type": "string"},
+                        "revision": {"type": "string", "pattern": "^v1:sha256:[0-9a-f]{64}$"},
+                        "status": {"type": "string", "enum": ["moved", "renamed"]},
+                        "operation_id": {"type": "string"},
+                        "local_projection": {"type": "string", "enum": ["applied", "pending"]},
+                        "rewritten": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Rewritten files this context may read."
+                        },
+                        "rewritten_unreadable_count": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Rewritten files this context may not read; never named."
+                        }
+                    }
+                },
+                "VaultFolderResponse": {
+                    "type": "object",
+                    "required": ["path", "status", "local_projection", "files_moved", "files_moved_unreadable_count", "rewritten", "rewritten_unreadable_count", "operation_id"],
+                    "properties": {
+                        "path": {"type": "string"},
+                        "status": {"type": "string", "enum": ["created", "renamed", "moved", "deleted"]},
+                        "local_projection": {"type": "string", "enum": ["applied", "pending"]},
+                        "files_moved": {"type": "array", "items": {"type": "string"}},
+                        "files_moved_unreadable_count": {"type": "integer", "minimum": 0},
+                        "rewritten": {"type": "array", "items": {"type": "string"}},
+                        "rewritten_unreadable_count": {"type": "integer", "minimum": 0},
                         "operation_id": {"type": "string"}
                     }
                 },
@@ -1208,6 +1293,154 @@ pub(crate) fn openapi_spec() -> Value {
                         "412": json_response("#/components/schemas/ApiError", "expected_revision does not match the current whole-file revision"),
                         "428": json_response("#/components/schemas/ApiError", "expected_revision is required"),
                         "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")
+                    }
+                }
+            },
+            "/api/v1/vault-files/move": {
+                "post": {
+                    "tags": ["obts_bridge"],
+                    "summary": "Move a vault file into another existing folder",
+                    "description": "Rewrites links to the file across the vault and queues one local change for the whole batch. The file is named by `id` in the body because a vault path contains slashes.",
+                    "security": [{"api_key": []}],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/MoveVaultFileRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": json_response("#/components/schemas/VaultFileRelocationResponse", "File moved and locally projected"),
+                        "202": json_response("#/components/schemas/VaultFileRelocationResponse", "Source committed; local projection pending"),
+                        "400": json_response("#/components/schemas/ApiError", "Invalid destination folder"),
+                        "401": json_response("#/components/schemas/ApiError", "Missing or invalid API key"),
+                        "403": json_response("#/components/schemas/ApiError", "Move denied by context policy for the file or the destination folder"),
+                        "404": json_response("#/components/schemas/ApiError", "File not found or not visible"),
+                        "409": json_response("#/components/schemas/ApiError", "A file already exists at the destination"),
+                        "412": json_response("#/components/schemas/ApiError", "expected_revision does not match the current whole-file revision"),
+                        "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")
+                    }
+                }
+            },
+            "/api/v1/vault-files/rename": {
+                "post": {
+                    "tags": ["obts_bridge"],
+                    "summary": "Rename a vault file in place",
+                    "description": "Rename changes the file name only. The extension is preserved and links are rewritten across the vault. The file is named by `id` in the body because a vault path contains slashes.",
+                    "security": [{"api_key": []}],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/RenameVaultFileRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": json_response("#/components/schemas/VaultFileRelocationResponse", "File renamed and locally projected"),
+                        "202": json_response("#/components/schemas/VaultFileRelocationResponse", "Source committed; local projection pending"),
+                        "400": json_response("#/components/schemas/ApiError", "Invalid file name"),
+                        "401": json_response("#/components/schemas/ApiError", "Missing or invalid API key"),
+                        "403": json_response("#/components/schemas/ApiError", "Rename denied by context policy"),
+                        "404": json_response("#/components/schemas/ApiError", "File not found or not visible"),
+                        "409": json_response("#/components/schemas/ApiError", "A file already exists under that name"),
+                        "412": json_response("#/components/schemas/ApiError", "expected_revision does not match the current whole-file revision"),
+                        "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")
+                    }
+                }
+            },
+            "/api/v1/vault-folders": {
+                "post": {
+                    "tags": ["obts_bridge"],
+                    "summary": "Create an empty vault folder",
+                    "security": [{"api_key": []}],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/CreateVaultFolderRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": json_response("#/components/schemas/VaultFolderResponse", "Folder created"),
+                        "202": json_response("#/components/schemas/VaultFolderResponse", "Local folder queued for the next capture"),
+                        "400": json_response("#/components/schemas/ApiError", "Invalid folder path"),
+                        "401": json_response("#/components/schemas/ApiError", "Missing or invalid API key"),
+                        "403": json_response("#/components/schemas/ApiError", "Folder create denied by context policy"),
+                        "409": json_response("#/components/schemas/ApiError", "The folder already exists")
+                    }
+                }
+            },
+            "/api/v1/vault-folders/rename": {
+                "post": {
+                    "tags": ["obts_bridge"],
+                    "summary": "Rename a vault folder in place",
+                    "security": [{"api_key": []}],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/RenameVaultFolderRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": json_response("#/components/schemas/VaultFolderResponse", "Folder renamed"),
+                        "202": json_response("#/components/schemas/VaultFolderResponse", "Source committed; local projection pending"),
+                        "400": json_response("#/components/schemas/ApiError", "Invalid folder name"),
+                        "401": json_response("#/components/schemas/ApiError", "Missing or invalid API key"),
+                        "403": json_response("#/components/schemas/ApiError", "Rename denied by policy or the folder holds an unreadable file"),
+                        "404": json_response("#/components/schemas/ApiError", "Folder not found"),
+                        "409": json_response("#/components/schemas/ApiError", "The destination folder already exists"),
+                        "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")
+                    }
+                }
+            },
+            "/api/v1/vault-folders/move": {
+                "post": {
+                    "tags": ["obts_bridge"],
+                    "summary": "Move a vault folder under another existing folder",
+                    "security": [{"api_key": []}],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/MoveVaultFolderRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": json_response("#/components/schemas/VaultFolderResponse", "Folder moved"),
+                        "202": json_response("#/components/schemas/VaultFolderResponse", "Source committed; local projection pending"),
+                        "400": json_response("#/components/schemas/ApiError", "Invalid source or destination folder"),
+                        "401": json_response("#/components/schemas/ApiError", "Missing or invalid API key"),
+                        "403": json_response("#/components/schemas/ApiError", "Move denied by policy or the folder holds an unreadable file"),
+                        "404": json_response("#/components/schemas/ApiError", "Folder not found"),
+                        "409": json_response("#/components/schemas/ApiError", "The destination folder already exists"),
+                        "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")
+                    }
+                }
+            },
+            "/api/v1/vault-folders/{path}": {
+                "delete": {
+                    "tags": ["obts_bridge"],
+                    "summary": "Delete an empty vault folder",
+                    "security": [{"api_key": []}],
+                    "parameters": [{
+                        "name": "path",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }],
+                    "responses": {
+                        "200": json_response("#/components/schemas/VaultFolderResponse", "Folder deleted"),
+                        "202": json_response("#/components/schemas/VaultFolderResponse", "Local folder removal queued for the next capture"),
+                        "400": json_response("#/components/schemas/ApiError", "Folder is not empty"),
+                        "401": json_response("#/components/schemas/ApiError", "Missing or invalid API key"),
+                        "403": json_response("#/components/schemas/ApiError", "Folder delete denied by context policy"),
+                        "404": json_response("#/components/schemas/ApiError", "Folder not found")
                     }
                 }
             },

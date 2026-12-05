@@ -1,0 +1,256 @@
+//! Planning and applying a move, rename, or folder relocation.
+//!
+//! A relocation changes paths and rewrites the links that point at them. The
+//! plan is computed entirely from reads before the first byte is written, so a
+//! policy refusal, a collision or a missing destination folder refuses without
+//! touching the vault, and the whole batch is then applied through one
+//! [`VaultWriteBatch`] under one filesystem guard.
+
+use std::collections::BTreeSet;
+
+use chrono::{DateTime, Utc};
+
+use crate::authorization::AuthContext;
+use crate::batch::VaultWriteBatch;
+use crate::filesystem::{FilesystemError, FilesystemSource};
+use crate::headless::LocalRenamePair;
+use crate::links::{
+    LinkRewriteContext, RenameMap, VaultLinkIndex, rewrite_canvas_links, rewrite_markdown_links,
+};
+use crate::new_note::{NewNoteFileType, WriteError};
+use crate::store::{VaultStore, file_type_from_path};
+
+/// One file that will be created at a new path by this relocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlannedCreate {
+    pub path: String,
+    pub content: String,
+    pub file_type: NewNoteFileType,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One existing file whose links changed in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlannedUpdate {
+    pub path: String,
+    pub content: String,
+    pub expected_revision: String,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Everything a relocation will do, computed before anything is written.
+#[derive(Debug, Default)]
+pub(crate) struct RelocationPlan {
+    pub creates: Vec<PlannedCreate>,
+    pub updates: Vec<PlannedUpdate>,
+    pub removes: Vec<String>,
+    pub directory_creates: Vec<String>,
+    pub directory_removes: Vec<String>,
+    pub rename_pairs: Vec<LocalRenamePair>,
+    /// Files whose content changed and that this context may read.
+    pub rewritten: Vec<String>,
+    /// Files whose content changed but that this context may not read.
+    pub rewritten_unreadable: usize,
+}
+
+impl RelocationPlan {
+    /// Every path the batch touches, for the local-change hint.
+    pub fn changed_paths(&self) -> Vec<String> {
+        let mut paths: BTreeSet<String> = BTreeSet::new();
+        paths.extend(self.creates.iter().map(|create| create.path.clone()));
+        paths.extend(self.updates.iter().map(|update| update.path.clone()));
+        paths.extend(self.removes.iter().cloned());
+        paths.into_iter().collect()
+    }
+}
+
+/// Plans a relocation of `renames` (old path to new path) over the vault.
+///
+/// Every supported file is read once: a moved file is rewritten as its own
+/// destination, and every other file is rewritten when it mentions a moved
+/// path. A rewrite is mechanical, so it happens even in files this context
+/// cannot read; those are only counted, never named.
+pub(crate) async fn plan_relocation(
+    store: &VaultStore,
+    auth: &AuthContext,
+    filesystem: &FilesystemSource,
+    renames: RenameMap,
+) -> Result<RelocationPlan, WriteError> {
+    let paths =
+        filesystem
+            .list_supported_files()
+            .await
+            .map_err(|error| WriteError::InvalidUpdate {
+                reason: error.to_string(),
+            })?;
+    let old_index = VaultLinkIndex::new(paths.iter().cloned());
+    let new_index = VaultLinkIndex::new(
+        paths
+            .iter()
+            .map(|path| renames.get(path).cloned().unwrap_or_else(|| path.clone())),
+    );
+    let needles = renames
+        .keys()
+        .flat_map(|path| mention_needles(path))
+        .collect::<BTreeSet<String>>();
+
+    let mut plan = RelocationPlan::default();
+    for path in &paths {
+        let destination = renames.get(path).cloned().unwrap_or_else(|| path.clone());
+        let moved = destination != *path;
+        let file = filesystem
+            .read(path)
+            .await
+            .map_err(|error| map_filesystem_error(path, error))?;
+        let mentions = needles
+            .iter()
+            .any(|needle| file.content.contains(needle.as_str()));
+        if !moved && !mentions {
+            continue;
+        }
+        let context = LinkRewriteContext {
+            source_old: path,
+            source_new: &destination,
+            old_index: &old_index,
+            new_index: &new_index,
+            renamed: &renames,
+        };
+        let rewritten = rewrite_content(&file.content, &context, &renames);
+        let changed = rewritten
+            .as_deref()
+            .is_some_and(|text| text != file.content);
+        if moved {
+            plan.creates.push(PlannedCreate {
+                path: destination.clone(),
+                content: rewritten.clone().unwrap_or_else(|| file.content.clone()),
+                file_type: file_type_from_path(&destination),
+                created_at: file.created_at,
+                updated_at: file.updated_at,
+            });
+            plan.removes.push(path.clone());
+            plan.rename_pairs.push(LocalRenamePair {
+                source_path: path.clone(),
+                destination_path: destination.clone(),
+            });
+        } else if let Some(content) = rewritten.clone() {
+            plan.updates.push(PlannedUpdate {
+                path: path.clone(),
+                content,
+                expected_revision: file.revision.clone(),
+                created_at: file.created_at,
+                updated_at: file.updated_at,
+            });
+        } else {
+            continue;
+        }
+        if changed || (moved && rewritten.is_some()) {
+            if store.source_file_readable(auth, &file).await {
+                plan.rewritten
+                    .push(if moved { destination } else { path.clone() });
+            } else {
+                plan.rewritten_unreadable += 1;
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// Applies a plan to the vault through the batch journal.
+pub(crate) async fn apply_relocation(
+    plan: &RelocationPlan,
+    batch: &mut VaultWriteBatch,
+    filesystem: &FilesystemSource,
+) -> Result<(), WriteError> {
+    for directory in &plan.directory_creates {
+        batch
+            .create_dir(filesystem, directory)
+            .await
+            .map_err(|error| WriteError::InvalidUpdate {
+                reason: error.to_string(),
+            })?;
+    }
+    for create in &plan.creates {
+        batch
+            .create_file(filesystem, &create.path, &create.content)
+            .await
+            .map_err(|error| WriteError::InvalidUpdate {
+                reason: error.to_string(),
+            })?;
+    }
+    for update in &plan.updates {
+        batch
+            .update_file(
+                filesystem,
+                &update.path,
+                &update.content,
+                Some(&update.expected_revision),
+            )
+            .await
+            .map_err(|error| WriteError::InvalidUpdate {
+                reason: error.to_string(),
+            })?;
+    }
+    for remove in &plan.removes {
+        batch
+            .remove_file(filesystem, remove)
+            .await
+            .map_err(|error| WriteError::InvalidUpdate {
+                reason: error.to_string(),
+            })?;
+    }
+    for directory in &plan.directory_removes {
+        batch
+            .remove_empty_dir(filesystem, directory)
+            .await
+            .map_err(|error| WriteError::InvalidUpdate {
+                reason: error.to_string(),
+            })?;
+    }
+    Ok(())
+}
+
+fn rewrite_content(
+    content: &str,
+    context: &LinkRewriteContext<'_>,
+    renames: &RenameMap,
+) -> Option<String> {
+    match NewNoteFileType::from_path(context.source_old) {
+        Some(NewNoteFileType::Md) => {
+            rewrite_markdown_links(content, context).map(|result| result.text)
+        }
+        // Canvas references are vault paths, so only a renamed target changes
+        // them, never the source the reference lives in.
+        Some(NewNoteFileType::Canvas) => {
+            rewrite_canvas_links(content, renames).map(|result| result.text)
+        }
+        _ => None,
+    }
+}
+
+/// Cheap substrings that must appear in a file for it to possibly link to
+/// `path`. The link index is the correctness source; this only avoids parsing
+/// files that cannot mention the moved path.
+fn mention_needles(path: &str) -> Vec<String> {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let without_extension = base.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(base);
+    let path_without_extension = path.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(path);
+    vec![
+        path.to_string(),
+        path_without_extension.to_string(),
+        base.to_string(),
+        without_extension.to_string(),
+    ]
+}
+
+fn map_filesystem_error(path: &str, error: FilesystemError) -> WriteError {
+    match error {
+        FilesystemError::NotFound => WriteError::NotFound {
+            path: path.to_string(),
+        },
+        other => WriteError::InvalidUpdate {
+            reason: other.to_string(),
+        },
+    }
+}

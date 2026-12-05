@@ -104,6 +104,8 @@ impl AccessPolicy {
         }
     }
 
+    /// Every right granted. Admin means full access, including the operations
+    /// added after this constructor was written.
     pub fn admin() -> Self {
         Self {
             read: vec![AccessRule::allow(AccessMatcher::allow_all())],
@@ -115,7 +117,20 @@ impl AccessPolicy {
                 preserve_tags: Vec::new(),
             }],
             edit: vec![AccessRule::allow(AccessMatcher::allow_all())],
-            ..Self::default()
+            r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            tag: vec![AccessRule {
+                allow: Some(AccessMatcher {
+                    tag_patterns: vec!["*".to_string()],
+                    ..AccessMatcher::default()
+                }),
+                ..AccessRule::default()
+            }],
+            folders: FolderPolicy {
+                create: vec![AccessRule::allow(AccessMatcher::allow_all())],
+                rename: vec![AccessRule::allow(AccessMatcher::allow_all())],
+                r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+                delete: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            },
         }
     }
 }
