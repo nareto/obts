@@ -1,0 +1,29 @@
+{
+	"edges":[
+		{"fromNode":"8f2a1c","fromSide":"right","id":"e1a2b3","label":"next steps","toNode":"b71e40","toSide":"left"}
+	],
+	"metadata":{
+		"frontmatter":{
+			"created":"2026-12-01T09:12:00+00:00",
+			"created_by":"mcp_token:example_agent",
+			"tags":["map","ai-created"],
+			"uid":"01JF8Z3T9K4Q7X2V6MB1NC5RTA"
+		},
+		"version":"1.0-1.0"
+	},
+	"nodes":[
+		{"color":"3","height":180,"id":"8f2a1c","text":"# Plan\n- one\n- two \"quoted\"\n- tab\there","type":"text","width":360,"x":-292.5,"y":-120},
+		{"file":"Areas/Project/brief.md","height":300,"id":"b71e40","type":"file","width":400,"x":120,"y":-40},
+		{"height":520,"id":"c02d55","label":"Sprint 4 — ünïcode ✓","type":"group","width":940,"x":-360,"y":-200}
+	],
+	"x_unknown":{
+		"empty_array":[],
+		"empty_object":{},
+		"kept":true,
+		"objects":[
+			{"a":2,"b":1},
+			{"c":[1,2,3],"d":null}
+		],
+		"scalars":["a",1,true,null]
+	}
+}
