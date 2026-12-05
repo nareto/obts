@@ -1786,6 +1786,7 @@ pre {
   grid-template-columns: minmax(280px, 0.72fr) minmax(0, 1.28fr);
   gap: 16px;
   min-width: 0;
+  align-items: start;
 }
 
 .timeline,
@@ -4930,4 +4931,63 @@ pre {
   .commit-history-columns {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* A paged review and a redacted sensitive file */
+.file-window-more {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  font-size: 13px;
+  color: var(--muted);
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.redacted-file {
+  display: grid;
+  gap: 6px;
+  padding: 14px;
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.redacted-file p {
+  margin: 0;
+}
+
+.revert-confirmation {
+  max-width: 560px;
+}
+
+.revert-confirmation-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 8px 16px;
+  margin: 12px 0;
+  font-size: 13px;
+}
+
+.revert-confirmation-facts div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.revert-confirmation-facts dt {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.revert-confirmation-facts dd {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

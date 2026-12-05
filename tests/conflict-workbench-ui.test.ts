@@ -88,13 +88,28 @@ describe('conflict workbench UI contract', () => {
     expect(component).toContain('Reveal plugin content');
     expect(component).toContain('onSubmit(submission, preview.tree)');
 
+    // A large review pages its file list and builds diffs per window instead of rendering everything.
+    expect(component).toContain('LARGE_REVIEW_FILE_COUNT');
+    expect(component).toContain('{#each renderedFiles as file, fileIndex (file.path)}');
+    expect(component).toContain('files shown');
+    expect(component).toContain('Show {Math.min(FILE_WINDOW_SIZE');
+
+    // Only the hidden paths are restricted, and they are presented as hidden rather than binary.
+    expect(component).toContain('decisionCapabilities(unit, diffs)');
+    expect(component).not.toContain('{ redacted: revertMode && sensitiveRedacted }');
+    expect(component).toContain('Sensitive plugin content stays hidden');
+    expect(component).toContain('<b class="file-kind">HIDDEN</b>');
+
+    // The second side is history, so line-level keep-both is not offered in revert mode.
+    expect(component).toContain('{#if !revertMode}');
+    expect(component).toContain('>Keep both</button>');
+    expect(detail).toContain('directoryOutcomes={review.directory_outcomes}');
+
     // The revert workbench is only ever mounted from the commit detail, in revert mode.
     expect(detail).toContain('<ConflictWorkbench');
     expect(detail).toContain('mode="revert"');
     expect(detail).toContain('sides={review.sides}');
     expect(detail).toContain('conflictType={`Revert ${review.revert.short_sha}`}');
-    expect(detail).toContain('directoryOutcomes={review.directory_outcomes}');
-
     // The History page offers both tabs and keeps the Files markup.
     expect(history).toContain('role="tablist" aria-label="History views"');
     expect(history).toContain("on:click={() => onSelectTab('commits')}");

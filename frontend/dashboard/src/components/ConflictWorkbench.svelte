@@ -90,8 +90,13 @@
   let currentCandidateKey = '';
   let draftTouched = false;
   let revealing = false;
+  /** A large review renders a window of files and builds their diffs on demand. */
+  let fileWindowSize = 0;
   const fileNodes = new Map<string, HTMLElement>();
   let fileObserver: IntersectionObserver | null = null;
+  /** Above this many files the review pages its file list instead of rendering thousands of diffs at once. */
+  const LARGE_REVIEW_FILE_COUNT = 200;
+  const FILE_WINDOW_SIZE = 50;
 
   $: revertMode = mode === 'revert';
   $: currentSideLabel = sides?.current.label ?? 'Server main';
@@ -106,8 +111,9 @@
   $: unitByPath = new Map(units.flatMap((unit) => unit.paths.map((path) => [path, unit] as const)));
   $: hasDirectoryConflicts = review.directory_conflicts.length > 0;
   $: perFileDecisions = !hasDirectoryConflicts && units.length > 0;
+  // Redaction restricts the sensitive paths themselves, never a mixed commit's ordinary files.
   $: capabilities = Object.fromEntries(
-    units.map((unit) => [unit.id, decisionCapabilities(unit, diffs, { redacted: revertMode && sensitiveRedacted })])
+    units.map((unit) => [unit.id, decisionCapabilities(unit, diffs)])
   ) as Record<string, DecisionCapabilities>;
   $: statuses = Object.fromEntries(
     units.map((unit) => [unit.id, unitStatus(unit, fileChoices[unit.id], diffs, lineChoices)])
@@ -118,6 +124,8 @@
   $: reviewResolved = !revertMode && review.conflict.status === 'resolved';
   $: statusLabel = reviewResolved ? 'Synced' : review.stale ? 'Stale review' : 'Review needed';
   $: largeRevert = revertMode && review.files.length > 200;
+  $: pagedFiles = review.files.length > LARGE_REVIEW_FILE_COUNT;
+  $: renderedFiles = pagedFiles ? review.files.slice(0, fileWindowSize) : review.files;
   $: if (candidateRevision >= 0 && units && contentlessPaths && statuses && manualErrors) {
     currentSubmission = buildSubmission();
     currentCandidateKey = currentSubmission ? submissionCandidateKey(currentSubmission) : '';
@@ -134,14 +142,17 @@
 
   function initializeReview() {
     initializedKey = reviewKey;
-    activePath = review.files[0]?.path ?? '';
+    const paged = review.files.length > LARGE_REVIEW_FILE_COUNT;
+    fileWindowSize = paged ? Math.min(FILE_WINDOW_SIZE, review.files.length) : review.files.length;
+    const initialFiles = paged ? review.files.slice(0, fileWindowSize) : review.files;
+    activePath = initialFiles[0]?.path ?? '';
     fileChoices = {};
     directoryChoice = null;
-    diffs = Object.fromEntries(review.files.map((file) => [file.path, buildConflictDiff(file)]));
+    diffs = Object.fromEntries(initialFiles.map((file) => [file.path, buildConflictDiff(file)]));
     expandedGaps = {};
     lineChoices = {};
     manualTextByPath = Object.fromEntries(
-      review.files.map((file) => [file.path, file.server_content ?? file.device_content ?? ''])
+      initialFiles.map((file) => [file.path, file.server_content ?? file.device_content ?? ''])
     );
     manualPathByGroup = Object.fromEntries(
       review.path_conflicts.map((group) => [group.group_id, group.server_path ?? group.device_path ?? group.base_path ?? group.affected_paths[0] ?? ''])
@@ -188,6 +199,31 @@
     };
   }
 
+  /** Shows `count` more files of a paged review, building their diffs and manual defaults on demand. */
+  function extendFileWindow(count: number) {
+    const next = [...review.files.slice(0, fileWindowSize), ...review.files.slice(fileWindowSize, fileWindowSize + count)];
+    fileWindowSize = next.length;
+    const added = next.slice(fileWindowSize - count);
+    diffs = {
+      ...diffs,
+      ...Object.fromEntries(added.map((file) => [file.path, buildConflictDiff(file)]))
+    };
+    manualTextByPath = {
+      ...manualTextByPath,
+      ...Object.fromEntries(added.map((file) => [file.path, file.server_content ?? file.device_content ?? '']))
+    };
+  }
+
+  function showMoreFiles() {
+    extendFileWindow(FILE_WINDOW_SIZE);
+  }
+
+  function ensureFileRendered(path: string) {
+    const index = review.files.findIndex((file) => file.path === path);
+    if (index < 0 || index < fileWindowSize) return;
+    extendFileWindow(index + 1 - fileWindowSize);
+  }
+
   function scrollToFile(path: string) {
     activePath = path;
     const reduceMotion = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -201,6 +237,7 @@
   function jumpToUndecided() {
     const path = firstUndecided?.files[0]?.path;
     if (!path) return;
+    ensureFileRendered(path);
     scrollToFile(path);
     fileNodes.get(path)?.querySelector<HTMLElement>('.decision-segment button')?.focus({ preventScroll: true });
   }
@@ -574,7 +611,7 @@
       <label class="conflict-file-jump">
         <span>Jump to file</span>
         <select value={activePath} on:change={jumpToSelectedFile}>
-          {#each review.files as file}
+          {#each renderedFiles as file}
             <option value={file.path}>{file.path}</option>
           {/each}
         </select>
@@ -706,7 +743,7 @@
           <span>{review.files.length}</span>
         </div>
         <nav class="path-list" aria-label="Affected files">
-          {#each review.files as file}
+          {#each renderedFiles as file}
             {@const fileRows = diffs[file.path] ?? []}
             {@const added = addedLineCount(fileRows)}
             {@const removed = removedLineCount(fileRows)}
@@ -719,7 +756,9 @@
             >
               <span class="file-nav-path">{file.path}</span>
               <span class="file-nav-stats">
-                {#if file.content_kind === 'binary'}
+                {#if file.content_redacted}
+                  <b class="file-kind">HIDDEN</b>
+                {:else if file.content_kind === 'binary'}
                   <b class="file-kind">BIN</b>
                 {:else if file.content_kind === 'large_text'}
                   <b class="file-kind">LARGE</b>
@@ -754,7 +793,7 @@
             <span class="legend-note">Colors identify versions, not which changes you've chosen to keep.</span>
           </div>
           <div class="conflict-file-stack">
-            {#each review.files as file, fileIndex (file.path)}
+            {#each renderedFiles as file, fileIndex (file.path)}
               {@const group = pathGroup(file)}
               {@const rows = diffs[file.path] ?? []}
               {@const changes = changedRows(rows)}
@@ -777,7 +816,9 @@
                     <code title={file.path}>{file.path}</code>
                   </div>
                   <div class="conflict-file-stats">
-                    {#if file.content_kind === 'binary'}
+                    {#if file.content_redacted}
+                      <span class="file-kind">Hidden</span>
+                    {:else if file.content_kind === 'binary'}
                       <span class="file-kind">Binary</span>
                     {:else if file.content_kind === 'large_text'}
                       <span class="file-kind">Large text</span>
@@ -829,7 +870,9 @@
                           <span>All lines</span>
                           <button class="secondary" on:click={() => chooseAllLines(unit, 'server')}>{revertMode ? 'Keep current' : 'Server'}</button>
                           <button class="secondary" on:click={() => chooseAllLines(unit, 'device')}>{revertMode ? 'Revert' : 'Device'}</button>
-                          <button class="secondary" on:click={() => chooseAllLines(unit, 'both')}>Both</button>
+                          {#if !revertMode}
+                            <button class="secondary" on:click={() => chooseAllLines(unit, 'both')}>Both</button>
+                          {/if}
                         </div>
                       {/if}
                       {#if unit.files.length > 1}
@@ -878,7 +921,15 @@
                   </section>
                 {/if}
 
-                {#if file.content_kind !== 'text'}
+                {#if file.content_redacted}
+                  <div class="redacted-file">
+                    <strong>Sensitive plugin content stays hidden</strong>
+                    <p class="muted">
+                      This path is community plugin content, so its bytes, size and digest are withheld until you
+                      reveal plugin content. Keep current content or revert the whole file to decide it.
+                    </p>
+                  </div>
+                {:else if file.content_kind !== 'text'}
                   <div class="binary-review">
                     <strong>{file.content_kind === 'binary' ? 'Binary preview unavailable' : 'Large text preview limited'}</strong>
                     <p>
@@ -964,12 +1015,14 @@
                                   : `Use device for ${file.path}, server line ${row.serverLine ?? 'absent'}, device line ${row.deviceLine ?? 'absent'}`}
                                 on:click={() => setLineChoice(file.path, row.id, 'device')}
                               >{revertMode ? 'Revert' : 'Use device'}</button>
-                              <button
-                                class:active={lineChoices[file.path]?.[row.id] === 'both'}
-                                aria-pressed={lineChoices[file.path]?.[row.id] === 'both'}
-                                aria-label={`Keep both for ${file.path}, server line ${row.serverLine ?? 'absent'}, device line ${row.deviceLine ?? 'absent'}`}
-                                on:click={() => setLineChoice(file.path, row.id, 'both')}
-                              >Keep both</button>
+                              {#if !revertMode}
+                                <button
+                                  class:active={lineChoices[file.path]?.[row.id] === 'both'}
+                                  aria-pressed={lineChoices[file.path]?.[row.id] === 'both'}
+                                  aria-label={`Keep both for ${file.path}, server line ${row.serverLine ?? 'absent'}, device line ${row.deviceLine ?? 'absent'}`}
+                                  on:click={() => setLineChoice(file.path, row.id, 'both')}
+                                >Keep both</button>
+                              {/if}
                             </div>
                           {/if}
                         </div>
@@ -998,6 +1051,14 @@
                 {/if}
               </article>
             {/each}
+            {#if pagedFiles && fileWindowSize < review.files.length}
+              <div class="file-window-more">
+                <span>{fileWindowSize} of {review.files.length} files shown</span>
+                <button class="secondary" on:click={showMoreFiles}>
+                  Show {Math.min(FILE_WINDOW_SIZE, review.files.length - fileWindowSize)} more files
+                </button>
+              </div>
+            {/if}
           </div>
         {:else}
           <p class="muted conflict-empty-document">This conflict affects directory state only. Review the result to see the canonical directory outcome.</p>
@@ -1030,6 +1091,12 @@
                   {/if}
                   {#if file.operation === 'deleted'}
                     <p class="result-detail">This path is removed from the resolved vault. A deletion is not an empty file.</p>
+                  {:else if file.content_redacted}
+                    <p class="result-limit">
+                      <strong>Content stays hidden.</strong>
+                      This path is community plugin content, so its final bytes, size and digest are withheld until you
+                      reveal plugin content. The reviewed decision is unchanged by that.
+                    </p>
                   {:else if file.content_kind === 'text' && file.content !== null}
                     {#if file.content.length === 0}
                       <p class="result-empty">The final file is empty (0 bytes).</p>

@@ -67,6 +67,37 @@ try {
     };
   }
 
+  /** A review over `count` ordinary files, for the large-revert confirmation and its paged file list. */
+  function largeRevertFixture(fixture, count) {
+    const files = Array.from({length: count}, (_, index) => {
+      const path = `Areas/Note ${String(index + 1).padStart(3, '0')}.md`;
+      return {
+        path,
+        content_kind: 'text',
+        base_content: `current ${index + 1}\n`,
+        server_content: `current ${index + 1}\n`,
+        device_content: `before ${index + 1}\n`,
+        base_bytes: 10, server_bytes: 10, device_bytes: 11,
+        base_sha256: '1'.repeat(64), server_sha256: '2'.repeat(64), device_sha256: '3'.repeat(64),
+        source_diff: '', rendered_markdown_diff: null
+      };
+    });
+    return {review: {
+      ...fixture.revertReview,
+      conflict: {
+        ...fixture.revertReview.conflict,
+        affected_paths: files.map(file => file.path),
+        affected_path_count: files.length
+      },
+      files,
+      path_conflicts: files.map((file, index) => ({
+        group_id: `revert-path-${index}`, kind: 'same_path', base_path: file.path, server_path: file.path, device_path: file.path,
+        server_operation: 'modified', device_operation: 'modified', affected_paths: [file.path]
+      })),
+      revert: {...fixture.revertReview.revert, changed_file_count: files.length}
+    }};
+  }
+
   function perFileContent(body, path) {
     const entry = body.per_file?.find(candidate => candidate.paths.includes(path));
     return entry?.manual_file_plan?.find(candidate => candidate.path === path)?.content;
@@ -955,6 +986,65 @@ try {
       await expect(page.getByRole('status').first()).toContainText('Commit reverted');
     }, {colorScheme: scheme});
   }
+
+  await scenario('a revert review that went stale makes refresh the primary action', async ({page, navigate, fixture}) => {
+    await navigate('History');
+    await page.getByRole('tab', {name: 'Commits', exact: true}).click();
+    await page.getByRole('button', {name: `Revert ${sampleCommitSha.slice(0, 12)}`, exact: true}).click();
+    await page.getByRole('button', {name: `Revert every file to Before ${sampleCommitSha.slice(0, 12)}`, exact: true}).click();
+    fixture.revertState.staleNext = true;
+    await page.getByRole('button', {name: 'Review result', exact: true}).click();
+    await expect(page.getByText('This review is stale.', {exact: false})).toBeVisible();
+    await expect(page.getByRole('button', {name: 'Refresh review', exact: true})).toBeVisible();
+    await expect(page.getByRole('button', {name: 'Apply revert', exact: true})).toHaveCount(0);
+    await expect(page.getByText('Main advanced over this commit', {exact: false})).toBeVisible();
+  });
+
+  await scenario('reverting more than 200 files needs the typed file count', async ({page, navigate, fixture}) => {
+    const large = largeRevertFixture(fixture, 205);
+    await page.route('**/api/v1/vaults/sample-vault/history/commits/*/revert', async route => {
+      if (route.request().method() !== 'GET') return route.fallback();
+      await route.fulfill({status: 200, json: large.review});
+    });
+    await page.route('**/api/v1/vaults/sample-vault/history/commits/*/revert/preview', async route => {
+      await route.fulfill({status: 200, json: {
+        sha: fixture.commitSha, expected_main: fixture.vault.current_main, current_main: fixture.vault.current_main,
+        tree: 'a'.repeat(40), review_fingerprint: 'f'.repeat(64), changes_main: true,
+        files: large.review.files.map(file => ({path: file.path, source_path: null, content_kind: 'text', bytes: null, sha256: null, content: file.server_content, provenance: 'server', operation: 'updated'})),
+        directory_outcomes: []
+      }});
+    });
+
+    await navigate('History');
+    await page.getByRole('tab', {name: 'Commits', exact: true}).click();
+    await page.getByRole('button', {name: `Revert ${sampleCommitSha.slice(0, 12)}`, exact: true}).click();
+    await expect(page.getByText('Large revert: 205 files.', {exact: false})).toBeVisible();
+    await expect(page.getByText('50 of 205 files shown', {exact: true})).toBeVisible();
+    await page.getByRole('button', {name: 'Show 50 more files', exact: true}).click();
+    await expect(page.getByText('100 of 205 files shown', {exact: true})).toBeVisible();
+
+    await page.getByRole('button', {name: `Revert every file to Before ${sampleCommitSha.slice(0, 12)}`, exact: true}).click();
+    await page.getByRole('button', {name: 'Review result', exact: true}).click();
+    await page.getByRole('button', {name: 'Apply revert', exact: true}).click();
+
+    const modal = page.getByRole('dialog', {name: 'Revert 205 files?'});
+    await expect(modal).toBeVisible();
+    await expect(modal.getByRole('button', {name: 'Apply revert', exact: true})).toBeDisabled();
+    await modal.getByLabel('Type 205 to confirm', {exact: true}).fill('20');
+    await expect(modal.getByRole('button', {name: 'Apply revert', exact: true})).toBeDisabled();
+    // Escape dismisses without applying, and focus returns to the control that opened it.
+    await page.keyboard.press('Escape');
+    await expect(modal).toHaveCount(0);
+    await expect(page.getByRole('button', {name: 'Apply revert', exact: true})).toBeFocused();
+
+    await page.getByRole('button', {name: 'Apply revert', exact: true}).click();
+    await expect(modal).toBeVisible();
+    await modal.getByLabel('Type 205 to confirm', {exact: true}).fill('205');
+    const applied = page.waitForRequest(request => request.url().endsWith(`/history/commits/${fixture.commitSha}/revert/apply`));
+    await modal.getByRole('button', {name: 'Apply revert', exact: true}).click();
+    expect((await applied).postDataJSON()).toMatchObject({resolution_kind: 'use_device', expected_tree: 'a'.repeat(40)});
+    await expect(page.getByRole('status').first()).toContainText('Commit reverted');
+  });
 
   await scenario('an account commit link opens the one vault that holds the commit', async ({page}) => {
     await expect(page.getByText('Revert review', {exact: true})).toBeVisible();

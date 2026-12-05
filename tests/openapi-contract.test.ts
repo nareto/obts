@@ -503,6 +503,7 @@ describe('OpenAPI Phase 3 contract', () => {
     expect(schemas.NoteHistoryVersion!.properties).toHaveProperty('revert_of');
     expect(schemas.EventEnvelope!.properties.event_type.enum).toContain('commit_reverted');
     expect(schemas.ConflictReviewFile!.properties).toHaveProperty('content_redacted');
+    expect(schemas.ConflictPreviewFile!.properties).toHaveProperty('content_redacted');
     expect(schemas.RevertApplyRequest!.allOf).toHaveLength(2);
     expect(schemas.RevertApplyRequest!.allOf[1].required).toEqual(['expected_tree', 'review_fingerprint']);
   });

@@ -56,6 +56,8 @@ export function createFixtures() {
     Object.assign(devices[2],{status_label:'Out of sync — file names need repair',local_status_label:'Out of sync — file names need repair',local_error_code:'unportable_target_paths',status_report_fresh:true,status_report_age_seconds:20,last_seen_at:ago(0),last_status_report_at:ago(0),offline:false,blocked:true,plugin_version:'0.3.25'});
   }
   const syncSettings = {vault_id:vault.vault_id,current_main:main,root_ignore_oid:null,root_ignore:null,metadata_conflict_rules:[]};
+  /** Flipped by the revert scenarios to make the next preview answer 409 stale_revert_review. */
+  const revertState = {staleNext:false};
   const commitSha = sampleCommitSha;
   const commitFiles = [
     {path:'Projects/Weekend plans.md',content_kind:'text',base_content:'# Weekend plans\n\n- Visit the market on Saturday\n',server_content:'# Weekend plans\n\n- Visit the market on Saturday\n- Read a book\n',device_content:'# Weekend plans\n\n- Visit the market\n',base_bytes:48,server_bytes:60,device_bytes:40,base_sha256:'1'.repeat(64),server_sha256:'2'.repeat(64),device_sha256:'3'.repeat(64),source_diff:'',rendered_markdown_diff:null},
@@ -177,6 +179,10 @@ export function createFixtures() {
       }
       if(method==='POST'&&path===`/vaults/sample-vault/history/commits/${commitSha}/revert/preview`){
         const body = request.postDataJSON();
+        if(revertState.staleNext){
+          revertState.staleNext=false;
+          await route.fulfill({status:409,json:{error:{code:'stale_revert_review',message:'Main advanced over this commit; reload the commit and review again.'}}});return;
+        }
         const tree = 'a'.repeat(40);
         const files = commitFiles.map(file=>{
           const entry = body.resolution_kind === 'per_file'
@@ -303,5 +309,5 @@ export function createFixtures() {
     holds.push({path,method,gate,markStarted,used:false});
     return {release,started};
   }
-  return {eventRequests,holdNext,nameRepair,enableNameRepair,vault,oldVault,devices,addRevokedDevices,summary,oldSummary,conflict,review,commitSha,commitSummary,commitDetail,revertReview,routes,requests,unexpected,install,setFailure(value){failure=value;},scriptRemovalResponses(responses){removalScript.push(...responses);},removalResponses,setDelay(value){delay=value;},setDeletionStatus(statuses){routes['/vault-deletions']={deletions:statuses};}};
+  return {eventRequests,holdNext,nameRepair,enableNameRepair,vault,oldVault,devices,addRevokedDevices,summary,oldSummary,conflict,review,commitSha,commitSummary,commitDetail,revertReview,revertState,routes,requests,unexpected,install,setFailure(value){failure=value;},scriptRemovalResponses(responses){removalScript.push(...responses);},removalResponses,setDelay(value){delay=value;},setDeletionStatus(statuses){routes['/vault-deletions']={deletions:statuses};}};
 }

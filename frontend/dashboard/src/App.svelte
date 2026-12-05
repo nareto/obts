@@ -29,6 +29,7 @@
   import MaintenancePage from './components/MaintenancePage.svelte';
   import Overview from './components/Overview.svelte';
   import ReauthModal from './components/ReauthModal.svelte';
+  import RevertConfirmationModal from './components/RevertConfirmationModal.svelte';
   import SettingsPage from './components/SettingsPage.svelte';
   import Shell from './components/Shell.svelte';
   import Status from './components/Status.svelte';
@@ -159,6 +160,9 @@
   /** The account-level link already looked up, so a route that resolves nowhere is not retried in a loop. */
   let commitLinkHandled = '';
   let revertDraftDirty = false;
+  let commitBatch: { batch: string; found: boolean; exhausted: boolean } | null = null;
+  let revertConfirmation: { submission: ConflictResolutionSubmission; expectedTree: string; fileCount: number } | null = null;
+  let revertConfirmationError = '';
   let maintenanceDetailOpen = false;
   let busy = false;
   let notice = '';
@@ -228,7 +232,6 @@
     : 'files') as HistoryTab;
   $: historyTab = routeHistoryTab;
   $: routeBatch = route.kind === 'vault' && route.section === 'history' ? route.batch ?? '' : '';
-  $: commitBatch = routeBatch ? { batch: routeBatch, found: true, exhausted: false } : null;
   $: routeProblem = computeRouteProblem(route, vaults, vaultsLoaded);
   // An account-level commit link resolves once the vault list is known; the route alone cannot name the vault.
   $: if (session && !connectionId && vaultsLoaded && route.kind === 'commit-link'
@@ -424,13 +427,27 @@
       commitDetail = null;
       revertReview = null;
       revertFingerprint = null;
+      commitBatch = null;
       commitError = '';
       commitLoading = false;
       revertDraftDirty = false;
       return;
     }
     const requestedVaultId = vaultId;
-    if (reload || !commitList) await loadCommitPage(requestedVaultId, null, false);
+    const batch = route.batch ?? null;
+    if (reload || !commitList || batch !== null) await loadCommitPage(requestedVaultId, null, false, batch);
+    if (batch && !commitSha) {
+      // The batch search is the page here: open the commit it found, keeping the batch on the route.
+      const match = commitList?.commits[0];
+      if (match) {
+        navigate(vaultRoute(requestedVaultId, 'history', {
+          historyTab: 'commits',
+          commitSha: match.sha,
+          batch
+        }), { replace: true });
+        return;
+      }
+    }
     if (commitSha) {
       // A live refresh never repaints an open revert draft; only an explicit refresh reloads the package.
       if (reload && revertDraftDirty && commitDetail?.sha === commitSha) return;
@@ -449,7 +466,7 @@
     return route.kind === 'vault' && route.section === 'history' ? route.commitSha ?? '' : '';
   }
 
-  async function loadCommitPage(requestedVaultId: string, cursor: string | null, append: boolean) {
+  async function loadCommitPage(requestedVaultId: string, cursor: string | null, append: boolean, batch: string | null = null) {
     const epoch = stateEpoch;
     const account = accountEpoch;
     const userId = session?.user_id ?? '';
@@ -459,12 +476,16 @@
     try {
       const page = await api.historyCommits(requestedVaultId, {
         ...(cursor ? { cursor } : {}),
+        ...(batch ? { batch } : {}),
         limit: 25
       });
       if (!currentRequest(requestedVaultId, epoch) || accountEpoch !== account || session?.user_id !== userId || generation !== commitRequestGeneration) return;
       commitList = append && commitList
         ? { ...page, commits: [...commitList.commits, ...page.commits] }
         : page;
+      commitBatch = batch && page.batch
+        ? { batch: page.batch.batch, found: page.batch.found, exhausted: page.batch.exhausted }
+        : null;
 
     } catch (error) {
       if (!currentRequest(requestedVaultId, epoch) || accountEpoch !== account || session?.user_id !== userId || generation !== commitRequestGeneration) return;
@@ -542,12 +563,17 @@
 
   function loadMoreCommits() {
     if (!vaultId) return;
+    if (commitBatch && !commitBatch.found) {
+      void loadCommitPage(vaultId, null, false, commitBatch.batch);
+      return;
+    }
     const cursor = commitList?.next_cursor ?? null;
     if (cursor) void loadCommitPage(vaultId, cursor, true);
   }
 
   function clearCommitBatch() {
     if (!vaultId) return;
+    commitBatch = null;
     go(vaultRoute(vaultId, 'history', {
       historyTab: 'commits',
       ...(route.kind === 'vault' && route.commitSha ? { commitSha: route.commitSha } : {})
@@ -557,13 +583,23 @@
   /** Adapts the server's revert preview to the workbench's reviewed-candidate shape. */
   async function previewRevert(submission: ConflictResolutionSubmission): Promise<ConflictResolutionPreview> {
     const target = requireRevertTarget();
-    const preview = await api.revertPreview({
-      vaultId: target.vaultId,
-      sha: target.sha,
-      expectedMain: target.expectedMain,
-      submission,
-      revealSensitive: !revertReview?.sensitive_content_redacted
-    });
+    let preview;
+    try {
+      preview = await api.revertPreview({
+        vaultId: target.vaultId,
+        sha: target.sha,
+        expectedMain: target.expectedMain,
+        submission,
+        revealSensitive: !revertReview?.sensitive_content_redacted
+      });
+    } catch (error) {
+      // A review whose main moved turns stale here, exactly like a conflict review: refresh becomes primary.
+      if (error instanceof ApiError && error.code === 'stale_revert_review') {
+        if (revertReview) revertReview = { ...revertReview, stale: true };
+        throw new Error('Main advanced over this commit. Refresh the review before choosing a result.');
+      }
+      throw error;
+    }
     revertFingerprint = { tree: preview.tree, fingerprint: preview.review_fingerprint };
     return {
       conflict_id: `revert-${preview.sha}`,
@@ -590,15 +626,20 @@
     }
     const fileCount = revertReview?.files.length ?? 0;
     if (fileCount > 200) {
-      const confirmation = window.prompt(
-        `This revert changes ${fileCount.toLocaleString()} files in one commit. Type the number of files to confirm.`,
-        ''
-      );
-      if (confirmation === null) return;
-      if (confirmation.trim() !== String(fileCount)) {
-        actionError = `Nothing was reverted: the confirmation must be exactly ${fileCount}.`;
-        return;
-      }
+      revertConfirmationError = '';
+      revertConfirmation = { submission, expectedTree, fileCount };
+      return;
+    }
+    await submitRevert(submission, expectedTree);
+  }
+
+  /** Applies the reviewed revert; the large-revert confirmation calls the same path once the count is typed. */
+  async function submitRevert(submission: ConflictResolutionSubmission, expectedTree: string) {
+    const target = requireRevertTarget();
+    const fingerprint = revertFingerprint;
+    if (!fingerprint || fingerprint.tree !== expectedTree) {
+      actionError = 'Review the result again before applying this revert.';
+      return;
     }
     const requestedVaultId = target.vaultId;
     const epoch = stateEpoch;
@@ -622,12 +663,8 @@
           ? `This commit was already reverted in ${shortId(result.revert_commit)}.`
           : `Commit reverted in ${shortId(result.revert_commit)}. Main advanced; published history was not rewritten.`
       );
+      // refreshVault repaints the dashboard and runs syncHistoryRoute, which reloads the list and the open commit.
       await refreshVault();
-      if (currentRequest(requestedVaultId, epoch) && accountEpoch === account) {
-        await loadCommitPage(requestedVaultId, null, false);
-        const openCommit = routeCommitShaNow();
-        if (openCommit) await loadCommit(requestedVaultId, openCommit);
-      }
     } catch (error) {
       if (!currentRequest(requestedVaultId, epoch) || accountEpoch !== account) return;
       if (error instanceof ApiError && (error.code === 'stale_revert_review' || error.code === 'stale_revert_preview')) {
@@ -644,6 +681,14 @@
     } finally {
       if (stateEpoch === epoch && accountEpoch === account) busy = false;
     }
+  }
+
+  async function confirmLargeRevert() {
+    const pending = revertConfirmation;
+    if (!pending || busy) return;
+    revertConfirmationError = '';
+    await submitRevert(pending.submission, pending.expectedTree);
+    if (!actionError) revertConfirmation = null;
   }
 
   async function refreshRevertReview() {
@@ -705,8 +750,14 @@
           }), { replace: true });
           return;
         }
-      } catch {
+      } catch (error) {
         if (stateEpoch !== epoch || accountEpoch !== account) return;
+        if (!(error instanceof ApiError) || (error.status !== 404 && error.status !== 400)) {
+          // An expired session or a server failure is not "this vault does not have the commit".
+          commitLinkState = 'idle';
+          reportAsyncError(error, 'Unable to open this commit link.', epoch);
+          return;
+        }
       }
     }
     commitLinkState = 'missing';
@@ -857,6 +908,7 @@
     commitDetail = null;
     revertReview = null;
     revertFingerprint = null;
+    commitBatch = null;
     commitError = '';
     commitLoading = false;
     revertDraftDirty = false;
@@ -2746,6 +2798,18 @@
     onSubmit={submitDeviceRemoval}
     onCancel={cancelDeviceRemoval}
     onOpenConflicts={openConflictsFromRemoval}
+  />
+{/if}
+
+{#if revertConfirmation}
+  <RevertConfirmationModal
+    fileCount={revertConfirmation.fileCount}
+    commitSubject={revertReview?.revert.subject ?? ''}
+    commitSha={revertReview?.revert.sha ?? ''}
+    {busy}
+    error={revertConfirmationError}
+    onSubmit={confirmLargeRevert}
+    onCancel={() => { revertConfirmation = null; revertConfirmationError = ''; }}
   />
 {/if}
 

@@ -110,10 +110,10 @@ export function buildDecisionUnits(
 
 export function decisionCapabilities(
   unit: DecisionUnit,
-  diffs: Record<string, ConflictDiffRow[]>,
-  options: { redacted?: boolean } = {}
+  diffs: Record<string, ConflictDiffRow[]>
 ): DecisionCapabilities {
-  if (options.redacted || unit.files.some((file) => file.content_redacted === true)) {
+  // Only the hidden paths themselves are restricted; a mixed review keeps every other file's choices.
+  if (unit.files.some((file) => file.content_redacted === true)) {
     return {
       lines: false,
       insertBoth: false,

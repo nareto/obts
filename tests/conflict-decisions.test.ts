@@ -108,15 +108,19 @@ describe('revert decisions reuse the conflict decision model', () => {
     expect(fileChoiceLabel('use_device')).toBe('Device');
   });
 
-  it('keeps only whole-file outcomes for redacted plugin content', () => {
-    const file = textFile('.obsidian/plugins/community/main.js', 'module.exports = 1;\n', null);
-    const redacted = { ...file, content_redacted: true, server_content: null };
-    const diffs = { [file.path]: buildConflictDiff(redacted) };
-    const [unit] = buildDecisionUnits([redacted], [], [redacted.path]);
-    expect(decisionCapabilities(unit!, diffs, { redacted: true })).toMatchObject({ lines: false, edit: false, insertBoth: false });
-    expect(decisionCapabilities(unit!, diffs, { redacted: true }).reason).toContain('reveal');
-    // The per-file flag alone is enough, even when the caller does not say so.
-    expect(decisionCapabilities(unit!, diffs).lines).toBe(false);
+  it('restricts only the redacted paths of a mixed review', () => {
+    const sensitive = { ...textFile('.obsidian/plugins/community/main.js', 'module.exports = 1;\n', null), content_redacted: true };
+    const ordinary = textFile('Areas/Project.md', 'project v2\n', 'project v1\n');
+    const files = [sensitive, ordinary];
+    const diffs = Object.fromEntries(files.map((file) => [file.path, buildConflictDiff(file)]));
+    const units = buildDecisionUnits(files, [], files.map((file) => file.path));
+    const [hidden, visible] = units.map((unit) => decisionCapabilities(unit, diffs));
+
+    // The hidden plugin path keeps whole-file choices only, and says why.
+    expect(hidden).toMatchObject({ lines: false, edit: false, insertBoth: false });
+    expect(hidden?.reason).toContain('reveal');
+    // Its ordinary neighbour keeps line-by-line and edited content in the same review.
+    expect(visible).toMatchObject({ lines: true, edit: true });
   });
 
   it('submits a revert decision through the same per-file request shape', () => {
