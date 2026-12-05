@@ -59,6 +59,64 @@ Busy admission errors suggest a one-second status poll; an unavailable/recoverin
 
 Read admission uses the SQL projection guard and captures `X-OBTS-Sync` (REST) or `_meta.sync_status` (MCP) at that point. Healthy synchronization can report `pending` while reads remain available; successful Bridge writes become readable immediately after their local projection finishes. An unknown or incomplete projection, stale authorization state, or failed publication fails closed with a retryable `503`. If a selected file's bytes no longer match its attested revision, that operation retries while unrelated reads may continue. Foreground writes have bounded admission to the shared headless lock so a busy sync process does not make read traffic wait.
 
+## Authorization contexts
+
+Every API and MCP token names a context in `contexts:`. A context is a set of independent rule lists, one per right:
+
+| Right | Operation | Evaluated on |
+| --- | --- | --- |
+| `read` | reads, listings, graph, search, export | the file |
+| `create` | `create_vault_file`, including a chosen destination folder | the destination file path |
+| `edit` | `edit_vault_file`, `rename_vault_file`, and tag-only writes | the file |
+| `move` | `move_vault_file` | the source file and the destination folder |
+| `tag` | `update_vault_file_tags` and batch tag items | the file plus the tag under test |
+| `folders.create`, `folders.rename`, `folders.move`, `folders.delete` | the four folder operations | the folder path, and for rename and move also the destination folder |
+
+Each right is an ordinary list of rules. A rule is either an allow rule or a deny rule and may carry conditions; a deny rule that matches wins over every allow rule, and an operation with no matching allow rule is refused. A context without a rule list cannot perform that operation, and the tools it cannot use are not advertised by MCP discovery.
+
+Rule conditions available on every right:
+
+- `path_prefix` and `path_prefixes`: vault-relative path or folder prefix.
+- `path_glob`: a glob on the vault-relative path. `*` stays inside one path segment and `**` crosses segments, so `"**/Archive"` selects folders named `Archive` at any depth.
+- `min_depth` and `max_depth`: bounds on the number of `/`-separated path segments. A top-level folder is 1 and `Projects/2026` is 2; a file path counts its file name, so `Projects/2026/Note.md` is 3.
+- `tags_all`, `tags_any`, `tags_none`, `created_*`, `updated_*`, `owner` and `title_regex`: note state. A folder target carries only a path, so a rule with any of these conditions never matches a folder operation.
+- `tag_patterns`: tag globs for the `tag` right only, matched case-insensitively against the tag being added or removed. Config validation rejects `tag_patterns` on other rights and rejects a tag allow rule without patterns, so a note-shaped rule can never silently grant every tag. A tag *deny* rule without `tag_patterns` denies every tag write it matches by path or note state.
+- `add_tags`, `set_owner` and `preserve_tags`: metadata a `create` or `edit` rule applies. Protected tags are the ones a matching rule lists in `preserve_tags`; they are re-added on edit and cannot be removed by an edit or a tag-only write.
+
+Example, locking top-level folders while allowing subfolders:
+
+```yaml
+contexts:
+  example:
+    move:
+      - deny:
+          path_prefix: Areas/Archive/
+      - allow:
+          path_glob: "**/*"
+    tag:
+      - deny:
+          tags_any: [personal]
+      - allow:
+          tag_patterns: ["space/*"]
+    folders:
+      create:
+        - deny:
+            path_prefix: Areas/Archive/
+        - allow:
+            min_depth: 2
+      rename:
+        - allow:
+            min_depth: 2
+      move:
+        - allow:
+            min_depth: 2
+      delete:
+        - allow:
+            min_depth: 2
+```
+
+A context may move files it can read but cannot edit: `move` is independent of `edit`. A rename or a folder operation never crosses into or out of files or folders the context cannot read, and a folder rename or move is refused, without naming them, when the folder contains a file the context cannot read.
+
 ## Write semantics
 
 Rust validates the effective ACL, prepares the complete candidate content, and writes ordinary vault files atomically. It then wakes the headless client, which detects the change and processes it through the normal OBTS commit, queue, push, merge, conflict, and recovery path.

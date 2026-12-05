@@ -222,6 +222,43 @@ impl AccessMatcher {
             return false;
         }
 
+        self.matches_path_target(target, principal, now)
+    }
+
+    /// Matches a tag-only write of `tag` on `note`: the note and path conditions
+    /// plus the tag under test. An empty `tag_patterns` list applies to every
+    /// tag, which is how a tag deny rule forbids all tag writes under a path;
+    /// config validation forces tag allow rules to name their patterns.
+    pub fn matches_tag(
+        &self,
+        note: &PolicyNote,
+        tag: &str,
+        principal: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if !self.tag_patterns.is_empty() && !self.matches_tag_pattern(tag) {
+            return false;
+        }
+        if self.default.unwrap_or(false) {
+            return true;
+        }
+        self.matches_path_target(PolicyTarget::File(note), principal, now)
+    }
+
+    /// Case-insensitive glob match of one tag against `tag_patterns`.
+    pub fn matches_tag_pattern(&self, tag: &str) -> bool {
+        let tag = normalize_tag(tag).to_lowercase();
+        self.tag_patterns
+            .iter()
+            .any(|pattern| glob_matches_lowercase(pattern, &tag))
+    }
+
+    fn matches_path_target(
+        &self,
+        target: PolicyTarget<'_>,
+        principal: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
         if !self.matches_path(target.path()) {
             return false;
         }
@@ -508,6 +545,11 @@ fn glob_matches(pattern: &str, path: &str) -> bool {
         .is_some_and(|matcher| matcher.is_match(path))
 }
 
+/// Tag matching ignores case, like every other tag comparison.
+fn glob_matches_lowercase(pattern: &str, value: &str) -> bool {
+    glob_matches(&pattern.to_lowercase(), value)
+}
+
 fn compile_glob(pattern: &str) -> Option<GlobMatcher> {
     let glob = GlobBuilder::new(pattern)
         .literal_separator(true)
@@ -730,6 +772,55 @@ mod tests {
         assert!(matcher.matches_target(folder("Areas/Project"), "agent", Utc::now()));
         assert!(!matcher.matches_target(folder("Notes"), "agent", Utc::now()));
         assert!(!matcher.matches_target(folder("AreasArchive"), "agent", Utc::now()));
+    }
+
+    #[test]
+    fn tag_patterns_match_the_tag_under_test() {
+        let matcher = AccessMatcher {
+            tag_patterns: vec!["space/*".to_string()],
+            ..AccessMatcher::default()
+        };
+        let note = note("Notes/Note.md");
+
+        assert!(matcher.matches_tag(&note, "space/work", "agent", Utc::now()));
+        assert!(matcher.matches_tag(&note, "Space/Work", "agent", Utc::now()));
+        assert!(!matcher.matches_tag(&note, "space", "agent", Utc::now()));
+        assert!(!matcher.matches_tag(&note, "review/next", "agent", Utc::now()));
+        assert!(matcher.matches_tag_pattern("space/work"));
+        assert!(!matcher.matches_tag_pattern("space/work/archive"));
+    }
+
+    #[test]
+    fn tag_matching_applies_note_conditions_too() {
+        let matcher = AccessMatcher {
+            path_prefix: Some("Areas".to_string()),
+            tag_patterns: vec!["space/*".to_string()],
+            ..AccessMatcher::default()
+        };
+
+        assert!(matcher.matches_tag(
+            &note("Areas/Project/Note.md"),
+            "space/work",
+            "agent",
+            Utc::now()
+        ));
+        assert!(!matcher.matches_tag(
+            &note("Notes/Inbox/Note.md"),
+            "space/work",
+            "agent",
+            Utc::now()
+        ));
+    }
+
+    #[test]
+    fn tag_rule_without_patterns_covers_every_tag() {
+        let matcher = AccessMatcher {
+            path_prefix: Some("Private".to_string()),
+            ..AccessMatcher::default()
+        };
+
+        assert!(matcher.matches_tag(&note("Private/Note.md"), "space/work", "agent", Utc::now()));
+        assert!(!matcher.matches_tag(&note("Notes/Note.md"), "space/work", "agent", Utc::now()));
     }
 
     #[test]
