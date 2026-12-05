@@ -498,6 +498,29 @@ pub(crate) fn openapi_spec() -> Value {
                         "operation_id": {"type": "string"}
                     }
                 },
+                "UpdateVaultFileTagsRequest": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "expected_revision"],
+                    "properties": {
+                        "id": {"type": "string", "description": "Vault-relative file path."},
+                        "add": {"type": "array", "items": {"type": "string"}, "description": "Tags to add; each must match a granted tag pattern."},
+                        "remove": {"type": "array", "items": {"type": "string"}, "description": "Tags to remove; each must match a granted tag pattern."},
+                        "expected_revision": {"type": "string", "pattern": "^v1:sha256:[0-9a-f]{64}$"}
+                    }
+                },
+                "UpdateVaultFileTagsResponse": {
+                    "type": "object",
+                    "required": ["id", "revision", "tags", "status", "operation_id", "local_projection"],
+                    "properties": {
+                        "id": {"type": "string"},
+                        "revision": {"type": "string", "pattern": "^v1:sha256:[0-9a-f]{64}$"},
+                        "tags": {"type": "array", "items": {"type": "string"}, "description": "The frontmatter tag list as written."},
+                        "status": {"type": "string", "enum": ["updated", "accepted"]},
+                        "operation_id": {"type": "string"},
+                        "local_projection": {"type": "string", "enum": ["applied", "pending"]}
+                    }
+                },
                 "MoveVaultFileRequest": {
                     "type": "object",
                     "additionalProperties": false,
@@ -1346,6 +1369,33 @@ pub(crate) fn openapi_spec() -> Value {
                         "404": json_response("#/components/schemas/ApiError", "File not found or not visible"),
                         "409": json_response("#/components/schemas/ApiError", "A file already exists under that name"),
                         "412": json_response("#/components/schemas/ApiError", "expected_revision does not match the current whole-file revision"),
+                        "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")
+                    }
+                }
+            },
+            "/api/v1/vault-files/tags": {
+                "post": {
+                    "tags": ["obts_bridge"],
+                    "summary": "Add and remove tags on a vault file",
+                    "description": "Tag-only write under the context's `tag` right. The body, other frontmatter keys and the `updated` timestamp are untouched; inline #tags are never edited.",
+                    "security": [{"api_key": []}],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/UpdateVaultFileTagsRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": json_response("#/components/schemas/UpdateVaultFileTagsResponse", "Tags updated and locally projected"),
+                        "202": json_response("#/components/schemas/UpdateVaultFileTagsResponse", "Source committed; local projection pending"),
+                        "400": json_response("#/components/schemas/ApiError", "Invalid tag update"),
+                        "401": json_response("#/components/schemas/ApiError", "Missing or invalid API key"),
+                        "403": json_response("#/components/schemas/ApiError", "A tag is outside the granted patterns or is protected"),
+                        "404": json_response("#/components/schemas/ApiError", "File not found or not visible"),
+                        "412": json_response("#/components/schemas/ApiError", "expected_revision does not match the current whole-file revision"),
+                        "428": json_response("#/components/schemas/ApiError", "expected_revision is required"),
                         "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")
                     }
                 }

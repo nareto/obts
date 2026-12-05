@@ -59,6 +59,7 @@ const TOOL_CAPABILITIES: &[(&str, ToolCapability)] = &[
     ("create_vault_file", ToolCapability::Create),
     ("edit_vault_file", ToolCapability::Edit),
     ("rename_vault_file", ToolCapability::Edit),
+    ("update_vault_file_tags", ToolCapability::Tag),
     ("move_vault_file", ToolCapability::Move),
     ("create_vault_folder", ToolCapability::Folder),
     ("rename_vault_folder", ToolCapability::Folder),
@@ -830,8 +831,6 @@ enum ToolCapability {
     Read,
     Create,
     Edit,
-    // Granted by the tag right; its tool joins `TOOL_CAPABILITIES` with it.
-    #[allow(dead_code)]
     Tag,
     Move,
     Folder,
@@ -1124,6 +1123,17 @@ async fn execute_tool_call(
             let response = state
                 .service
                 .rename_vault_file(auth, request)
+                .await
+                .map_err(McpError::Service)?;
+            to_tool_value(response)
+        }
+        "update_vault_file_tags" => {
+            let request = deserialize_arguments::<crate::new_note::UpdateVaultFileTagsRequest>(
+                tool_name, arguments,
+            )?;
+            let response = state
+                .service
+                .update_vault_file_tags(auth, request)
                 .await
                 .map_err(McpError::Service)?;
             to_tool_value(response)
@@ -2237,6 +2247,7 @@ mod tests {
         for tool in [
             "move_vault_file",
             "rename_vault_file",
+            "update_vault_file_tags",
             "create_vault_folder",
             "rename_vault_folder",
             "move_vault_folder",
@@ -2300,6 +2311,7 @@ mod tests {
                 "rename_vault_folder".to_string(),
                 "move_vault_folder".to_string(),
                 "delete_vault_folder".to_string(),
+                "update_vault_file_tags".to_string(),
             ]
         );
     }

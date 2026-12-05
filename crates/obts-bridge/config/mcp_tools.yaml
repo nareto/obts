@@ -381,3 +381,28 @@ tools:
           type: string
           description: "Vault-relative folder path; it must be empty"
       required: [path]
+
+  - id: update_vault_file_tags
+    name: update_vault_file_tags
+    description: "Add and remove tags on one readable file without edit rights, if the tags match the patterns the context's `tag` rules grant. Only frontmatter tags (`.md`) or metadata.frontmatter.tags (`.canvas`) change: content, other frontmatter keys and the `updated` timestamp are untouched, inline #tags are never edited, and removing a tag that exists only inline is refused. Requires the file's current `revision`. Example: `{ \"id\": \"Notes/Inbox/Note.md\", \"add\": [\"space/work\"], \"remove\": [\"space/old\"], \"expected_revision\": \"v1:sha256:...\" }`."
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          description: "Vault-relative file ID"
+        add:
+          type: array
+          items:
+            type: string
+          description: "Tags to add; each must match a granted tag pattern."
+        remove:
+          type: array
+          items:
+            type: string
+          description: "Tags to remove; each must match a granted tag pattern."
+        expected_revision:
+          type: string
+          description: "Opaque revision returned by the corresponding read"
+      required: [id, expected_revision]

@@ -111,6 +111,19 @@ pub struct UpdateNoteRequest {
     pub expected_revision: Option<String>,
 }
 
+/// Request for a tag-only vault file write: it carries no content, so it cannot
+/// change anything except the `tags` list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateVaultFileTagsRequest {
+    pub id: String,
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+    pub expected_revision: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContentPatchOperation {

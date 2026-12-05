@@ -206,6 +206,51 @@ fn frontmatter_mut(document: &mut Value) -> &mut Value {
         .or_insert_with(|| Value::Object(Map::new()))
 }
 
+/// Applies a tag-only change to `metadata.frontmatter.tags` and re-serializes
+/// the canvas. Protected tags are validated, so a tag-only write cannot strip
+/// one the policy pinned.
+pub fn apply_canvas_tag_update(
+    content: &str,
+    add: &[String],
+    remove: &[String],
+    preserve_tags: &[String],
+) -> Result<String, String> {
+    let mut document = parse_valid_canvas(content)?;
+    let existing = policy_metadata_of(&document);
+    let mut tags = existing.tags.clone();
+    for tag in remove {
+        let normalized = crate::authorization::normalize_tag(tag);
+        if tags
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(&normalized))
+            && preserve_tags
+                .iter()
+                .any(|pinned| pinned.eq_ignore_ascii_case(&normalized))
+        {
+            return Err(format!(
+                "canvas tag '{normalized}' is protected by policy and cannot be removed"
+            ));
+        }
+        tags.retain(|candidate| !candidate.eq_ignore_ascii_case(&normalized));
+    }
+    for tag in add {
+        add_unique_tag(&mut tags, tag);
+    }
+    tags.sort();
+    tags.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    let frontmatter = frontmatter_mut(&mut document);
+    frontmatter
+        .as_object_mut()
+        .expect("canvas frontmatter is an object")
+        .insert(
+            "tags".to_string(),
+            Value::Array(tags.into_iter().map(Value::String).collect()),
+        );
+    let updated = serialize_canvas(&document);
+    validate_canvas_edit(&updated, &existing, preserve_tags)?;
+    Ok(updated)
+}
+
 /// Checks a raw canvas edit against the edited file's policy metadata: the
 /// owner must stay unchanged and every protected tag the file carries must
 /// remain. Edits are stored verbatim, so these are rejected rather than
@@ -318,6 +363,37 @@ mod tests {
     fn accepts_canvas_with_unknown_keys() {
         assert!(parse_valid_canvas(&canvas(json!({"x_unknown": {"kept": true}}))).is_ok());
         assert!(parse_valid_canvas(r#"{"nodes":[],"edges":[]}"#).is_ok());
+    }
+
+    #[test]
+    fn canvas_tag_updates_only_change_the_tags_list() {
+        let content = "{\n\t\"nodes\":[],\n\t\"edges\":[],\n\t\"metadata\":{\n\t\t\"frontmatter\":{\n\t\t\t\"created_by\":\"owner\",\n\t\t\t\"tags\":[\n\t\t\t\t\"space/old\"\n\t\t\t]\n\t\t}\n\t}\n}";
+        let updated = apply_canvas_tag_update(
+            content,
+            &["space/work".to_string()],
+            &["space/old".to_string()],
+            &[],
+        )
+        .expect("tag update");
+        let document: Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(
+            document["metadata"]["frontmatter"]["tags"],
+            json!(["space/work"])
+        );
+        assert_eq!(
+            document["metadata"]["frontmatter"]["created_by"],
+            json!("owner")
+        );
+        let pinned = content.replace("space/old", "pinned");
+        assert!(
+            apply_canvas_tag_update(
+                &pinned,
+                &[],
+                &["pinned".to_string()],
+                &["pinned".to_string()]
+            )
+            .is_err()
+        );
     }
 
     #[test]

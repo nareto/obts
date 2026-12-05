@@ -37,7 +37,8 @@ use crate::markdown::{
 use crate::model::{Note, NoteId, UnscopedNote, VaultFile};
 use crate::new_note::{
     NewNoteFileType, NewNotePathSettings, NewNoteRequest, PersistenceFailureKind,
-    UpdateNoteRequest, WriteError, apply_content_patch, created_file_title, frontmatter_timestamp,
+    UpdateNoteRequest, UpdateVaultFileTagsRequest, WriteError, apply_content_patch,
+    created_file_title, frontmatter_timestamp,
 };
 use crate::persistence::{
     BlockSemanticMatch, PersistedAccessLogEntry, PersistedFileAlias, PersistedIngestDelta,
@@ -3999,6 +4000,148 @@ impl VaultStore {
         }
     }
 
+    /// Prepares a tag-only write: nothing but the `tags` list may change, the
+    /// `updated` timestamp is not bumped, and every requested tag must be
+    /// allowed by the context's `tag` rules.
+    pub(crate) async fn prepare_tag_update(
+        &self,
+        auth: &AuthContext,
+        path: &str,
+        content: &str,
+        file_type: NewNoteFileType,
+        created_at: Option<DateTime<Utc>>,
+        updated_at: DateTime<Utc>,
+        request: &UpdateVaultFileTagsRequest,
+        now: DateTime<Utc>,
+    ) -> Result<PreparedVaultWrite, WriteError> {
+        let expected = request
+            .expected_revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(WriteError::PreconditionRequired)?;
+        if expected != whole_file_revision(content) {
+            return Err(WriteError::RevisionMismatch);
+        }
+        let config = self.authorization_config().await;
+        let note = self
+            .policy_note_for_vault_file(path, content, created_at, updated_at)
+            .await;
+        if !policy_allows(&config, auth, "read", &note, now) {
+            return Err(WriteError::NotFound {
+                path: path.to_string(),
+            });
+        }
+        for tag in request.add.iter().chain(request.remove.iter()) {
+            let tag = crate::authorization::normalize_tag(tag);
+            if tag.is_empty() {
+                return Err(WriteError::InvalidUpdate {
+                    reason: "tags must not be empty".to_string(),
+                });
+            }
+            if policy_tag_decision_for(&config, auth, &note, &tag, now).is_none() {
+                return Err(WriteError::PolicyDenied {
+                    operation: "tag",
+                    path: path.to_string(),
+                    reason: format!("no matching tag rule for '{tag}'"),
+                });
+            }
+        }
+        let preserve_tags = self.preserved_tags_for(&config, auth, &note, now).await;
+
+        let new_content = match file_type {
+            NewNoteFileType::Md => {
+                apply_markdown_tag_update(content, &request.add, &request.remove, &preserve_tags)?
+            }
+            NewNoteFileType::Canvas => crate::canvas::apply_canvas_tag_update(
+                content,
+                &request.add,
+                &request.remove,
+                &preserve_tags,
+            )
+            .map_err(|reason| WriteError::InvalidUpdate { reason })?,
+            NewNoteFileType::Base => {
+                return Err(WriteError::InvalidUpdate {
+                    reason: "Bases files carry no tags".to_string(),
+                });
+            }
+        };
+        if !crate::markdown::only_tags_changed(content, &new_content)
+            && file_type == NewNoteFileType::Md
+        {
+            return Err(WriteError::InvalidUpdate {
+                reason: "the tag update would change more than the tags list".to_string(),
+            });
+        }
+        let operation_id = write_operation_id(path, &new_content, now);
+        let note_input = file_type.is_markdown().then(|| {
+            let max_link_context_chars = 0;
+            note_input_from_raw_markdown(
+                path,
+                &new_content,
+                "",
+                created_at,
+                updated_at,
+                max_link_context_chars,
+            )
+        });
+        Ok(PreparedVaultWrite {
+            body_lease: None,
+            path: path.to_string(),
+            content: new_content,
+            file_type,
+            created_at,
+            updated_at,
+            note: note_input,
+            mark_created: false,
+            expected_couchdb_rev: None,
+            operation_id,
+        })
+    }
+
+    /// Tags a write must keep: every `preserve_tags` entry of a matching `edit`
+    /// or `tag` allow rule. A tag-only write may add or remove other tags, but
+    /// never one the policy pinned on the file.
+    async fn preserved_tags_for(
+        &self,
+        config: &AuthorizationConfig,
+        auth: &AuthContext,
+        note: &PolicyNote,
+        now: DateTime<Utc>,
+    ) -> Vec<String> {
+        let mut preserved = Vec::new();
+        for rules in [&config.get(auth.context.as_str()).map(|p| p.edit.clone())] {
+            let Some(rules) = rules else {
+                continue;
+            };
+            for rule in rules {
+                let Some(matcher) = rule.matcher() else {
+                    continue;
+                };
+                if rule.is_allow() && matcher.matches(note, &auth.principal, now) {
+                    for tag in &rule.preserve_tags {
+                        add_unique_tag(&mut preserved, tag);
+                    }
+                }
+            }
+        }
+        if let Some(policy) = config.get(auth.context.as_str()) {
+            for rule in &policy.tag {
+                let Some(matcher) = rule.matcher() else {
+                    continue;
+                };
+                if rule.is_allow()
+                    && matcher.matches_target(PolicyTarget::File(note), &auth.principal, now)
+                {
+                    for tag in &rule.preserve_tags {
+                        add_unique_tag(&mut preserved, tag);
+                    }
+                }
+            }
+        }
+        preserved
+    }
+
     pub async fn prepare_edit_vault_file_write(
         &self,
         auth: &AuthContext,
@@ -5296,6 +5439,62 @@ fn vault_file_readable_for_policy_from_inner(
 
 /// Authorization view of a non-Markdown vault file. Canvas files carry tags and
 /// an owner in `metadata.frontmatter`; Bases files carry neither.
+/// Applies a tag-only change to Markdown frontmatter. Inline `#tags` in the body
+/// are never edited, so removing a tag that exists only inline is refused.
+fn apply_markdown_tag_update(
+    content: &str,
+    add: &[String],
+    remove: &[String],
+    preserve_tags: &[String],
+) -> Result<String, WriteError> {
+    let (frontmatter, body) = crate::markdown::parse_frontmatter(content);
+    let mut tags = crate::markdown::extract_frontmatter_tags(&frontmatter);
+    let inline = crate::markdown::extract_tags(&body);
+    let inline_has = |tag: &str| {
+        inline.iter().any(|candidate| {
+            candidate.eq_ignore_ascii_case(&crate::authorization::normalize_tag(tag))
+        })
+    };
+    for tag in remove {
+        let normalized = crate::authorization::normalize_tag(tag);
+        let present = tags
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(&normalized));
+        if !present {
+            if inline_has(&normalized) {
+                return Err(WriteError::InvalidUpdate {
+                    reason: format!(
+                        "tag '{normalized}' only exists as an inline #tag in the note body, which the bridge never edits"
+                    ),
+                });
+            }
+            continue;
+        }
+        if preserve_tags
+            .iter()
+            .any(|pinned| pinned.eq_ignore_ascii_case(&normalized))
+        {
+            return Err(WriteError::PolicyDenied {
+                operation: "tag",
+                path: String::new(),
+                reason: format!("tag '{normalized}' is protected by policy and cannot be removed"),
+            });
+        }
+        tags.retain(|candidate| !candidate.eq_ignore_ascii_case(&normalized));
+    }
+    for tag in add {
+        let normalized = crate::authorization::normalize_tag(tag);
+        crate::authorization::add_unique_tag(&mut tags, &normalized);
+    }
+    let updated = crate::markdown::set_frontmatter_tags(content, &tags);
+    if !crate::markdown::only_tags_changed(content, &updated) {
+        return Err(WriteError::InvalidUpdate {
+            reason: "the tag update would change more than the tags list".to_string(),
+        });
+    }
+    Ok(updated)
+}
+
 /// The vault path a file would have inside `folder`, keeping its file name.
 fn destination_path_in(folder: &str, path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -6280,6 +6479,40 @@ fn policy_decision_for<'a>(
             continue;
         };
         if rule.is_allow() && matcher.matches_target(target, &auth.principal, now) {
+            allowed = true;
+            merge_rule_decision(&mut decision, rule);
+        }
+    }
+
+    allowed.then_some(decision)
+}
+
+/// Decides a tag-only write of `tag` on `note` under the context's `tag` rules,
+/// applying `tag_patterns` in both the deny and the allow pass.
+fn policy_tag_decision_for(
+    config: &AuthorizationConfig,
+    auth: &AuthContext,
+    note: &PolicyNote,
+    tag: &str,
+    now: DateTime<Utc>,
+) -> Option<PolicyDecision> {
+    let policy = config.get(auth.context.as_str())?;
+    for rule in &policy.tag {
+        let Some(matcher) = rule.matcher() else {
+            continue;
+        };
+        if rule.is_deny() && matcher.matches_tag(note, tag, &auth.principal, now) {
+            return None;
+        }
+    }
+
+    let mut decision = PolicyDecision::default();
+    let mut allowed = false;
+    for rule in &policy.tag {
+        let Some(matcher) = rule.matcher() else {
+            continue;
+        };
+        if rule.is_allow() && matcher.matches_tag(note, tag, &auth.principal, now) {
             allowed = true;
             merge_rule_decision(&mut decision, rule);
         }

@@ -146,6 +146,16 @@ Bridge writes Markdown, Bases and JSON Canvas (`file_type: canvas`) files. Canva
 
 Containers do not automatically inherit the host timezone. Configure the runtime with a named timezone and zoneinfo data (for example `TZ=Europe/Rome`), or mount the host's `/etc/localtime` read-only. Named zones supply daylight-saving transitions rather than a fixed offset. Recreate the container after changing a host timezone bind mount so it picks up the new file.
 
+## Tag-only writes
+
+`update_vault_file_tags` (REST `POST /api/v1/vault-files/tags`) adds and removes tags under the context's `tag` right, without `edit`:
+
+- Every tag added or removed must match the granted `tag_patterns`; a tag outside them is refused, and a deny rule (with or without patterns) refuses the whole write.
+- Only the tag list changes. For Markdown that is the frontmatter `tags` key, rewritten in place so the body, the other frontmatter keys and their order stay byte-identical; for a canvas it is `metadata.frontmatter.tags`. The `updated` timestamp is deliberately not bumped, so retagging does not reorder the vault or rewrite history for a mechanical classification.
+- Inline `#tags` in a note body are read for policy and comparison but never edited; removing a tag that exists only inline is refused with a message that says so, because the bridge never rewrites note bodies for a tag change.
+- `preserve_tags` of a matching `edit` or `tag` allow rule protects that tag: a tag-only write can add and remove other tags, but not one the policy pinned.
+- The write requires the file's current `revision` as `expected_revision` (428 when missing, 412 when stale) and is applied with the same CAS seam as every other write, so a tag change cannot overwrite concurrent content.
+
 ## Moves, renames and folders
 
 The bridge performs the path changes Obsidian would otherwise perform while it is running, so an agent can reorganize a vault offline:

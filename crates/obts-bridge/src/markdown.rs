@@ -193,6 +193,102 @@ pub fn extract_frontmatter_tags(frontmatter: &Value) -> Vec<String> {
     tags
 }
 
+/// Replaces the frontmatter `tags` key in place, leaving every other byte of
+/// the file untouched. The body, the other frontmatter keys, their order and the
+/// original line endings are preserved; the tag list itself is written as a
+/// block sequence (or `tags: []` when empty).
+pub fn set_frontmatter_tags(content: &str, tags: &[String]) -> String {
+    let mut sorted = tags.to_vec();
+    sorted.sort();
+    sorted.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    let rendered = if sorted.is_empty() {
+        "tags: []".to_string()
+    } else {
+        let mut block = String::from("tags:\n");
+        for tag in &sorted {
+            block.push_str("  - ");
+            block.push_str(&yaml_scalar(tag));
+            block.push('\n');
+        }
+        block.pop();
+        block
+    };
+    let Some(captures) = FRONTMATTER_RE.captures(content) else {
+        // No frontmatter yet: prepend one and keep the body byte-identical.
+        return format!("---\n{rendered}\n---\n\n{content}");
+    };
+    let yaml = captures.get(1).map_or("", |capture| capture.as_str());
+    let bom = if content.starts_with('\u{feff}') {
+        "\u{feff}"
+    } else {
+        ""
+    };
+    // `---\n` always precedes the captured YAML, so the remainder after the
+    // captured YAML starts with its closing fence and the untouched body.
+    let opening = bom.len() + 4;
+    let rest = &content[opening + yaml.len()..];
+    let new_yaml = replace_yaml_key(yaml, "tags", &rendered);
+    format!("{bom}---\n{new_yaml}{rest}")
+}
+
+/// Whether `after` differs from `before` only in the frontmatter `tags` list:
+/// the body is byte-identical and every other frontmatter key is unchanged.
+pub fn only_tags_changed(before: &str, after: &str) -> bool {
+    let (before_frontmatter, before_body) = parse_frontmatter(before);
+    let (after_frontmatter, after_body) = parse_frontmatter(after);
+    if before_body != after_body {
+        return false;
+    }
+    let mut before_rest = before_frontmatter.clone();
+    let mut after_rest = after_frontmatter;
+    if let Some(object) = before_rest.as_object_mut() {
+        object.remove("tags");
+    }
+    if let Some(object) = after_rest.as_object_mut() {
+        object.remove("tags");
+    }
+    before_rest == after_rest
+}
+
+/// Replaces one top-level YAML key (and its indented continuation lines) with
+/// `rendered`, or appends it when the key is absent.
+fn replace_yaml_key(yaml: &str, key: &str, rendered: &str) -> String {
+    let mut lines: Vec<&str> = yaml.lines().collect();
+    let key_prefix = format!("{key}:");
+    let mut replaced = false;
+    if let Some(start) = lines.iter().position(|line| line.starts_with(&key_prefix)) {
+        let mut end = start + 1;
+        while end < lines.len() {
+            let line = lines[end];
+            let indented =
+                line.starts_with(' ') || line.starts_with('\t') || line.starts_with("- ");
+            if line.trim().is_empty() || !indented {
+                break;
+            }
+            end += 1;
+        }
+        lines.splice(start..end, rendered.lines());
+        replaced = true;
+    }
+    if !replaced {
+        lines.push(rendered);
+    }
+    lines.join("\n")
+}
+
+/// YAML-safe single-line scalar for a tag.
+fn yaml_scalar(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '/' | '_' | '-' | '.')
+        });
+    if plain {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+}
+
 pub fn extract_headings(content: &str) -> Vec<Heading> {
     let arena = Arena::new();
     let root = parse_document(&arena, content, &Options::default());
@@ -756,4 +852,76 @@ pub fn breadcrumb_prefix(note_path: &str, note_title: &str, heading_path: &[Head
     }
 
     parts.join(" > ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        extract_frontmatter_tags, only_tags_changed, parse_frontmatter, set_frontmatter_tags,
+    };
+
+    #[test]
+    fn set_frontmatter_tags_preserves_every_other_byte() {
+        let content = "---\ncreated: 2026-01-01T00:00:00+00:00\ntags:\n  - space/old\n  - keep\nupdated: 2026-01-02T00:00:00+00:00\n---\n\n# Note\n\nBody #inline.\n";
+        let updated =
+            set_frontmatter_tags(content, &["space/work".to_string(), "keep".to_string()]);
+        assert!(updated.contains("created: 2026-01-01T00:00:00+00:00"));
+        assert!(updated.contains("updated: 2026-01-02T00:00:00+00:00"));
+        assert!(updated.ends_with("\n\n# Note\n\nBody #inline.\n"));
+        assert!(!updated.contains("space/old"));
+        assert!(only_tags_changed(content, &updated));
+
+        let (frontmatter, _) = parse_frontmatter(&updated);
+        assert_eq!(
+            extract_frontmatter_tags(&frontmatter),
+            vec!["keep".to_string(), "space/work".to_string()]
+        );
+    }
+
+    #[test]
+    fn set_frontmatter_tags_replaces_flow_lists_and_inserts_missing_keys() {
+        let flow = "---\ntags: [a, b]\ntitle: T\n---\n\nBody\n";
+        let updated = set_frontmatter_tags(flow, &["c".to_string()]);
+        assert!(only_tags_changed(flow, &updated));
+        let (frontmatter, body) = parse_frontmatter(&updated);
+        assert_eq!(
+            extract_frontmatter_tags(&frontmatter),
+            vec!["c".to_string()]
+        );
+        assert_eq!(frontmatter["title"], serde_json::json!("T"));
+        assert_eq!(body, "Body\n");
+
+        let missing = "---\ntitle: T\n---\n\nBody\n";
+        let updated = set_frontmatter_tags(missing, &["a".to_string()]);
+        assert!(only_tags_changed(missing, &updated));
+        assert!(updated.contains("tags:\n  - a"));
+
+        let empty = "---\ntitle: T\n---\n\nBody\n";
+        assert!(set_frontmatter_tags(empty, &[]).contains("tags: []"));
+    }
+
+    #[test]
+    fn set_frontmatter_tags_creates_frontmatter_without_touching_the_body() {
+        let content = "Plain body\n";
+        let updated = set_frontmatter_tags(content, &["space/work".to_string()]);
+        assert!(updated.ends_with(content));
+        let (frontmatter, body) = parse_frontmatter(&updated);
+        assert_eq!(
+            extract_frontmatter_tags(&frontmatter),
+            vec!["space/work".to_string()]
+        );
+        assert_eq!(body, "Plain body\n");
+    }
+
+    #[test]
+    fn only_tags_changed_rejects_body_and_key_changes() {
+        let before = "---\ntags:\n  - a\nupdated: 1\n---\n\nBody\n";
+        let tags_only = "---\ntags:\n  - b\nupdated: 1\n---\n\nBody\n";
+        let timestamp_moved = "---\ntags:\n  - b\nupdated: 2\n---\n\nBody\n";
+        let body_changed = "---\ntags:\n  - b\nupdated: 1\n---\n\nOther\n";
+
+        assert!(only_tags_changed(before, tags_only));
+        assert!(!only_tags_changed(before, timestamp_moved));
+        assert!(!only_tags_changed(before, body_changed));
+    }
 }

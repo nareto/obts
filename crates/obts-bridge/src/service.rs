@@ -131,6 +131,17 @@ pub struct VaultFileRelocationResponse {
     pub rewritten_unreadable_count: usize,
 }
 
+/// Result of a tag-only write.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UpdateVaultFileTagsResponse {
+    pub id: NoteId,
+    pub revision: String,
+    pub tags: Vec<String>,
+    pub status: &'static str,
+    pub operation_id: String,
+    pub local_projection: &'static str,
+}
+
 /// Result of a folder operation.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct VaultFolderResponse {
@@ -1473,6 +1484,78 @@ impl VaultBridgeService {
         })
     }
 
+    /// Adds and removes tags on one readable file without touching its content.
+    pub async fn update_vault_file_tags(
+        &self,
+        auth: &AuthContext,
+        request: crate::new_note::UpdateVaultFileTagsRequest,
+    ) -> Result<UpdateVaultFileTagsResponse, ServiceError> {
+        if request.add.is_empty() && request.remove.is_empty() {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: "a tag update needs at least one tag to add or remove".to_string(),
+            }));
+        }
+        let deadline = self.write_deadline();
+        let file_id = NoteId::new(request.id.clone());
+        let write_lock = self.vault_file_repair_lock(file_id.as_str()).await;
+        let _write_guard = tokio::time::timeout_at(deadline, write_lock.lock())
+            .await
+            .map_err(|_| ServiceError::Headless(HeadlessError::Busy))?;
+        let _vault_write_guard = self.write_guard(deadline).await?;
+        let file = self.ensure_vault_file_available(auth, &file_id).await?;
+        let write = self
+            .store
+            .prepare_tag_update(
+                auth,
+                &file.path,
+                &file.content,
+                file.file_type,
+                file.created_at,
+                file.updated_at,
+                &request,
+                Utc::now(),
+            )
+            .await
+            .map_err(ServiceError::Write)?;
+        let operation_id = write.operation_id.clone();
+        let response_revision = whole_file_revision(&write.content);
+        let tags = match file.file_type {
+            crate::new_note::NewNoteFileType::Canvas => {
+                crate::canvas::canvas_policy_metadata(&write.content).tags
+            }
+            _ => crate::markdown::extract_frontmatter_tags(
+                &crate::markdown::parse_frontmatter(&write.content).0,
+            ),
+        };
+        let filesystem = self.filesystem()?.clone();
+        let mut headless_guard = self.lock_headless_write(deadline).await?;
+        let _projection_guard = filesystem.projection_lock.write().await;
+        self.ensure_projected_write_within_limit(&filesystem, &write.path, write.content.len())
+            .await?;
+        // The filesystem CAS token is the file's current source revision, while
+        // the caller's precondition was checked against the whole-file revision.
+        let current = filesystem
+            .read(&write.path)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?;
+        let revision = filesystem
+            .update(&write.path, &write.content, Some(&current.revision))
+            .await
+            .map_err(ServiceError::FilesystemWrite)?;
+        self.notify_headless_write_locked(headless_guard.as_mut(), &write.path)
+            .await;
+        let projection = self.finalize_prepared_write(write, &revision).await?;
+        drop(headless_guard);
+        Ok(UpdateVaultFileTagsResponse {
+            id: file_id,
+            revision: response_revision,
+            tags,
+            status: projection.response_status("updated"),
+            operation_id,
+            local_projection: projection.state(),
+        })
+    }
+
     fn filesystem(&self) -> Result<&Arc<FilesystemSource>, ServiceError> {
         self.filesystem
             .as_ref()
@@ -2127,6 +2210,325 @@ mod relocation_tests {
             },
             ..AccessPolicy::default()
         }
+    }
+
+    fn tag_policy() -> AccessPolicy {
+        AccessPolicy {
+            read: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            tag: vec![
+                AccessRule::deny(AccessMatcher {
+                    path_prefix: Some("Private".to_string()),
+                    ..Default::default()
+                }),
+                AccessRule::allow(AccessMatcher {
+                    tag_patterns: vec!["space/*".to_string()],
+                    ..Default::default()
+                }),
+            ],
+            edit: vec![AccessRule {
+                allow: Some(AccessMatcher {
+                    tags_all: vec!["pinned".to_string()],
+                    ..AccessMatcher::default()
+                }),
+                preserve_tags: vec!["pinned".to_string()],
+                ..AccessRule::default()
+            }],
+            ..AccessPolicy::default()
+        }
+    }
+
+    async fn tag_fixture(policy: AccessPolicy) -> Fixture {
+        let fixture = fixture(policy).await;
+        add_file(
+            &fixture,
+            "Notes/Inbox/Note.md",
+            "---\ntags:\n  - space/old\ncreated: 2026-01-01T00:00:00+00:00\nupdated: 2026-01-02T00:00:00+00:00\n---\n\n# Note\n\nBody with #inline tag.\n",
+        )
+        .await;
+        fixture
+    }
+
+    fn tag_request(
+        id: &str,
+        add: &[&str],
+        remove: &[&str],
+        revision: Option<&str>,
+    ) -> crate::new_note::UpdateVaultFileTagsRequest {
+        crate::new_note::UpdateVaultFileTagsRequest {
+            id: id.to_string(),
+            add: add.iter().map(|tag| tag.to_string()).collect(),
+            remove: remove.iter().map(|tag| tag.to_string()).collect(),
+            expected_revision: revision.map(str::to_string),
+        }
+    }
+
+    async fn revision_of(fixture: &Fixture, path: &str) -> String {
+        crate::store::whole_file_revision(&fixture.source.read(path).await.unwrap().content)
+    }
+
+    #[tokio::test]
+    async fn tags_can_be_added_and_removed_without_edit_rights() {
+        let fixture = tag_fixture(tag_policy()).await;
+        let revision = revision_of(&fixture, "Notes/Inbox/Note.md").await;
+
+        let response = fixture
+            .service
+            .update_vault_file_tags(
+                &fixture.auth,
+                tag_request(
+                    "Notes/Inbox/Note.md",
+                    &["space/work"],
+                    &["space/old"],
+                    Some(&revision),
+                ),
+            )
+            .await
+            .expect("tag update");
+
+        assert_eq!(response.tags, vec!["space/work".to_string()]);
+        let content =
+            std::fs::read_to_string(fixture.root.path().join("Notes/Inbox/Note.md")).unwrap();
+        // Only the tags list changed: body, other keys and `updated` are intact.
+        assert!(
+            content.contains("updated: 2026-01-02T00:00:00+00:00"),
+            "{content}"
+        );
+        assert!(content.contains("created: 2026-01-01T00:00:00+00:00"));
+        assert!(
+            content.ends_with("# Note\n\nBody with #inline tag.\n"),
+            "{content}"
+        );
+        assert!(content.contains("  - space/work"));
+        assert!(!content.contains("space/old"));
+        assert!(crate::markdown::only_tags_changed(
+            &format!(
+                "---\ntags:\n  - space/old\ncreated: 2026-01-01T00:00:00+00:00\nupdated: 2026-01-02T00:00:00+00:00\n---\n\n# Note\n\nBody with #inline tag.\n"
+            ),
+            &content
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_tag_outside_the_granted_patterns_is_refused() {
+        let fixture = tag_fixture(tag_policy()).await;
+        let revision = revision_of(&fixture, "Notes/Inbox/Note.md").await;
+        let error = fixture
+            .service
+            .update_vault_file_tags(
+                &fixture.auth,
+                tag_request(
+                    "Notes/Inbox/Note.md",
+                    &["review/next"],
+                    &[],
+                    Some(&revision),
+                ),
+            )
+            .await
+            .expect_err("pattern outside the right");
+        assert!(matches!(
+            error,
+            ServiceError::Write(WriteError::PolicyDenied {
+                operation: "tag",
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_denied_path_cannot_be_retagged() {
+        let fixture = tag_fixture(tag_policy()).await;
+        add_file(
+            &fixture,
+            "Private/Hidden.md",
+            "---\ntags:\n  - space/old\n---\n\nHidden\n",
+        )
+        .await;
+        let revision = revision_of(&fixture, "Private/Hidden.md").await;
+        let error = fixture
+            .service
+            .update_vault_file_tags(
+                &fixture.auth,
+                tag_request("Private/Hidden.md", &["space/work"], &[], Some(&revision)),
+            )
+            .await
+            .expect_err("denied path");
+        assert!(matches!(
+            error,
+            ServiceError::Write(WriteError::PolicyDenied {
+                operation: "tag",
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_file_is_not_found() {
+        let fixture = tag_fixture(AccessPolicy {
+            read: vec![
+                AccessRule::deny(AccessMatcher {
+                    path_prefix: Some("Private".to_string()),
+                    ..Default::default()
+                }),
+                AccessRule::allow(AccessMatcher::allow_all()),
+            ],
+            ..tag_policy()
+        })
+        .await;
+        add_file(
+            &fixture,
+            "Private/Hidden.md",
+            "---\ntags:\n  - space/old\n---\n\nHidden\n",
+        )
+        .await;
+        let revision = revision_of(&fixture, "Private/Hidden.md").await;
+        let error = fixture
+            .service
+            .update_vault_file_tags(
+                &fixture.auth,
+                tag_request("Private/Hidden.md", &["space/work"], &[], Some(&revision)),
+            )
+            .await
+            .expect_err("unreadable file");
+        assert!(matches!(error, ServiceError::NotFound), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn removing_an_inline_only_tag_is_refused_with_a_clear_message() {
+        let fixture = tag_fixture(AccessPolicy {
+            tag: vec![AccessRule::allow(AccessMatcher {
+                tag_patterns: vec!["**".to_string()],
+                ..Default::default()
+            })],
+            ..tag_policy()
+        })
+        .await;
+        let revision = revision_of(&fixture, "Notes/Inbox/Note.md").await;
+        let error = fixture
+            .service
+            .update_vault_file_tags(
+                &fixture.auth,
+                tag_request("Notes/Inbox/Note.md", &[], &["inline"], Some(&revision)),
+            )
+            .await
+            .expect_err("inline-only tag");
+        let message = format!("{error:?}");
+        assert!(message.contains("inline"), "{message}");
+        assert!(matches!(
+            error,
+            ServiceError::Write(WriteError::InvalidUpdate { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn tag_updates_require_the_matching_revision() {
+        let fixture = tag_fixture(tag_policy()).await;
+        let missing = fixture
+            .service
+            .update_vault_file_tags(
+                &fixture.auth,
+                tag_request("Notes/Inbox/Note.md", &["space/work"], &[], None),
+            )
+            .await
+            .expect_err("missing revision");
+        assert!(matches!(
+            missing,
+            ServiceError::Write(WriteError::PreconditionRequired)
+        ));
+
+        let stale = fixture
+            .service
+            .update_vault_file_tags(
+                &fixture.auth,
+                tag_request(
+                    "Notes/Inbox/Note.md",
+                    &["space/work"],
+                    &[],
+                    Some("v1:sha256:0000"),
+                ),
+            )
+            .await
+            .expect_err("stale revision");
+        assert!(matches!(
+            stale,
+            ServiceError::Write(WriteError::RevisionMismatch)
+        ));
+    }
+
+    #[tokio::test]
+    async fn protected_tags_cannot_be_removed_by_a_tag_write() {
+        let fixture = tag_fixture(AccessPolicy {
+            tag: vec![AccessRule::allow(AccessMatcher {
+                tag_patterns: vec!["**".to_string()],
+                ..Default::default()
+            })],
+            edit: vec![AccessRule {
+                allow: Some(AccessMatcher {
+                    tags_all: vec!["pinned".to_string()],
+                    ..AccessMatcher::default()
+                }),
+                preserve_tags: vec!["pinned".to_string()],
+                ..AccessRule::default()
+            }],
+            ..tag_policy()
+        })
+        .await;
+        add_file(
+            &fixture,
+            "Notes/Pinned.md",
+            "---\ntags:\n  - pinned\n---\n\nPinned\n",
+        )
+        .await;
+        let revision = revision_of(&fixture, "Notes/Pinned.md").await;
+        let error = fixture
+            .service
+            .update_vault_file_tags(
+                &fixture.auth,
+                tag_request("Notes/Pinned.md", &[], &["pinned"], Some(&revision)),
+            )
+            .await
+            .expect_err("protected tag");
+        assert!(matches!(
+            error,
+            ServiceError::Write(WriteError::PolicyDenied {
+                operation: "tag",
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn canvas_tags_are_updated_in_metadata_frontmatter() {
+        let fixture = tag_fixture(tag_policy()).await;
+        add_file(
+            &fixture,
+            "Notes/Board.canvas",
+            "{\n\t\"nodes\":[],\n\t\"edges\":[],\n\t\"metadata\":{\n\t\t\"frontmatter\":{\n\t\t\t\"tags\":[\n\t\t\t\t\"space/old\"\n\t\t\t]\n\t\t}\n\t}\n}",
+        )
+        .await;
+        let revision = revision_of(&fixture, "Notes/Board.canvas").await;
+
+        let response = fixture
+            .service
+            .update_vault_file_tags(
+                &fixture.auth,
+                tag_request(
+                    "Notes/Board.canvas",
+                    &["space/work"],
+                    &["space/old"],
+                    Some(&revision),
+                ),
+            )
+            .await
+            .expect("canvas tags");
+
+        assert_eq!(response.tags, vec!["space/work".to_string()]);
+        let content =
+            std::fs::read_to_string(fixture.root.path().join("Notes/Board.canvas")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(
+            parsed["metadata"]["frontmatter"]["tags"],
+            serde_json::json!(["space/work"])
+        );
     }
 
     #[tokio::test]

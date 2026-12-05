@@ -531,6 +531,10 @@ pub fn app_router(state: AppState) -> Router {
             "/api/v1/vault-files/rename",
             post(rename_vault_file_endpoint),
         )
+        .route(
+            "/api/v1/vault-files/tags",
+            post(update_vault_file_tags_endpoint),
+        )
         .route("/api/v1/vault-folders", post(create_vault_folder_endpoint))
         .route(
             "/api/v1/vault-folders/rename",
@@ -1175,6 +1179,29 @@ async fn rename_vault_file_endpoint(
         &auth,
         "/api/v1/vault-files/rename",
         &json!({"id": response.id, "action": "rename"}),
+        std::slice::from_ref(&response.id),
+    )
+    .await;
+    Ok(write_response(response.local_projection, response))
+}
+
+async fn update_vault_file_tags_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<crate::new_note::UpdateVaultFileTagsRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let auth = auth_from_headers(&state, &headers).await?;
+    let request = decode_json(payload)?;
+    let response = state
+        .service
+        .update_vault_file_tags(&auth, request)
+        .await
+        .map_err(map_service_error)?;
+    log_access(
+        &state,
+        &auth,
+        "/api/v1/vault-files/tags",
+        &json!({"id": response.id, "action": "tags"}),
         std::slice::from_ref(&response.id),
     )
     .await;
