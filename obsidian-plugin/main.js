@@ -24353,8 +24353,8 @@ module.exports = class ObtsPlugin extends Plugin {
     }
     const result = await this.runUserAction(async () => {
       const plan = await this.planUidAssignment();
-      if (plan.targets.length === 0) return { written: 0, reassigned: 0, failed: 0, cancelled: true };
-      if (!await new ObtsUidConfirmModal(this.app, this, plan).confirm()) return { written: 0, reassigned: 0, failed: 0, cancelled: true };
+      if (plan.targets.length === 0) return { written: 0, reassigned: 0, failed: 0, stopped: "up_to_date" };
+      if (!await new ObtsUidConfirmModal(this.app, this, plan).confirm()) return { written: 0, reassigned: 0, failed: 0, stopped: "cancelled" };
       const outcome = await this.applyUidAssignment(plan);
       if (outcome.written > 0) {
         await this.flushWatcherHints();
@@ -24364,10 +24364,11 @@ module.exports = class ObtsPlugin extends Plugin {
       return outcome;
     }, true, "Adding uids");
     if (!result) return;
-    if (result.cancelled) {
+    if (result.stopped === "up_to_date") {
       new Notice("obts: every note and canvas already has a uid.");
       return;
     }
+    if (result.stopped === "cancelled") return;
     const parts = [`added a uid to ${result.written} file${result.written === 1 ? "" : "s"}`];
     if (result.reassigned > 0) parts.push(`gave ${result.reassigned} duplicate${result.reassigned === 1 ? "" : "s"} a new one`);
     if (result.failed > 0) parts.push(`could not read ${result.failed}`);
@@ -24648,8 +24649,8 @@ module.exports = class ObtsPlugin extends Plugin {
       window.clearTimeout(this.uidAssignmentTimer);
       this.uidAssignmentTimer = null;
     }
-    this.pendingUidPaths.clear();
-    this.uidDeferrals.clear();
+    this.pendingUidPaths?.clear();
+    this.uidDeferrals?.clear();
     if (this.retiredOperationTimer !== null) {
       window.clearTimeout(this.retiredOperationTimer);
       this.retiredOperationTimer = null;
