@@ -208,9 +208,23 @@ Conflict resolution uses the valid dashboard session, CSRF protection, stale-rev
 
 ## History, Restore, And Maintenance
 
-Note history is derived from canonical Git history plus path and provenance indexes. It covers create, update, delete, rename, merge, conflict, and restore. Markdown supports rendered and source comparison; Canvas and Bases support source comparison. Sensitive plugin content is redacted by default.
+Note history is derived from canonical Git history plus path and provenance indexes. It covers create, update, delete, rename, merge, conflict, restore, and revert. Markdown supports rendered and source comparison; Canvas and Bases support source comparison. Sensitive plugin content is redacted by default, including inside a revert review until the owner reveals it with recent authentication.
 
-Restore creates new canonical history through the same safe merge/resolution machinery. Git maintenance verifies and repacks while retaining every object reachable from main, device, conflict, and recovery refs. No destructive history truncation exists.
+Restore and a commit revert create new canonical history through the same safe merge/resolution machinery. The canonical commit list is the first-parent history of current main, newest first, with each commit's derived origin. Git maintenance verifies and repacks while retaining every object reachable from main, device, conflict, revert, and recovery refs. No destructive history truncation exists.
+
+### OBTS-SYNC-REVERT-001: Commit Revert Is A Forward Operation
+
+Reverting a canonical commit is a three-way merge with the reverted commit as the merge base, current main as "ours", and the reverted commit's first parent as "theirs". It writes both endpoints of every path the commit changed, so a reverted rename removes the new path and restores the old one as one decision. Link rewrites in other files revert as ordinary file changes because they were ordinary file changes in that commit. A root commit has no first parent, so its "theirs" side is the empty tree; a commit that changed no paths has nothing to revert and is reported as such instead of producing an empty commit.
+
+An accepted revert is one new canonical commit whose parents are current main and the reverted commit, authored by the server, with `Revert <short sha>: <subject>` as its subject and `revert_of=` in its body. Devices discover it as ordinary canonical history. The reverted commit stays reachable through the second parent, and reverting a revert is an ordinary revert.
+
+Folder outcomes are derived from the revert target's retained `main_advanced` event, inverted: folders the commit created are removed and folders it deleted are recreated. When that event has been pruned the review reports the outcomes as unavailable and the revert changes files only.
+
+The reviewed candidate is built on the main the review recorded. A main advance that touches nothing reviewed — the affected paths and their hierarchy, the root `.gitignore`, or the directory roots — keeps the review current (`ADR 0022`); applying then recomputes on current main and must make identical path changes. A review whose main is missing, no longer an ancestor of current main, or intersected by an advance is stale and refused with `stale_revert_review`. Applying also requires the reviewed tree and a review fingerprint that binds the reverted commit, the reviewed main, the candidate tree, and the folder outcomes; a mismatch is `stale_revert_preview`.
+
+The candidate tree is validated under its own root policy; an excluded path is refused rather than written, and a revert that changes the root `.gitignore` requires every paired device to advertise the root-ignore capability. A revert may restore a path that a restricted platform cannot represent: canonical history is platform-neutral, so that stays a device-local `unportable_target_paths` block and never a server rejection. Sensitive plugin bodies stay redacted in the review and accept only whole-file decisions until the owner reveals them with recent authentication.
+
+Reapplying an accepted revert answers idempotently instead of creating a second commit. A revert whose decisions would leave the vault unchanged is refused with `revert_not_needed`.
 
 ## Path Policy
 

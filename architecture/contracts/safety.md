@@ -62,9 +62,11 @@ After process termination or inconsistent durable state, startup may resume idem
 
 Canonical directory deletion never authorizes recursive local deletion. Clients remove only pre-existing empty directories, deepest first, after identity and emptiness revalidation. New files, non-empty descendants, changed identities, or unsupported inspection block deletion or become local work.
 
-### OBTS-SAF-007: Recovery And Restore Are Forward-Only
+### OBTS-SAF-007: Recovery, Restore, And Reversal Are Forward-Only
 
-Conflict resolution, note restore, and any future reversal operation advance canonical history through new commits or explicit durable outcomes. They do not rewrite published history or reset refs over later work.
+Conflict resolution, note restore, and commit revert advance canonical history through new commits or explicit durable outcomes. They do not rewrite published history or reset refs over later work.
+
+A revert is always a forward commit, never a ref reset: the reverted commit becomes a parent of the new main, so the reverted tree and every later commit stay reachable. Undoing a revert is another ordinary revert (`OBTS-SYNC-REVERT-001`).
 
 ### OBTS-SAF-008: Whole-Vault Deletion Is Durable, Scoped, And Forward-Only
 

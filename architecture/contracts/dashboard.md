@@ -83,9 +83,19 @@ Invalidation is published only after durable metadata commit, never from an appe
 
 ## History
 
-History selects a vault path, lists canonical versions and provenance, and presents source or rendered comparison according to file kind. Restore is disabled until a version is selected and clearly states the target. Sensitive plugin bodies remain redacted until an explicit owner action.
+History has two tabs. **Files** selects a vault path, lists canonical versions and provenance, and presents source or rendered comparison according to file kind. Restore is disabled until a version is selected and clearly states the target. Sensitive plugin bodies remain redacted until an explicit owner action. **Commits** lists canonical first-parent commits newest first, each with its time, derived origin, subject, changed-file count and shortened commit ID, pages with a bounded continuation, and opens one commit for review. A commit link may address one commit by ID (`/dashboard/history/commits/<sha>`) or the commit carrying a batch trailer (`/dashboard/history/commits?batch=<id>`); an account-level link resolves to the one accessible vault that holds the commit, admits that a batch may still be syncing, and otherwise reports not found.
 
-Restore advances history; it does not rewrite it.
+Restore and revert advance history; they do not rewrite it.
+
+### OBTS-DASH-REVERT-001: Commit Revert Reuses The Review Workbench
+
+Reverting a commit uses the same workbench as conflict resolution, in revert mode, so there is one place where a canonical change is reviewed before it is applied. Its two sides are named by provenance, never by device: **Current main** and **Before `<short sha>`**. Diff legends, hunk labels, decision buttons, line choices and the reviewed result all use those names, and the workbench never shows "Server" or "Device" for a revert.
+
+Per-file decisions are keep current, revert the whole file, line by line, and edited final content, plus a bulk action that sets every file. Keep both copies and insert both blocks are not offered, because a historical tree is not a second author. Paths that a structural review group or an overlapping path links — notably both endpoints of a rename — remain one decision unit. Files start undecided, and a file with no content delta still appears because the commit touched it.
+
+Revert is review-before-apply, with the same candidate discipline as conflict resolution: **Review result** is available once every file is decided, only a valid reviewed candidate enables **Apply revert**, and the apply submits exactly that candidate. Any change to a decision invalidates the reviewed candidate. A stale review makes refresh the primary action, and a live dashboard refresh never repaints an open revert draft. A revert that changes more than 200 files states the count prominently and requires an explicit confirmation naming the number of files; a long file list pages instead of freezing the page. Folder outcomes recorded with the commit are shown read-only, and a review whose folder record has been pruned says that the revert will change files only.
+
+Sensitive plugin content stays redacted in the review, with only keep current and revert offered for those paths, until the owner reveals it with recent authentication. The revert itself requires the authenticated session and CSRF token without password re-entry.
 
 ## Maintenance And Settings
 

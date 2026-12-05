@@ -1611,6 +1611,181 @@ paths:
           $ref: "#/components/responses/Error"
         "404":
           $ref: "#/components/responses/Error"
+  /vaults/{vault_id}/history/commits:
+    get:
+      summary: List canonical first-parent commits, newest first, with derived origin.
+      parameters:
+        - $ref: "#/components/parameters/VaultId"
+        - name: cursor
+          in: query
+          description: Continue strictly below this commit; normally the previous page's `next_cursor`.
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{40}$"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 25
+        - name: batch
+          in: query
+          description: Bounded search of recent history for the commit carrying this `Obts-Batch` trailer instead of a page.
+          schema:
+            type: string
+            pattern: "^[A-Za-z0-9_.:-]{1,80}$"
+      responses:
+        "200":
+          description: Commit page, or the bounded batch-trailer search result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitListResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /vaults/{vault_id}/history/commits/{sha}:
+    get:
+      summary: Return one canonical commit with its changed paths and recorded folder outcomes.
+      parameters:
+        - $ref: "#/components/parameters/VaultId"
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{40}$"
+      responses:
+        "200":
+          description: Commit detail.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitDetailResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          description: The commit is unknown or not an ancestor of current main.
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /vaults/{vault_id}/history/commits/{sha}/revert:
+    get:
+      summary: Build the revert review package for one commit against current main.
+      parameters:
+        - $ref: "#/components/parameters/VaultId"
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{40}$"
+      responses:
+        "200":
+          description: Revert review package shaped like a conflict review package, with provenance-named sides.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitRevertPackage"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /vaults/{vault_id}/history/commits/{sha}/revert/reveal:
+    post:
+      summary: Reveal redacted plugin bodies inside a revert review after recent authentication.
+      parameters:
+        - $ref: "#/components/parameters/VaultId"
+        - $ref: "#/components/parameters/CsrfHeader"
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{40}$"
+      responses:
+        "200":
+          description: Revert review package with plugin bodies visible.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitRevertPackage"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /vaults/{vault_id}/history/commits/{sha}/revert/preview:
+    post:
+      summary: Return the complete reviewed revert result built from the submitted per-file decisions.
+      parameters:
+        - $ref: "#/components/parameters/VaultId"
+        - $ref: "#/components/parameters/CsrfHeader"
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{40}$"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevertPreviewRequest"
+      responses:
+        "200":
+          description: Reviewed revert result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevertPreviewResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /vaults/{vault_id}/history/commits/{sha}/revert/apply:
+    post:
+      summary: Apply exactly the reviewed revert as one forward commit with two parents.
+      parameters:
+        - $ref: "#/components/parameters/VaultId"
+        - $ref: "#/components/parameters/CsrfHeader"
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{40}$"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevertApplyRequest"
+      responses:
+        "200":
+          description: Revert commit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevertApplyResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
   /vaults/{vault_id}/diagnostics/export:
     get:
       summary: Export owner-scoped diagnostics with content, paths, secrets, and operation manifests redacted.
@@ -3448,6 +3623,7 @@ components:
             - conflict_review_refreshed
             - conflict_resolved
             - note_restored
+            - commit_reverted
             - device_state_changed
             - vault_maintenance_started
             - vault_maintenance_finished
@@ -4045,6 +4221,8 @@ components:
         content_kind:
           type: string
           enum: [text, large_text, binary]
+        content_redacted:
+          type: boolean
         base_content:
           oneOf:
             - type: "null"
@@ -4342,7 +4520,7 @@ components:
           type: string
         operation_type:
           type: string
-          enum: [create, update, delete, rename, restore, merge, conflict_resolution]
+          enum: [create, update, delete, rename, restore, merge, conflict_resolution, revert]
         timestamp:
           type: string
           format: date-time
@@ -4362,6 +4540,9 @@ components:
           type: string
         merge_sequence:
           type: integer
+        revert_of:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
     NoteHistoryVersionResponse:
       type: object
       required: [path, commit, content, source_diff, rendered_markdown_diff, metadata_only, content_redacted]
@@ -4384,6 +4565,347 @@ components:
         metadata_only:
           type: boolean
         content_redacted:
+          type: boolean
+    CommitOrigin:
+      type: object
+      required: [kind, label]
+      properties:
+        kind:
+          type: string
+          enum: [device, merge, conflict_resolution, restore, revert, name_repair, sync_settings, unknown]
+        label:
+          type: string
+        device_id:
+          type: string
+        device_name:
+          type: string
+        trailer_origin:
+          type: string
+        batch:
+          type: string
+    CommitSummary:
+      type: object
+      required: [sha, short_sha, tree, first_parent, committed_at, author_name, subject, changed_file_count, origin]
+      properties:
+        sha:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        short_sha:
+          type: string
+        tree:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        first_parent:
+          oneOf:
+            - type: "null"
+            - type: string
+              pattern: "^[0-9a-f]{40}$"
+        committed_at:
+          type: string
+          format: date-time
+        author_name:
+          type: string
+        subject:
+          type: string
+        changed_file_count:
+          type: integer
+          minimum: 0
+        origin:
+          $ref: "#/components/schemas/CommitOrigin"
+    CommitBatchSearch:
+      type: object
+      required: [batch, found, scanned, exhausted]
+      properties:
+        batch:
+          type: string
+        found:
+          type: boolean
+        scanned:
+          type: integer
+          minimum: 0
+        exhausted:
+          type: boolean
+    CommitListResponse:
+      type: object
+      required: [current_main, commits, next_cursor]
+      properties:
+        current_main:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        commits:
+          type: array
+          items:
+            $ref: "#/components/schemas/CommitSummary"
+        next_cursor:
+          oneOf:
+            - type: "null"
+            - type: string
+              pattern: "^[0-9a-f]{40}$"
+        batch:
+          oneOf:
+            - type: "null"
+            - $ref: "#/components/schemas/CommitBatchSearch"
+    CommitChange:
+      type: object
+      required: [status, path, old_path]
+      properties:
+        status:
+          type: string
+          enum: [added, modified, deleted, renamed]
+        path:
+          type: string
+        old_path:
+          oneOf:
+            - type: "null"
+            - type: string
+    CommitDirectoryOutcome:
+      type: object
+      required: [root, action]
+      properties:
+        root:
+          type: string
+        action:
+          type: string
+          enum: [remove, recreate]
+    CommitDetailResponse:
+      type: object
+      required:
+        - sha
+        - short_sha
+        - tree
+        - first_parent
+        - committed_at
+        - author_name
+        - subject
+        - origin
+        - current_main
+        - changed_file_count
+        - changes
+        - directory_outcomes
+        - directory_outcomes_available
+        - revert
+      properties:
+        sha:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        short_sha:
+          type: string
+        tree:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        first_parent:
+          oneOf:
+            - type: "null"
+            - type: string
+              pattern: "^[0-9a-f]{40}$"
+        committed_at:
+          type: string
+          format: date-time
+        author_name:
+          type: string
+        subject:
+          type: string
+        origin:
+          $ref: "#/components/schemas/CommitOrigin"
+        current_main:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        changed_file_count:
+          type: integer
+          minimum: 0
+        changes:
+          type: array
+          items:
+            $ref: "#/components/schemas/CommitChange"
+        directory_outcomes:
+          type: array
+          items:
+            $ref: "#/components/schemas/CommitDirectoryOutcome"
+        directory_outcomes_available:
+          type: boolean
+        revert:
+          type: object
+          required: [supported, reason]
+          properties:
+            supported:
+              type: boolean
+            reason:
+              oneOf:
+                - type: "null"
+                - type: string
+                  enum: [no_changes]
+    CommitRevertSummary:
+      type: object
+      required: [sha, short_sha, subject, committed_at, first_parent, changed_file_count, root_commit]
+      properties:
+        sha:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        short_sha:
+          type: string
+        subject:
+          type: string
+        committed_at:
+          type: string
+          format: date-time
+        first_parent:
+          oneOf:
+            - type: "null"
+            - type: string
+              pattern: "^[0-9a-f]{40}$"
+        changed_file_count:
+          type: integer
+          minimum: 0
+        root_commit:
+          type: boolean
+    CommitRevertSides:
+      type: object
+      required: [current, before]
+      properties:
+        current:
+          type: object
+          required: [label, sha]
+          properties:
+            label:
+              type: string
+            sha:
+              type: string
+              pattern: "^[0-9a-f]{40}$"
+        before:
+          type: object
+          required: [label, sha]
+          properties:
+            label:
+              type: string
+            sha:
+              oneOf:
+                - type: "null"
+                - type: string
+                  pattern: "^[0-9a-f]{40}$"
+    CommitRevertPackage:
+      allOf:
+        - $ref: "#/components/schemas/ConflictReviewPackage"
+        - type: object
+          required:
+            - mode
+            - revert
+            - sides
+            - directory_outcomes
+            - directory_outcomes_available
+            - sensitive_content_redacted
+          properties:
+            mode:
+              type: string
+              enum: [revert]
+            revert:
+              $ref: "#/components/schemas/CommitRevertSummary"
+            sides:
+              $ref: "#/components/schemas/CommitRevertSides"
+            directory_outcomes:
+              type: array
+              items:
+                $ref: "#/components/schemas/CommitDirectoryOutcome"
+            directory_outcomes_available:
+              type: boolean
+            sensitive_content_redacted:
+              type: boolean
+    RevertPreviewRequest:
+      type: object
+      required: [expected_main, resolution_kind]
+      properties:
+        expected_main:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        resolution_kind:
+          type: string
+          enum: [keep_server, use_device, manual, per_file]
+        reveal_sensitive:
+          type: boolean
+        manual_files:
+          type: object
+          additionalProperties:
+            oneOf:
+              - type: "null"
+              - type: string
+        manual_file_plan:
+          type: array
+          items:
+            $ref: "#/components/schemas/ManualFilePlanEntry"
+        per_file:
+          type: array
+          items:
+            $ref: "#/components/schemas/PerFileResolutionEntry"
+    RevertApplyRequest:
+      allOf:
+        - $ref: "#/components/schemas/RevertPreviewRequest"
+        - type: object
+          required: [expected_tree, review_fingerprint]
+          properties:
+            expected_tree:
+              type: string
+              pattern: "^[0-9a-f]{40}$"
+            review_fingerprint:
+              type: string
+              pattern: "^[0-9a-f]{64}$"
+    RevertPreviewResponse:
+      type: object
+      required: [sha, expected_main, current_main, tree, review_fingerprint, changes_main, files, directory_outcomes]
+      properties:
+        sha:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        expected_main:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        current_main:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        tree:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        review_fingerprint:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        changes_main:
+          type: boolean
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConflictPreviewFile"
+        directory_outcomes:
+          type: array
+          items:
+            allOf:
+              - $ref: "#/components/schemas/CommitDirectoryOutcome"
+              - type: object
+                required: [outcome]
+                properties:
+                  outcome:
+                    type: string
+                    enum: [revert, current]
+    RevertApplyResponse:
+      type: object
+      required: [status, reverted_sha, revert_commit, previous_main, main, event_seq, idempotent]
+      properties:
+        status:
+          type: string
+          enum: [reverted]
+        reverted_sha:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        revert_commit:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        previous_main:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        main:
+          type: string
+          pattern: "^[0-9a-f]{40}$"
+        event_seq:
+          type: integer
+          minimum: 0
+        idempotent:
           type: boolean
     NoteRestoreResponse:
       type: object
