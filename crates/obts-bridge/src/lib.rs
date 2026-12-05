@@ -5,6 +5,7 @@ mod api_docs;
 pub mod authorization;
 pub mod base_query;
 pub mod batch;
+pub mod batch_api;
 pub mod canvas;
 pub mod config;
 pub mod context;

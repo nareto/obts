@@ -163,6 +163,34 @@ struct AppliedRelocation {
     operation_id: String,
 }
 
+/// The on-disk path a batch item refers to, after earlier items may have renamed
+/// it.
+fn resolve_batch_source(renames: &crate::links::RenameMap, id: &str) -> String {
+    renames
+        .iter()
+        .find(|(_, destination)| destination.as_str() == id)
+        .map(|(source, _)| source.clone())
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// A batch id: unique per call and short enough to read in a commit trailer.
+fn new_batch_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    hasher.update(b"obts-batch:");
+    hasher.update(
+        Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_default()
+            .to_string(),
+    );
+    hasher.update(b":");
+    hasher.update(sequence.to_string());
+    hex::encode(hasher.finalize())[..16].to_string()
+}
+
 fn validate_folder_target(path: &str) -> Result<String, WriteError> {
     crate::new_note::validate_folder_path(path)
 }
@@ -1104,7 +1132,7 @@ impl VaultBridgeService {
             .create_dir(&path)
             .await
             .map_err(ServiceError::FilesystemWrite)?;
-        self.notify_headless_batch(guard.as_mut(), &[], &[], true)
+        self.notify_headless_batch(guard.as_mut(), &[], &[], true, &[])
             .await;
         drop(guard);
         Ok(VaultFolderResponse {
@@ -1201,7 +1229,7 @@ impl VaultBridgeService {
             .remove_empty_dir(&path)
             .await
             .map_err(ServiceError::FilesystemWrite)?;
-        self.notify_headless_batch(guard.as_mut(), &[], &[], true)
+        self.notify_headless_batch(guard.as_mut(), &[], &[], true, &[])
             .await;
         drop(guard);
         Ok(VaultFolderResponse {
@@ -1305,9 +1333,15 @@ impl VaultBridgeService {
             .list_dirs_under(path)
             .await
             .map_err(ServiceError::FilesystemWrite)?;
-        let mut plan = crate::relocation::plan_relocation(&self.store, auth, &filesystem, renames)
-            .await
-            .map_err(ServiceError::Write)?;
+        let mut plan = crate::relocation::plan_relocation(
+            &self.store,
+            auth,
+            &filesystem,
+            renames,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .map_err(ServiceError::Write)?;
         // The destination folder itself, then every folder inside it.
         plan.directory_creates.push(destination.to_string());
         for directory in &directories {
@@ -1320,7 +1354,7 @@ impl VaultBridgeService {
         plan.directory_creates.dedup();
         plan.directory_removes = deepest_first(plan.directory_removes);
         let moved = plan.creates.len();
-        let applied = self.apply_relocation(plan, true, deadline).await?;
+        let applied = self.apply_relocation(plan, true, &[], deadline).await?;
         let files_moved_unreadable_count = moved.saturating_sub(applied.moved_readable.len());
         Ok(VaultFolderResponse {
             path: destination.to_string(),
@@ -1464,10 +1498,16 @@ impl VaultBridgeService {
             }));
         }
         let renames = RenameMap::from([(file.path.clone(), destination.clone())]);
-        let plan = crate::relocation::plan_relocation(&self.store, auth, &filesystem, renames)
-            .await
-            .map_err(ServiceError::Write)?;
-        let applied = self.apply_relocation(plan, false, deadline).await?;
+        let plan = crate::relocation::plan_relocation(
+            &self.store,
+            auth,
+            &filesystem,
+            renames,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .map_err(ServiceError::Write)?;
+        let applied = self.apply_relocation(plan, false, &[], deadline).await?;
         let revision = applied
             .revisions
             .get(&destination)
@@ -1556,6 +1596,503 @@ impl VaultBridgeService {
         })
     }
 
+    /// Applies many non-content changes as one authorized, all-or-nothing batch.
+    pub async fn apply_vault_changes(
+        &self,
+        auth: &AuthContext,
+        request: crate::batch_api::ApplyVaultChangesRequest,
+    ) -> Result<crate::batch_api::ApplyVaultChangesResponse, ServiceError> {
+        use crate::batch_api::{
+            ApplyVaultChangesResponse, CommitTrailerView, VaultChangeFailure, VaultChangeSummary,
+            check_batch_size, commit_trailers_for, ordered_items,
+        };
+
+        let max_items = self.store.max_batch_items().await;
+        check_batch_size(request.items.len(), max_items).map_err(ServiceError::Write)?;
+        let batch_id = new_batch_id();
+        let trailers = commit_trailers_for(&batch_id);
+        let deadline = self.write_deadline();
+        let _vault_write_guard = self.write_guard(deadline).await?;
+        let filesystem = self.filesystem()?.clone();
+
+        let mut renames: crate::links::RenameMap = crate::links::RenameMap::new();
+        let mut overrides: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        let mut directory_creates: Vec<String> = Vec::new();
+        let mut directory_removes: Vec<String> = Vec::new();
+        let mut summary = VaultChangeSummary::default();
+        let mut items_applied = 0usize;
+        let now = Utc::now();
+
+        for (index, item) in ordered_items(&request.items) {
+            let result = self
+                .plan_vault_change_item(
+                    auth,
+                    item,
+                    &filesystem,
+                    &mut renames,
+                    &mut overrides,
+                    &mut directory_creates,
+                    &mut directory_removes,
+                    &mut summary,
+                    now,
+                )
+                .await;
+            match result {
+                Ok(()) => items_applied += 1,
+                Err(error) => {
+                    // A stale or missing revision keeps its own status: the caller
+                    // must re-read the file, not fix the batch.
+                    if matches!(
+                        error,
+                        ServiceError::Write(
+                            WriteError::RevisionMismatch | WriteError::PreconditionRequired
+                        )
+                    ) {
+                        return Err(error);
+                    }
+                    let reason = match &error {
+                        ServiceError::Write(error) => error.to_string(),
+                        other => other.to_string(),
+                    };
+                    let failure = VaultChangeFailure::new(index, item, reason);
+                    return Err(ServiceError::Write(WriteError::BatchItemFailed {
+                        index: failure.index,
+                        operation: failure.op,
+                        target: failure.target,
+                        reason: failure.reason,
+                    }));
+                }
+            }
+        }
+
+        let mut plan =
+            crate::relocation::plan_relocation(&self.store, auth, &filesystem, renames, &overrides)
+                .await
+                .map_err(ServiceError::Write)?;
+        plan.directory_creates.extend(directory_creates);
+        plan.directory_creates.sort();
+        plan.directory_creates.dedup();
+        plan.directory_removes.extend(directory_removes);
+        plan.directory_removes = deepest_first(plan.directory_removes);
+        summary.readable_files = plan.rewritten.clone();
+        summary.rewritten_unreadable_count = plan.rewritten_unreadable;
+        let files_moved = plan.creates.len();
+        let commit_trailers = trailers
+            .iter()
+            .map(|trailer| CommitTrailerView {
+                key: trailer.key.clone(),
+                value: trailer.value.clone(),
+            })
+            .collect::<Vec<_>>();
+
+        if request.dry_run {
+            return Ok(ApplyVaultChangesResponse {
+                batch_id,
+                dry_run: true,
+                status: "validated",
+                items_applied,
+                summary,
+                rewritten: plan.rewritten,
+                rewritten_unreadable_count: plan.rewritten_unreadable,
+                files_moved: plan.creates.iter().map(|c| c.path.clone()).collect(),
+                commit_trailers,
+                local_projection: "applied",
+                operation_id: String::new(),
+            });
+        }
+
+        let applied = self
+            .apply_relocation(plan, true, &trailers, deadline)
+            .await?;
+        let _ = files_moved;
+        Ok(ApplyVaultChangesResponse {
+            batch_id,
+            dry_run: false,
+            status: "applied",
+            items_applied,
+            summary,
+            rewritten: applied.rewritten,
+            rewritten_unreadable_count: applied.rewritten_unreadable,
+            files_moved: applied.moved_readable,
+            commit_trailers,
+            local_projection: "pending",
+            operation_id: applied.operation_id,
+        })
+    }
+
+    /// Validates one batch item and records its effect in the batch plan.
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_vault_change_item(
+        &self,
+        auth: &AuthContext,
+        item: &crate::batch_api::VaultChangeItem,
+        filesystem: &Arc<FilesystemSource>,
+        renames: &mut crate::links::RenameMap,
+        overrides: &mut std::collections::BTreeMap<String, String>,
+        directory_creates: &mut Vec<String>,
+        directory_removes: &mut Vec<String>,
+        summary: &mut crate::batch_api::VaultChangeSummary,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        use crate::batch_api::VaultChangeItem;
+        match item {
+            VaultChangeItem::CreateFolder { path } => {
+                let path = validate_folder_target(path).map_err(ServiceError::Write)?;
+                self.store
+                    .authorize_vault_folder_operation(auth, "folders:create", &path, None, now)
+                    .await
+                    .map_err(ServiceError::Write)?;
+                let parent = parent_of(&path);
+                let parent_ready = parent == path
+                    || directory_creates.iter().any(|created| *created == parent)
+                    || filesystem
+                        .dir_exists(&parent)
+                        .await
+                        .map_err(ServiceError::FilesystemWrite)?;
+                if !parent_ready {
+                    return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                        reason: format!("folder '{parent}' does not exist"),
+                    }));
+                }
+                if filesystem
+                    .dir_exists(&path)
+                    .await
+                    .map_err(ServiceError::FilesystemWrite)?
+                    || directory_creates.iter().any(|created| *created == path)
+                {
+                    return Err(ServiceError::Write(WriteError::AlreadyExists { path }));
+                }
+                directory_creates.push(path);
+                Ok(())
+            }
+            VaultChangeItem::MoveFile {
+                id,
+                to_folder,
+                expected_revision,
+            } => {
+                let folder = validate_folder_target(to_folder).map_err(ServiceError::Write)?;
+                if !directory_creates.iter().any(|created| *created == folder)
+                    && !filesystem
+                        .dir_exists(&folder)
+                        .await
+                        .map_err(ServiceError::FilesystemWrite)?
+                {
+                    return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                        reason: format!("folder '{folder}' does not exist"),
+                    }));
+                }
+                let source = resolve_batch_source(renames, id);
+                let name = source.rsplit('/').next().unwrap_or(&source).to_string();
+                let destination = format!("{folder}/{name}");
+                self.plan_batch_file_relocation(
+                    auth,
+                    filesystem,
+                    renames,
+                    &source,
+                    destination,
+                    Some(&folder),
+                    expected_revision.as_deref(),
+                    now,
+                )
+                .await?;
+                *summary.destination_folders.entry(folder).or_insert(0) += 1;
+                Ok(())
+            }
+            VaultChangeItem::RenameFile {
+                id,
+                name,
+                expected_revision,
+            } => {
+                let source = resolve_batch_source(renames, id);
+                let file_type = crate::store::file_type_from_path(&source);
+                let name = crate::new_note::resolve_rename_name(name, file_type)
+                    .map_err(ServiceError::Write)?;
+                let parent = parent_of(&source);
+                let destination = if parent == source || parent.is_empty() {
+                    name
+                } else {
+                    format!("{parent}/{name}")
+                };
+                self.plan_batch_file_relocation(
+                    auth,
+                    filesystem,
+                    renames,
+                    &source,
+                    destination,
+                    None,
+                    expected_revision.as_deref(),
+                    now,
+                )
+                .await
+            }
+            VaultChangeItem::RenameFolder { path, name } => {
+                let path = validate_folder_target(path).map_err(ServiceError::Write)?;
+                let name = validate_folder_target(name).map_err(ServiceError::Write)?;
+                if name.contains('/') {
+                    return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                        reason: "a folder rename takes one folder name, not a path".to_string(),
+                    }));
+                }
+                let parent = parent_of(&path);
+                let destination = if parent == path || parent.is_empty() {
+                    name
+                } else {
+                    format!("{parent}/{name}")
+                };
+                self.plan_batch_folder_relocation(
+                    auth,
+                    filesystem,
+                    renames,
+                    &path,
+                    &destination,
+                    "folders:rename",
+                    directory_creates,
+                    directory_removes,
+                    now,
+                )
+                .await
+            }
+            VaultChangeItem::MoveFolder { path, parent } => {
+                let path = validate_folder_target(path).map_err(ServiceError::Write)?;
+                let parent = validate_folder_target(parent).map_err(ServiceError::Write)?;
+                let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                let destination = format!("{parent}/{name}");
+                if destination == path || destination.starts_with(&format!("{path}/")) {
+                    return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                        reason: "a folder cannot be moved into itself".to_string(),
+                    }));
+                }
+                self.plan_batch_folder_relocation(
+                    auth,
+                    filesystem,
+                    renames,
+                    &path,
+                    &destination,
+                    "folders:move",
+                    directory_creates,
+                    directory_removes,
+                    now,
+                )
+                .await
+            }
+            VaultChangeItem::UpdateTags {
+                id,
+                add,
+                remove,
+                expected_revision,
+            } => {
+                if add.is_empty() && remove.is_empty() {
+                    return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                        reason: "a tag item needs at least one tag to add or remove".to_string(),
+                    }));
+                }
+                let source = resolve_batch_source(renames, id);
+                let file = filesystem
+                    .read(&source)
+                    .await
+                    .map_err(ServiceError::FilesystemWrite)?;
+                if let Some(expected) = expected_revision.as_deref()
+                    && expected != whole_file_revision(&file.content)
+                {
+                    return Err(ServiceError::Write(WriteError::RevisionMismatch));
+                }
+                let base = overrides
+                    .get(&source)
+                    .cloned()
+                    .unwrap_or_else(|| file.content.clone());
+                let updated = self
+                    .store
+                    .apply_tag_change(
+                        auth,
+                        &source,
+                        &base,
+                        crate::store::file_type_from_path(&source),
+                        file.created_at,
+                        file.updated_at,
+                        add,
+                        remove,
+                        now,
+                    )
+                    .await
+                    .map_err(ServiceError::Write)?;
+                overrides.insert(source, updated);
+                for tag in add {
+                    *summary
+                        .added_tags
+                        .entry(crate::authorization::normalize_tag(tag))
+                        .or_insert(0) += 1;
+                }
+                Ok(())
+            }
+            VaultChangeItem::DeleteFolder { path } => {
+                let path = validate_folder_target(path).map_err(ServiceError::Write)?;
+                self.store
+                    .authorize_vault_folder_operation(auth, "folders:delete", &path, None, now)
+                    .await
+                    .map_err(ServiceError::Write)?;
+                if !filesystem
+                    .dir_exists(&path)
+                    .await
+                    .map_err(ServiceError::FilesystemWrite)?
+                {
+                    return Err(ServiceError::Write(WriteError::NotFound { path }));
+                }
+                let entries = filesystem
+                    .list_all_files_under(&path, true)
+                    .await
+                    .map_err(ServiceError::FilesystemWrite)?;
+                let subdirectories = filesystem
+                    .list_dirs_under(&path)
+                    .await
+                    .map_err(ServiceError::FilesystemWrite)?;
+                if !entries.is_empty() || !subdirectories.is_empty() {
+                    return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                        reason: format!("folder '{path}' is not empty"),
+                    }));
+                }
+                directory_removes.push(path);
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_batch_file_relocation(
+        &self,
+        auth: &AuthContext,
+        filesystem: &Arc<FilesystemSource>,
+        renames: &mut crate::links::RenameMap,
+        source: &str,
+        destination: String,
+        destination_folder: Option<&str>,
+        expected_revision: Option<&str>,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        let file = self
+            .ensure_vault_file_available(auth, &NoteId::new(source.to_string()))
+            .await?;
+        if let Some(expected) = expected_revision
+            && expected != file.revision
+        {
+            return Err(ServiceError::Write(WriteError::RevisionMismatch));
+        }
+        match destination_folder {
+            Some(folder) => self
+                .store
+                .authorize_vault_file_move(
+                    auth,
+                    &file.path,
+                    &file.content,
+                    file.created_at,
+                    file.updated_at,
+                    folder,
+                    now,
+                )
+                .await
+                .map_err(ServiceError::Write)?,
+            None => self
+                .store
+                .authorize_vault_file_rename(
+                    auth,
+                    &file.path,
+                    &file.content,
+                    file.created_at,
+                    file.updated_at,
+                    &destination,
+                    now,
+                )
+                .await
+                .map_err(ServiceError::Write)?,
+        }
+        if filesystem
+            .path_exists(&destination)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?
+            || filesystem
+                .dir_exists(&destination)
+                .await
+                .map_err(ServiceError::FilesystemWrite)?
+            || renames.values().any(|renamed| *renamed == destination)
+        {
+            return Err(ServiceError::Write(WriteError::AlreadyExists {
+                path: destination,
+            }));
+        }
+        renames.insert(source.to_string(), destination);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_batch_folder_relocation(
+        &self,
+        auth: &AuthContext,
+        filesystem: &Arc<FilesystemSource>,
+        renames: &mut crate::links::RenameMap,
+        path: &str,
+        destination: &str,
+        operation: &'static str,
+        directory_creates: &mut Vec<String>,
+        directory_removes: &mut Vec<String>,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        self.store
+            .authorize_vault_folder_operation(auth, operation, path, Some(destination), now)
+            .await
+            .map_err(ServiceError::Write)?;
+        if !filesystem
+            .dir_exists(path)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::NotFound {
+                path: path.to_string(),
+            }));
+        }
+        if filesystem
+            .dir_exists(destination)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?
+            || renames.values().any(|renamed| renamed == destination)
+        {
+            return Err(ServiceError::Write(WriteError::AlreadyExists {
+                path: destination.to_string(),
+            }));
+        }
+        let files = filesystem
+            .list_under(path, true)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?;
+        for file in &files {
+            let entry = filesystem
+                .read(file)
+                .await
+                .map_err(ServiceError::FilesystemWrite)?;
+            if !self.store.source_file_readable(auth, &entry).await {
+                return Err(ServiceError::Write(WriteError::PolicyDenied {
+                    operation,
+                    path: path.to_string(),
+                    reason: "the folder contains a file this context cannot read".to_string(),
+                }));
+            }
+            renames.insert(
+                file.clone(),
+                format!("{destination}{}", &file[path.len()..]),
+            );
+        }
+        directory_creates.push(destination.to_string());
+        for directory in filesystem
+            .list_dirs_under(path)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?
+        {
+            directory_creates.push(format!("{destination}{}", &directory[path.len()..]));
+            directory_removes.push(directory);
+        }
+        directory_removes.push(path.to_string());
+        Ok(())
+    }
+
     fn filesystem(&self) -> Result<&Arc<FilesystemSource>, ServiceError> {
         self.filesystem
             .as_ref()
@@ -1583,6 +2120,7 @@ impl VaultBridgeService {
         &self,
         plan: crate::relocation::RelocationPlan,
         directories_changed: bool,
+        commit_trailers: &[crate::headless::CommitTrailer],
         deadline: tokio::time::Instant,
     ) -> Result<AppliedRelocation, ServiceError> {
         let filesystem = self.filesystem()?.clone();
@@ -1645,6 +2183,7 @@ impl VaultBridgeService {
             &plan.changed_paths(),
             &plan.rename_pairs,
             directories_changed,
+            commit_trailers,
         )
         .await;
 
@@ -1705,6 +2244,7 @@ impl VaultBridgeService {
         paths: &[String],
         rename_pairs: &[crate::headless::LocalRenamePair],
         directories_changed: bool,
+        commit_trailers: &[crate::headless::CommitTrailer],
     ) {
         let Some(headless) = self.headless.as_ref() else {
             return;
@@ -1716,7 +2256,7 @@ impl VaultBridgeService {
             paths: paths.to_vec(),
             rename_pairs: rename_pairs.to_vec(),
             directories_changed,
-            commit_trailers: Vec::new(),
+            commit_trailers: commit_trailers.to_vec(),
         };
         let result = match guard.as_deref_mut() {
             Some(guard) => guard.notify_local_changes(headless, &hint).await,
@@ -2212,6 +2752,15 @@ mod relocation_tests {
         }
     }
 
+    fn move_and_edit_policy_with_tags() -> AccessPolicy {
+        let mut policy = move_and_edit_policy();
+        policy.tag = vec![AccessRule::allow(AccessMatcher {
+            tag_patterns: vec!["space/*".to_string()],
+            ..AccessMatcher::default()
+        })];
+        policy
+    }
+
     fn tag_policy() -> AccessPolicy {
         AccessPolicy {
             read: vec![AccessRule::allow(AccessMatcher::allow_all())],
@@ -2529,6 +3078,261 @@ mod relocation_tests {
             parsed["metadata"]["frontmatter"]["tags"],
             serde_json::json!(["space/work"])
         );
+    }
+
+    fn batch_item(json: serde_json::Value) -> crate::batch_api::VaultChangeItem {
+        serde_json::from_value(json).expect("item parses")
+    }
+
+    fn batch_request(
+        items: Vec<crate::batch_api::VaultChangeItem>,
+    ) -> crate::batch_api::ApplyVaultChangesRequest {
+        crate::batch_api::ApplyVaultChangesRequest {
+            dry_run: false,
+            items,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_applies_every_item_kind_in_one_call() {
+        let fixture = fixture(move_and_edit_policy_with_tags()).await;
+        add_file(&fixture, "Notes/Inbox/Note.md", "# Note\n").await;
+        add_file(&fixture, "Notes/Inbox/Move.md", "# Move\n").await;
+        add_file(&fixture, "Notes/Inbox/Rename.md", "# Rename\n").await;
+        add_file(&fixture, "Areas/Project/Inner.md", "# Inner\n").await;
+        add_file(&fixture, "Notes/Old.md", "# Old\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Archive")).unwrap();
+        std::fs::create_dir_all(fixture.root.path().join("Trash")).unwrap();
+        let revision = revision_of(&fixture, "Notes/Inbox/Note.md").await;
+
+        let response = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                batch_request(vec![
+                    batch_item(serde_json::json!({"op": "create_folder", "path": "Areas/New"})),
+                    batch_item(serde_json::json!({"op": "delete_folder", "path": "Trash"})),
+                    batch_item(serde_json::json!({
+                        "op": "update_tags",
+                        "id": "Notes/Inbox/Note.md",
+                        "add": ["space/work"],
+                        "expected_revision": revision,
+                    })),
+                    batch_item(serde_json::json!({
+                        "op": "move_file",
+                        "id": "Notes/Inbox/Move.md",
+                        "to_folder": "Areas/New",
+                    })),
+                    batch_item(serde_json::json!({
+                        "op": "rename_file",
+                        "id": "Notes/Inbox/Rename.md",
+                        "name": "Renamed",
+                    })),
+                    batch_item(serde_json::json!({
+                        "op": "rename_folder",
+                        "path": "Areas/Project",
+                        "name": "Programme",
+                    })),
+                ]),
+            )
+            .await
+            .expect("batch");
+
+        assert_eq!(response.status, "applied");
+        assert_eq!(response.items_applied, 6);
+        assert_eq!(response.summary.added_tags.get("space/work"), Some(&1));
+        assert_eq!(
+            response.summary.destination_folders.get("Areas/New"),
+            Some(&1)
+        );
+        assert_eq!(response.commit_trailers.len(), 2);
+        assert_eq!(response.commit_trailers[1].key, "Obts-Batch");
+        assert_eq!(response.commit_trailers[1].value, response.batch_id);
+
+        assert!(fixture.root.path().join("Areas/New").is_dir());
+        assert!(!fixture.root.path().join("Trash").exists());
+        assert!(fixture.root.path().join("Areas/New/Move.md").exists());
+        assert!(fixture.root.path().join("Notes/Inbox/Renamed.md").exists());
+        assert!(
+            fixture
+                .root
+                .path()
+                .join("Areas/Programme/Inner.md")
+                .exists()
+        );
+        assert!(!fixture.root.path().join("Areas/Project").exists());
+        let note =
+            std::fs::read_to_string(fixture.root.path().join("Notes/Inbox/Note.md")).unwrap();
+        assert!(note.contains("space/work"), "{note}");
+        assert!(note.ends_with("# Note\n"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_validates_and_applies_nothing() {
+        let fixture = fixture(move_and_edit_policy_with_tags()).await;
+        add_file(&fixture, "Notes/Inbox/Note.md", "# Note\n").await;
+        add_file(&fixture, "Notes/Other.md", "# Other\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+        let revision = revision_of(&fixture, "Notes/Inbox/Note.md").await;
+
+        let response = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                crate::batch_api::ApplyVaultChangesRequest {
+                    dry_run: true,
+                    items: vec![
+                        batch_item(serde_json::json!({
+                            "op": "update_tags",
+                            "id": "Notes/Inbox/Note.md",
+                            "add": ["space/work"],
+                            "expected_revision": revision,
+                        })),
+                        batch_item(serde_json::json!({
+                            "op": "move_file",
+                            "id": "Notes/Other.md",
+                            "to_folder": "Areas",
+                        })),
+                    ],
+                },
+            )
+            .await
+            .expect("dry run");
+
+        assert!(response.dry_run);
+        assert_eq!(response.status, "validated");
+        assert_eq!(response.summary.added_tags.get("space/work"), Some(&1));
+        assert_eq!(response.summary.destination_folders.get("Areas"), Some(&1));
+        assert_eq!(
+            response.summary.readable_files,
+            vec!["Notes/Inbox/Note.md".to_string()]
+        );
+        // Nothing was written.
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Notes/Inbox/Note.md")).unwrap(),
+            "# Note\n"
+        );
+        assert!(fixture.root.path().join("Notes/Other.md").exists());
+        assert!(!fixture.root.path().join("Areas/Other.md").exists());
+    }
+
+    #[tokio::test]
+    async fn one_failing_item_fails_the_batch_and_applies_nothing() {
+        let fixture = fixture(move_and_edit_policy_with_tags()).await;
+        add_file(&fixture, "Notes/Inbox/Note.md", "# Note\n").await;
+        add_file(&fixture, "Notes/Other.md", "# Other\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+
+        let error = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                batch_request(vec![
+                    batch_item(serde_json::json!({"op": "create_folder", "path": "Areas/New"})),
+                    batch_item(serde_json::json!({
+                        "op": "move_file",
+                        "id": "Notes/Other.md",
+                        "to_folder": "Missing",
+                    })),
+                ]),
+            )
+            .await
+            .expect_err("the second item fails");
+        let message = format!("{error:?}");
+        assert!(message.contains("move_file"), "{message}");
+        assert!(message.contains("Missing"), "{message}");
+        // The first item was planned but nothing was applied.
+        assert!(!fixture.root.path().join("Areas/New").exists());
+        assert!(fixture.root.path().join("Notes/Other.md").exists());
+    }
+
+    #[tokio::test]
+    async fn a_stale_item_revision_fails_the_batch() {
+        let fixture = fixture(move_and_edit_policy_with_tags()).await;
+        add_file(&fixture, "Notes/Inbox/Note.md", "# Note\n").await;
+        let error = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                batch_request(vec![batch_item(serde_json::json!({
+                    "op": "update_tags",
+                    "id": "Notes/Inbox/Note.md",
+                    "add": ["space/work"],
+                    "expected_revision": "v1:sha256:0000",
+                }))]),
+            )
+            .await
+            .expect_err("stale revision");
+        assert!(
+            matches!(error, ServiceError::Write(WriteError::RevisionMismatch)),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_above_the_configured_maximum_is_refused() {
+        let fixture = fixture(move_and_edit_policy_with_tags()).await;
+        let items = (0..201)
+            .map(|index| {
+                batch_item(
+                    serde_json::json!({"op": "create_folder", "path": format!("Areas/{index}")}),
+                )
+            })
+            .collect::<Vec<_>>();
+        let error = fixture
+            .service
+            .apply_vault_changes(&fixture.auth, batch_request(items))
+            .await
+            .expect_err("over the limit");
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("above the configured maximum"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_rewrites_links_and_counts_unreadable_files() {
+        let fixture = fixture(AccessPolicy {
+            read: vec![
+                AccessRule::deny(AccessMatcher {
+                    path_prefix: Some("Private".to_string()),
+                    ..Default::default()
+                }),
+                AccessRule::allow(AccessMatcher::allow_all()),
+            ],
+            r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            ..move_and_edit_policy_with_tags()
+        })
+        .await;
+        add_file(&fixture, "Notes/Alpha.md", "# Alpha\n").await;
+        add_file(&fixture, "Notes/Index.md", "See [[Notes/Alpha]].\n").await;
+        add_file(&fixture, "Private/Secret.md", "Also [[Notes/Alpha]].\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+
+        let response = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                batch_request(vec![batch_item(serde_json::json!({
+                    "op": "move_file",
+                    "id": "Notes/Alpha.md",
+                    "to_folder": "Areas",
+                }))]),
+            )
+            .await
+            .expect("batch move");
+
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Notes/Index.md")).unwrap(),
+            "See [[Areas/Alpha]].\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Private/Secret.md")).unwrap(),
+            "Also [[Areas/Alpha]].\n"
+        );
+        assert_eq!(response.rewritten, vec!["Notes/Index.md".to_string()]);
+        assert_eq!(response.rewritten_unreadable_count, 1);
     }
 
     #[tokio::test]

@@ -406,3 +406,20 @@ tools:
           type: string
           description: "Opaque revision returned by the corresponding read"
       required: [id, expected_revision]
+
+  - id: apply_vault_changes
+    name: apply_vault_changes
+    description: "Apply many non-content changes as one all-or-nothing commit: folder create, file move/rename, folder rename/move, tag change, folder delete. Each item is checked against the same rights as its single-item tool and the batch grants nothing itself; one failing item fails the whole batch and names it. Items apply in a fixed order (folder create, file move/rename, folder rename/move, tags, folder delete), so a folder created here can receive a file in the same call. `dry_run` validates and returns counts only. Example: `{ \"items\": [{\"op\": \"create_folder\", \"path\": \"Areas/Project\"}, {\"op\": \"move_file\", \"id\": \"Notes/Inbox/Note.md\", \"to_folder\": \"Areas/Project\"}] }`."
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        dry_run:
+          type: boolean
+          description: "Validate every item and apply nothing."
+        items:
+          type: array
+          items:
+            type: object
+          description: "Items with an `op` of create_folder, move_file, rename_file, rename_folder, move_folder, update_tags or delete_folder."
+      required: [items]

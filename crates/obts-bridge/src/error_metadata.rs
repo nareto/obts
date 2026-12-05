@@ -303,6 +303,29 @@ fn write_error_metadata(error: &WriteError) -> ErrorMetadata {
             "sourceCommitted": false,
             "rollback": reason
         })),
+        // One item failed validation, so the batch applied nothing.
+        WriteError::BatchItemFailed {
+            index,
+            operation,
+            target,
+            reason,
+        } => ErrorMetadata::new(
+            ErrorCategory::Validation,
+            false,
+            "batch item failed",
+            error.to_string(),
+        )
+        .with_http_status(400)
+        .with_details(serde_json::json!({
+            "phase": "batch_validation",
+            "sourceCommitted": false,
+            "failingItems": [{
+                "index": index,
+                "op": operation,
+                "target": target,
+                "reason": reason
+            }]
+        })),
         WriteError::Persistence { kind } => {
             let (description, action) = match kind {
                 crate::new_note::PersistenceFailureKind::InsufficientStorage => (

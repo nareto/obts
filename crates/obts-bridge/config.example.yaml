@@ -120,3 +120,7 @@ new_note:
 audit:
   enabled: true
   retention_days: 90
+
+writes:
+  # Maximum number of items one apply_vault_changes call may carry.
+  max_batch_items: 200

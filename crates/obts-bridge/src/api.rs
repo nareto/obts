@@ -535,6 +535,7 @@ pub fn app_router(state: AppState) -> Router {
             "/api/v1/vault-files/tags",
             post(update_vault_file_tags_endpoint),
         )
+        .route("/api/v1/vault-changes", post(apply_vault_changes_endpoint))
         .route("/api/v1/vault-folders", post(create_vault_folder_endpoint))
         .route(
             "/api/v1/vault-folders/rename",
@@ -1180,6 +1181,33 @@ async fn rename_vault_file_endpoint(
         "/api/v1/vault-files/rename",
         &json!({"id": response.id, "action": "rename"}),
         std::slice::from_ref(&response.id),
+    )
+    .await;
+    Ok(write_response(response.local_projection, response))
+}
+
+async fn apply_vault_changes_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<crate::batch_api::ApplyVaultChangesRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let auth = auth_from_headers(&state, &headers).await?;
+    let request = decode_json(payload)?;
+    let response = state
+        .service
+        .apply_vault_changes(&auth, request)
+        .await
+        .map_err(map_service_error)?;
+    log_access(
+        &state,
+        &auth,
+        "/api/v1/vault-changes",
+        &json!({
+            "batch_id": response.batch_id,
+            "dry_run": response.dry_run,
+            "items_applied": response.items_applied,
+        }),
+        &[],
     )
     .await;
     Ok(write_response(response.local_projection, response))

@@ -710,6 +710,7 @@ struct StoreSettings {
     embedding_dimensions: usize,
     embedding_timeout_seconds: u64,
     new_note_path_settings: NewNotePathSettings,
+    writes_max_batch_items: usize,
     block_min_chars: usize,
     block_chunk_bytes: usize,
     block_chunk_overlap_sentences: usize,
@@ -733,6 +734,7 @@ impl StoreSettings {
             embedding_dimensions: 768,
             embedding_timeout_seconds: 30,
             new_note_path_settings: NewNotePathSettings::default(),
+            writes_max_batch_items: crate::config::WritesConfig::default().max_batch_items,
             block_min_chars: 200,
             block_chunk_bytes: 800,
             block_chunk_overlap_sentences: 1,
@@ -2891,6 +2893,11 @@ impl VaultStore {
 
     /// Whether the configured title limits shorten the title-derived part of
     /// the path generated for `request`.
+    /// Configured maximum number of items one Bridge batch may carry.
+    pub async fn max_batch_items(&self) -> usize {
+        self.settings.read().await.writes_max_batch_items
+    }
+
     pub async fn new_note_title_truncated(&self, request: &NewNoteRequest) -> bool {
         let settings = self.settings.read().await.new_note_path_settings.clone();
         request.title_truncated_with_settings(&settings)
@@ -4023,56 +4030,19 @@ impl VaultStore {
         if expected != whole_file_revision(content) {
             return Err(WriteError::RevisionMismatch);
         }
-        let config = self.authorization_config().await;
-        let note = self
-            .policy_note_for_vault_file(path, content, created_at, updated_at)
-            .await;
-        if !policy_allows(&config, auth, "read", &note, now) {
-            return Err(WriteError::NotFound {
-                path: path.to_string(),
-            });
-        }
-        for tag in request.add.iter().chain(request.remove.iter()) {
-            let tag = crate::authorization::normalize_tag(tag);
-            if tag.is_empty() {
-                return Err(WriteError::InvalidUpdate {
-                    reason: "tags must not be empty".to_string(),
-                });
-            }
-            if policy_tag_decision_for(&config, auth, &note, &tag, now).is_none() {
-                return Err(WriteError::PolicyDenied {
-                    operation: "tag",
-                    path: path.to_string(),
-                    reason: format!("no matching tag rule for '{tag}'"),
-                });
-            }
-        }
-        let preserve_tags = self.preserved_tags_for(&config, auth, &note, now).await;
-
-        let new_content = match file_type {
-            NewNoteFileType::Md => {
-                apply_markdown_tag_update(content, &request.add, &request.remove, &preserve_tags)?
-            }
-            NewNoteFileType::Canvas => crate::canvas::apply_canvas_tag_update(
+        let new_content = self
+            .apply_tag_change(
+                auth,
+                path,
                 content,
+                file_type,
+                created_at,
+                updated_at,
                 &request.add,
                 &request.remove,
-                &preserve_tags,
+                now,
             )
-            .map_err(|reason| WriteError::InvalidUpdate { reason })?,
-            NewNoteFileType::Base => {
-                return Err(WriteError::InvalidUpdate {
-                    reason: "Bases files carry no tags".to_string(),
-                });
-            }
-        };
-        if !crate::markdown::only_tags_changed(content, &new_content)
-            && file_type == NewNoteFileType::Md
-        {
-            return Err(WriteError::InvalidUpdate {
-                reason: "the tag update would change more than the tags list".to_string(),
-            });
-        }
+            .await?;
         let operation_id = write_operation_id(path, &new_content, now);
         let note_input = file_type.is_markdown().then(|| {
             let max_link_context_chars = 0;
@@ -4097,6 +4067,68 @@ impl VaultStore {
             expected_couchdb_rev: None,
             operation_id,
         })
+    }
+
+    /// Applies one tag-only change to `content`: policy per tag, protected tags,
+    /// and a rewrite that touches nothing but the tag list.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn apply_tag_change(
+        &self,
+        auth: &AuthContext,
+        path: &str,
+        content: &str,
+        file_type: NewNoteFileType,
+        created_at: Option<DateTime<Utc>>,
+        updated_at: DateTime<Utc>,
+        add: &[String],
+        remove: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<String, WriteError> {
+        let config = self.authorization_config().await;
+        let note = self
+            .policy_note_for_vault_file(path, content, created_at, updated_at)
+            .await;
+        if !policy_allows(&config, auth, "read", &note, now) {
+            return Err(WriteError::NotFound {
+                path: path.to_string(),
+            });
+        }
+        for tag in add.iter().chain(remove.iter()) {
+            let tag = crate::authorization::normalize_tag(tag);
+            if tag.is_empty() {
+                return Err(WriteError::InvalidUpdate {
+                    reason: "tags must not be empty".to_string(),
+                });
+            }
+            if policy_tag_decision_for(&config, auth, &note, &tag, now).is_none() {
+                return Err(WriteError::PolicyDenied {
+                    operation: "tag",
+                    path: path.to_string(),
+                    reason: format!("no matching tag rule for '{tag}'"),
+                });
+            }
+        }
+        let preserve_tags = self.preserved_tags_for(&config, auth, &note, now).await;
+        let new_content = match file_type {
+            NewNoteFileType::Md => apply_markdown_tag_update(content, add, remove, &preserve_tags)?,
+            NewNoteFileType::Canvas => {
+                crate::canvas::apply_canvas_tag_update(content, add, remove, &preserve_tags)
+                    .map_err(|reason| WriteError::InvalidUpdate { reason })?
+            }
+            NewNoteFileType::Base => {
+                return Err(WriteError::InvalidUpdate {
+                    reason: "Bases files carry no tags".to_string(),
+                });
+            }
+        };
+        if file_type == NewNoteFileType::Md
+            && !crate::markdown::only_tags_changed(content, &new_content)
+        {
+            return Err(WriteError::InvalidUpdate {
+                reason: "the tag update would change more than the tags list".to_string(),
+            });
+        }
+        Ok(new_content)
     }
 
     /// Tags a write must keep: every `preserve_tags` entry of a matching `edit`

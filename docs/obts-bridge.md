@@ -146,6 +146,31 @@ Bridge writes Markdown, Bases and JSON Canvas (`file_type: canvas`) files. Canva
 
 Containers do not automatically inherit the host timezone. Configure the runtime with a named timezone and zoneinfo data (for example `TZ=Europe/Rome`), or mount the host's `/etc/localtime` read-only. Named zones supply daylight-saving transitions rather than a fixed offset. Recreate the container after changing a host timezone bind mount so it picks up the new file.
 
+## Batches
+
+`apply_vault_changes` (REST `POST /api/v1/vault-changes`, MCP `apply_vault_changes`) applies many non-content changes in one call:
+
+```json
+{"dry_run": false, "items": [
+  {"op": "create_folder", "path": "Areas/Project"},
+  {"op": "move_file", "id": "Notes/Inbox/Note.md", "to_folder": "Areas/Project"},
+  {"op": "rename_file", "id": "Notes/Inbox/draft.md", "name": "Inbox plan"},
+  {"op": "rename_folder", "path": "Areas/Old", "name": "Archive"},
+  {"op": "move_folder", "path": "Archive", "parent": "Areas"},
+  {"op": "update_tags", "id": "Notes/Inbox/Other.md", "add": ["space/work"], "expected_revision": "v1:sha256:..."},
+  {"op": "delete_folder", "path": "Areas/Empty"}
+]}
+```
+
+- Every item is the dedicated operation under the same right, and the batch grants no right of its own: `move` and `rename` files follow the file rights, folder items the `folders:` rules, tag items the `tag` right. The tool is advertised when the context has at least one of those rights.
+- Items apply in a fixed order regardless of the order they are sent in: folder create, file move/rename, folder rename/move, tag changes, folder delete. A folder created in the batch is therefore a valid destination for a file later in the same batch, and a folder is deleted only after the moves that emptied it.
+- Everything is validated before the first byte. One failing item fails the whole batch with nothing applied, and the failure names the item's index, operation and caller-known target. A missing or stale `expected_revision` keeps its own 428/412 status instead of becoming a batch failure.
+- A successful batch is one filesystem batch, one local-change entry and one commit: the commit carries `Obts-Origin: bridge batch` and `Obts-Batch: <batch_id>`, and the response returns that `batch_id`. Several batches captured in one commit contribute one `Obts-Batch` trailer each.
+- `dry_run: true` validates every item and applies nothing. Its summary reports how many items added each tag, how many files land in each destination folder, and the readable files whose content would change.
+- `writes.max_batch_items` (default 200) bounds one call; a larger batch is refused.
+
+Batch items compose the way the single operations do: moves and renames rewrite links across the vault in the same commit, and a tag item on a file that also moves applies to the file at its new path.
+
 ## Tag-only writes
 
 `update_vault_file_tags` (REST `POST /api/v1/vault-files/tags`) adds and removes tags under the context's `tag` right, without `edit`:

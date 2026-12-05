@@ -65,6 +65,7 @@ const TOOL_CAPABILITIES: &[(&str, ToolCapability)] = &[
     ("rename_vault_folder", ToolCapability::Folder),
     ("move_vault_folder", ToolCapability::Folder),
     ("delete_vault_folder", ToolCapability::Folder),
+    ("apply_vault_changes", ToolCapability::Batch),
 ];
 
 static EMBEDDED_IMAGE_DATA_URI_RE: Lazy<Regex> = Lazy::new(|| {
@@ -822,6 +823,7 @@ impl ContextToolCapabilities {
             ToolCapability::Move => self.r#move,
             ToolCapability::Tag => self.tag,
             ToolCapability::Folder => self.folders,
+            ToolCapability::Batch => self.r#move || self.tag || self.folders,
         }
     }
 }
@@ -834,6 +836,8 @@ enum ToolCapability {
     Tag,
     Move,
     Folder,
+    /// The batch is exposed when any write right is granted; it never grants one.
+    Batch,
 }
 
 impl ToolCapability {
@@ -845,6 +849,7 @@ impl ToolCapability {
             Self::Move => "move",
             Self::Tag => "tag",
             Self::Folder => "folders",
+            Self::Batch => "move, tag or folders",
         }
     }
 }
@@ -1161,6 +1166,17 @@ async fn execute_tool_call(
             let response = state
                 .service
                 .move_vault_folder(auth, request)
+                .await
+                .map_err(McpError::Service)?;
+            to_tool_value(response)
+        }
+        "apply_vault_changes" => {
+            let request = deserialize_arguments::<crate::batch_api::ApplyVaultChangesRequest>(
+                tool_name, arguments,
+            )?;
+            let response = state
+                .service
+                .apply_vault_changes(auth, request)
                 .await
                 .map_err(McpError::Service)?;
             to_tool_value(response)
@@ -2222,10 +2238,21 @@ mod tests {
                 "rename_vault_folder".to_string(),
                 "move_vault_folder".to_string(),
                 "delete_vault_folder".to_string(),
+                "apply_vault_changes".to_string(),
             ]
         );
 
         let admin = AccessPolicy::admin();
+        let read_only = AccessPolicy {
+            read: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            ..AccessPolicy::default()
+        };
+        let names = super::tool_names_for_capabilities(super::capabilities_for_policy(&read_only));
+        assert!(
+            !names.contains(&"apply_vault_changes".to_string()),
+            "the batch needs at least one write right: {names:?}"
+        );
+
         let names = super::tool_names_for_capabilities(super::capabilities_for_policy(&admin));
         for tool in [
             "move_vault_file",
@@ -2252,6 +2279,7 @@ mod tests {
             "rename_vault_folder",
             "move_vault_folder",
             "delete_vault_folder",
+            "apply_vault_changes",
         ] {
             let definition = tool_named(tool);
             assert_eq!(definition.input_schema["type"], "object");
@@ -2312,6 +2340,7 @@ mod tests {
                 "move_vault_folder".to_string(),
                 "delete_vault_folder".to_string(),
                 "update_vault_file_tags".to_string(),
+                "apply_vault_changes".to_string(),
             ]
         );
     }

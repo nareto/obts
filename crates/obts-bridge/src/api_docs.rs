@@ -498,6 +498,131 @@ pub(crate) fn openapi_spec() -> Value {
                         "operation_id": {"type": "string"}
                     }
                 },
+                "ApplyVaultChangesRequest": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["items"],
+                    "properties": {
+                        "dry_run": {"type": "boolean", "default": false, "description": "Validate every item and apply nothing."},
+                        "items": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"$ref": "#/components/schemas/VaultChangeItem"},
+                            "description": "Items apply in a fixed order regardless of input order."
+                        }
+                    }
+                },
+                "VaultChangeItem": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["op", "path"],
+                            "properties": {
+                                "op": {"type": "string", "const": "create_folder"},
+                                "path": {"type": "string"}
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["op", "id", "to_folder"],
+                            "properties": {
+                                "op": {"type": "string", "const": "move_file"},
+                                "id": {"type": "string"},
+                                "to_folder": {"type": "string"},
+                                "expected_revision": {"type": "string"}
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["op", "id", "name"],
+                            "properties": {
+                                "op": {"type": "string", "const": "rename_file"},
+                                "id": {"type": "string"},
+                                "name": {"type": "string"},
+                                "expected_revision": {"type": "string"}
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["op", "path", "name"],
+                            "properties": {
+                                "op": {"type": "string", "const": "rename_folder"},
+                                "path": {"type": "string"},
+                                "name": {"type": "string"}
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["op", "path", "parent"],
+                            "properties": {
+                                "op": {"type": "string", "const": "move_folder"},
+                                "path": {"type": "string"},
+                                "parent": {"type": "string"}
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["op", "id", "expected_revision"],
+                            "properties": {
+                                "op": {"type": "string", "const": "update_tags"},
+                                "id": {"type": "string"},
+                                "add": {"type": "array", "items": {"type": "string"}},
+                                "remove": {"type": "array", "items": {"type": "string"}},
+                                "expected_revision": {"type": "string"}
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["op", "path"],
+                            "properties": {
+                                "op": {"type": "string", "const": "delete_folder"},
+                                "path": {"type": "string"}
+                            }
+                        }
+                    ]
+                },
+                "ApplyVaultChangesResponse": {
+                    "type": "object",
+                    "required": ["batch_id", "dry_run", "status", "items_applied", "summary", "rewritten", "rewritten_unreadable_count", "files_moved", "commit_trailers", "local_projection", "operation_id"],
+                    "properties": {
+                        "batch_id": {"type": "string", "description": "Identity of this batch, also carried in the commit's Obts-Batch trailer."},
+                        "dry_run": {"type": "boolean"},
+                        "status": {"type": "string", "enum": ["validated", "applied", "accepted"]},
+                        "items_applied": {"type": "integer", "minimum": 0},
+                        "summary": {
+                            "type": "object",
+                            "properties": {
+                                "added_tags": {"type": "object", "additionalProperties": {"type": "integer"}},
+                                "destination_folders": {"type": "object", "additionalProperties": {"type": "integer"}},
+                                "readable_files": {"type": "array", "items": {"type": "string"}},
+                                "rewritten_unreadable_count": {"type": "integer", "minimum": 0}
+                            }
+                        },
+                        "rewritten": {"type": "array", "items": {"type": "string"}},
+                        "rewritten_unreadable_count": {"type": "integer", "minimum": 0},
+                        "files_moved": {"type": "array", "items": {"type": "string"}},
+                        "commit_trailers": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["key", "value"],
+                                "properties": {
+                                    "key": {"type": "string"},
+                                    "value": {"type": "string"}
+                                }
+                            }
+                        },
+                        "local_projection": {"type": "string", "enum": ["applied", "pending"]},
+                        "operation_id": {"type": "string"}
+                    }
+                },
                 "UpdateVaultFileTagsRequest": {
                     "type": "object",
                     "additionalProperties": false,
@@ -1396,6 +1521,33 @@ pub(crate) fn openapi_spec() -> Value {
                         "404": json_response("#/components/schemas/ApiError", "File not found or not visible"),
                         "412": json_response("#/components/schemas/ApiError", "expected_revision does not match the current whole-file revision"),
                         "428": json_response("#/components/schemas/ApiError", "expected_revision is required"),
+                        "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")
+                    }
+                }
+            },
+            "/api/v1/vault-changes": {
+                "post": {
+                    "tags": ["obts_bridge"],
+                    "summary": "Apply many non-content vault changes as one commit",
+                    "description": "Every item is checked against the same rights as its single-item tool. One failing item fails the whole batch with nothing applied. Items apply in a fixed order: folder create, file move/rename, folder rename/move, tag changes, folder delete.",
+                    "security": [{"api_key": []}],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/ApplyVaultChangesRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": json_response("#/components/schemas/ApplyVaultChangesResponse", "Batch applied, or validated when dry_run"),
+                        "202": json_response("#/components/schemas/ApplyVaultChangesResponse", "Source committed; local projection pending"),
+                        "400": json_response("#/components/schemas/ApiError", "A batch item failed validation or the batch is above the configured maximum"),
+                        "401": json_response("#/components/schemas/ApiError", "Missing or invalid API key"),
+                        "403": json_response("#/components/schemas/ApiError", "An item is denied by context policy"),
+                        "404": json_response("#/components/schemas/ApiError", "An item names a file or folder that is not visible"),
+                        "409": json_response("#/components/schemas/ApiError", "An item collides with an existing path"),
+                        "412": json_response("#/components/schemas/ApiError", "An item's expected_revision is stale"),
                         "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")
                     }
                 }

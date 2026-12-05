@@ -29,7 +29,24 @@ pub struct AppConfig {
     pub embedding: EmbeddingConfig,
     pub context_assembly: ContextAssemblyConfig,
     pub new_note: NewNoteConfig,
+    pub writes: WritesConfig,
     pub audit: AuditConfig,
+}
+
+/// Bounded write admission for one Bridge call.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WritesConfig {
+    /// Maximum number of items one `apply_vault_changes` call may carry.
+    pub max_batch_items: usize,
+}
+
+impl Default for WritesConfig {
+    fn default() -> Self {
+        Self {
+            max_batch_items: 200,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +102,11 @@ impl AppConfig {
         validate_context_tokens("MCP token", &self.mcp_tokens)?;
         self.embedding.validate()?;
         self.client.validate()?;
+        if self.writes.max_batch_items == 0 {
+            return Err(ConfigError::InvalidClient(
+                "writes.max_batch_items must be at least 1".to_string(),
+            ));
+        }
         self.validate_contexts()?;
         Ok(())
     }

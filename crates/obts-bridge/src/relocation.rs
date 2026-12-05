@@ -6,7 +6,7 @@
 //! touching the vault, and the whole batch is then applied through one
 //! [`VaultWriteBatch`] under one filesystem guard.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 
@@ -77,6 +77,7 @@ pub(crate) async fn plan_relocation(
     auth: &AuthContext,
     filesystem: &FilesystemSource,
     renames: RenameMap,
+    overrides: &BTreeMap<String, String>,
 ) -> Result<RelocationPlan, WriteError> {
     let paths =
         filesystem
@@ -104,10 +105,17 @@ pub(crate) async fn plan_relocation(
             .read(path)
             .await
             .map_err(|error| map_filesystem_error(path, error))?;
+        // A tag item in the same batch changes the bytes before any link
+        // rewriting, so the tag change and the rewrite compose into one write.
+        let base_content = overrides
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| file.content.clone());
+        let overridden = base_content != file.content;
         let mentions = needles
             .iter()
-            .any(|needle| file.content.contains(needle.as_str()));
-        if !moved && !mentions {
+            .any(|needle| base_content.contains(needle.as_str()));
+        if !moved && !mentions && !overridden {
             continue;
         }
         let context = LinkRewriteContext {
@@ -117,14 +125,13 @@ pub(crate) async fn plan_relocation(
             new_index: &new_index,
             renamed: &renames,
         };
-        let rewritten = rewrite_content(&file.content, &context, &renames);
-        let changed = rewritten
-            .as_deref()
-            .is_some_and(|text| text != file.content);
+        let rewritten = rewrite_content(&base_content, &context, &renames);
+        let final_content = rewritten.unwrap_or(base_content);
+        let changed = final_content != file.content;
         if moved {
             plan.creates.push(PlannedCreate {
                 path: destination.clone(),
-                content: rewritten.clone().unwrap_or_else(|| file.content.clone()),
+                content: final_content,
                 file_type: file_type_from_path(&destination),
                 created_at: file.created_at,
                 updated_at: file.updated_at,
@@ -134,10 +141,10 @@ pub(crate) async fn plan_relocation(
                 source_path: path.clone(),
                 destination_path: destination.clone(),
             });
-        } else if let Some(content) = rewritten.clone() {
+        } else if changed {
             plan.updates.push(PlannedUpdate {
                 path: path.clone(),
-                content,
+                content: final_content,
                 expected_revision: file.revision.clone(),
                 created_at: file.created_at,
                 updated_at: file.updated_at,
@@ -145,7 +152,7 @@ pub(crate) async fn plan_relocation(
         } else {
             continue;
         }
-        if changed || (moved && rewritten.is_some()) {
+        if changed {
             if store.source_file_readable(auth, &file).await {
                 plan.rewritten
                     .push(if moved { destination } else { path.clone() });

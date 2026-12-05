@@ -189,6 +189,13 @@ pub enum WriteError {
     Persistence { kind: PersistenceFailureKind },
     #[error("the batch was rolled back: {reason}")]
     BatchRolledBack { reason: String },
+    #[error("batch item {index} ({operation} on '{target}') failed: {reason}")]
+    BatchItemFailed {
+        index: usize,
+        operation: &'static str,
+        target: String,
+        reason: String,
+    },
 }
 
 pub(crate) fn frontmatter_timestamp(now: DateTime<Utc>) -> String {
