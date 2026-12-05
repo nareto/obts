@@ -89,9 +89,11 @@ describe('bridge batch queue entry', () => {
     expect(queue.changed_paths).toEqual(
       expect.arrayContaining(['Notes/Inbox/Note.md', 'Notes/Old.md'])
     );
-    expect(queue.pending_commit_trailers).toEqual([
-      { key: 'Obts-Origin', value: 'bridge batch' },
-      { key: 'Obts-Batch', value: 'batch-0001' }
+    expect(
+      queue.pending_commit_trailers.map((trailer: any) => [trailer.key, trailer.value])
+    ).toEqual([
+      ['Obts-Origin', 'bridge batch'],
+      ['Obts-Batch', 'batch-0001']
     ]);
 
     const directoryState = await core.readDirectoryState();
@@ -102,6 +104,40 @@ describe('bridge batch queue entry', () => {
 
     const provenance = await core.readStaleProvenance();
     expect(provenance.rename_pairs.map((pair: any) => pair.source_path)).toContain('Notes/Old.md');
+  });
+
+  it('never lets an unrelated commit take the batch trailers', async () => {
+    const { root, core } = await fixture();
+    await pairedWithBase(root, core);
+    await core.queueLocalChanges({
+      paths: ['Notes/A.md'],
+      commit_trailers: [{ key: 'Obts-Batch', value: 'batch-stale' }]
+    });
+
+    // Another cohort committing different paths must not take them, which is
+    // what the stale-cohort commit does when it runs first.
+    expect(await core.pendingCommitTrailers(['Other/B.md'], false)).toEqual([]);
+    expect(await core.pendingCommitTrailers([], true)).toEqual([]);
+    // The commit that captures the batch's path does.
+    const taken = await core.pendingCommitTrailers(['Notes/A.md'], false);
+    expect(taken.map((trailer: any) => trailer.value)).toEqual(['batch-stale']);
+    const queue = await core.readQueue();
+    expect(queue.pending_commit_trailers.map((trailer: any) => trailer.value)).toEqual([
+      'batch-stale'
+    ]);
+  });
+
+  it('scopes a folder-only batch trailer to the directory commit', async () => {
+    const { root, core } = await fixture();
+    await pairedWithBase(root, core);
+    await core.queueLocalChanges({
+      directories_changed: true,
+      commit_trailers: [{ key: 'Obts-Batch', value: 'batch-folders' }]
+    });
+    expect(await core.pendingCommitTrailers(['Notes/A.md'], false)).toEqual([]);
+    expect(
+      (await core.pendingCommitTrailers([], true)).map((trailer: any) => trailer.value)
+    ).toEqual(['batch-folders']);
   });
 
   it('keeps one commit for a whole batch and stamps its trailers once', async () => {

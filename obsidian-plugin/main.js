@@ -27365,15 +27365,16 @@ var ObtsObsidianClient = class {
           await this.writeState(Object.assign({}, state, { initial_import_confirmed: true, status_label: "Ahead", updated_at: nowIso() }));
         }
         staleQueued = await this.queueStaleCohort(state.local_main, state.server_device_ref);
-        const batchTrailers = staleQueued ? [] : await this.pendingCommitTrailers();
+        const batchTrailers = staleQueued ? [] : await this.pendingCommitTrailers(localFiles, false);
         commit2 = staleQueued ? null : await this.createLocalCommit(commitMessageWithTrailers("obts: local vault changes", batchTrailers), localFiles, {
           forcePaths: queueBeforeScan.changed_paths,
           fullAudit: Boolean(options.fullAudit)
         });
         if (commit2) await this.consumeCommitTrailers(batchTrailers);
         if (!staleQueued && !commit2 && pendingDirectoryIntents.length > 0) {
-          commit2 = await this.createMetadataCommit(commitMessageWithTrailers("obts: local directory changes", batchTrailers));
-          if (commit2) await this.consumeCommitTrailers(batchTrailers);
+          const directoryTrailers = await this.pendingCommitTrailers([], true);
+          commit2 = await this.createMetadataCommit(commitMessageWithTrailers("obts: local directory changes", directoryTrailers));
+          if (commit2) await this.consumeCommitTrailers(directoryTrailers);
         }
         if (!staleQueued) {
           this.inventoryCompletedSeq = Math.max(this.inventoryCompletedSeq, inventorySeq);
@@ -27819,10 +27820,14 @@ var ObtsObsidianClient = class {
     if (directoriesChanged) {
       directoryIntents = (await this.reconcileDirectoryState()).length;
     }
+    const scopedTrailers = commitTrailers.map((trailer) => Object.assign({}, trailer, {
+      paths: remainingPaths.map((filePath) => normalizePath2(filePath)).sort(),
+      directory: directoriesChanged && remainingPaths.length === 0
+    }));
     const queue = await this.updateQueue(async (current) => Object.assign({}, current, {
       status: current.pending_commit ? current.status : "queued_local",
       change_seq: (current.change_seq || 0) + 1,
-      pending_commit_trailers: mergeCommitTrailers(current.pending_commit_trailers, commitTrailers),
+      pending_commit_trailers: mergeCommitTrailers(current.pending_commit_trailers, scopedTrailers),
       updated_at: nowIso()
     }));
     return {
@@ -27834,10 +27839,19 @@ var ObtsObsidianClient = class {
     };
   }
   // Trailers wait in the queue until a local commit actually captures the
-  // batch, so a capture that finds nothing to commit keeps them for the retry.
-  async pendingCommitTrailers() {
+  // batch, so a capture that finds nothing to commit keeps them for the retry,
+  // and a commit that captures other paths never takes them.
+  async pendingCommitTrailers(commitPaths = [], directoryCommit = false) {
     const queue = await this.readQueue();
-    return Array.isArray(queue.pending_commit_trailers) ? queue.pending_commit_trailers : [];
+    const trailers = Array.isArray(queue.pending_commit_trailers) ? queue.pending_commit_trailers : [];
+    const paths = new Set((Array.isArray(commitPaths) ? commitPaths : []).map((filePath) => normalizePath2(filePath)));
+    return trailers.filter((trailer) => {
+      const scoped = Array.isArray(trailer.paths) ? trailer.paths : [];
+      if (trailer.directory === true) return directoryCommit && scoped.length === 0;
+      if (directoryCommit) return false;
+      if (scoped.length === 0) return true;
+      return scoped.some((filePath) => paths.has(filePath));
+    });
   }
   async consumeCommitTrailers(consumed) {
     if (!Array.isArray(consumed) || consumed.length === 0) return;
@@ -31632,7 +31646,7 @@ var ObtsObsidianClient = class {
       saved.intent = { parent, tree, base, captures, rename_pairs: renamePairs, capture_id: captureId, commit: null, outcome: null, main: null };
       saved.rename_pairs = saved.rename_pairs.filter((pair) => !renamePairs.some((captured) => captured.source_path === pair.source_path && captured.destination_path === pair.destination_path));
     });
-    const trailers = await this.pendingCommitTrailers();
+    const trailers = await this.pendingCommitTrailers(paths, false);
     const commit2 = await this.commitTree(tree, parent, commitMessageWithTrailers("obts: stale authoring cohort", trailers));
     await this.consumeCommitTrailers(trailers);
     await this.mutateStaleProvenance(async (saved) => {
@@ -32458,7 +32472,7 @@ var ObtsObsidianClient = class {
       new Map([...snapshot.entries].map(([filePath, value]) => [filePath, value.entry]))
     );
     if (tree === baseTree) return { base, commit: null };
-    const trailers = await this.pendingCommitTrailers();
+    const trailers = await this.pendingCommitTrailers(snapshot.files, false);
     const commit2 = await this.commitTree(tree, base, commitMessageWithTrailers("obts: local vault changes", trailers));
     await this.consumeCommitTrailers(trailers);
     return { base, commit: commit2 };
