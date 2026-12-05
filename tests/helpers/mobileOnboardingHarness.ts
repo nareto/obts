@@ -80,6 +80,7 @@ export async function mobileHarness(root: string, serverUrl: string, options: { 
     registerInterval(timer: any) { win.clearInterval(timer); }
     registerDomEvent() {}
     registerEvent() {}
+    registerObsidianProtocolHandler() {}
   }
   const native = new NodeDataAdapter(root);
   // Exercise the mobile metadata-visibility barrier, with a persistent backing store.
@@ -115,7 +116,7 @@ export async function mobileHarness(root: string, serverUrl: string, options: { 
   const plugin = new module.exports();
   plugin.app = {
     vault: { adapter, getName: () => 'Recovery vault', on() {}, createBinary: (path: string, bytes: ArrayBuffer) => native.writeBinaryExclusive(path, bytes) },
-    workspace: { onLayoutReady() {}, getLeavesOfType: () => [] }
+    workspace: { on: () => ({ unsubscribe: () => undefined }), onLayoutReady() {}, getLeavesOfType: () => [] }
   };
   await plugin.onload();
   await plugin.initializeClient();

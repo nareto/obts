@@ -118,6 +118,7 @@ async function createHarness(options: { mobile: boolean }) {
     addSettingTab() {}
     addCommand() {}
     registerEvent() {}
+    registerObsidianProtocolHandler() {}
     registerInterval(id: number) { registeredIntervals.push(id); }
     registerDomEvent(target: Json, name: string, listener: () => void) {
       if (target === doc) register('document', name, listener);
@@ -176,6 +177,7 @@ async function createHarness(options: { mobile: boolean }) {
       on: () => ({ unsubscribe: () => undefined })
     },
     workspace: {
+      on: () => ({ unsubscribe: () => undefined }),
       onLayoutReady: (callback: () => void) => layoutReady.push(callback),
       getLeavesOfType: () => []
     },

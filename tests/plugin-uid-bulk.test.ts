@@ -243,6 +243,7 @@ describe('add missing uids', () => {
     // A note the user creates in Obsidian.
     const created = harness.fileFor('Notes/Created.md');
     await writeFile(join(vaultDir, created.path), 'a brand new note\n');
+    await harness.refreshFiles();
     uidPlugin.scheduleUidAssignment(created);
     await uidPlugin.flushUidAssignments();
     const assigned = await presentUid(join(vaultDir, 'Notes', 'Created.md'));
@@ -251,6 +252,7 @@ describe('add missing uids', () => {
     // The same file arriving from the server must keep the bytes the server sent.
     const applied = harness.fileFor('Notes/Applied.md');
     await writeFile(join(vaultDir, applied.path), 'a note the server sent\n');
+    await harness.refreshFiles();
     uidPlugin.noteAppliedPaths([applied.path]);
     uidPlugin.scheduleUidAssignment(applied);
     await uidPlugin.flushUidAssignments();
@@ -259,6 +261,7 @@ describe('add missing uids', () => {
     // While an apply is writing, no create event may add anything either.
     const duringApply = harness.fileFor('Notes/During apply.md');
     await writeFile(join(vaultDir, duringApply.path), 'written by the apply\n');
+    await harness.refreshFiles();
     uidPlugin.isApplying = true;
     uidPlugin.scheduleUidAssignment(duringApply);
     await uidPlugin.flushUidAssignments();

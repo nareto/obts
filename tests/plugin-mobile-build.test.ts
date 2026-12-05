@@ -290,6 +290,7 @@ describe('mobile plugin artifact', () => {
       addSettingTab(tab: any) { settingTabs.push(tab); }
       addCommand(command: { id: string; callback: () => unknown }) { commands.set(command.id, command); }
       registerEvent() {}
+      registerObsidianProtocolHandler() {}
       registerInterval(id: ReturnType<typeof setInterval>) { clearInterval(id); }
       registerDomEvent(target: any, name: string, listener: (event: any) => void) {
         target.addEventListener?.(name, listener);
@@ -401,6 +402,7 @@ describe('mobile plugin artifact', () => {
         on: () => ({})
       },
       workspace: {
+        on: () => ({ unsubscribe: () => undefined }),
         getLeavesOfType: () => [],
         onLayoutReady: (callback: () => void) => layoutReadyCallbacks.push(callback)
       },
@@ -750,6 +752,7 @@ describe('mobile plugin artifact', () => {
         getAbstractFileByPath: () => null
       },
       workspace: {
+        on: () => ({ unsubscribe: () => undefined }),
         getLeavesOfType: () => [],
         onLayoutReady: (callback: () => void) => runtimeLayoutReadyCallbacks.push(callback)
       },
@@ -1541,7 +1544,7 @@ describe('mobile plugin artifact', () => {
         getName: () => 'Reload Test Vault',
         on: () => ({})
       },
-      workspace: { getLeavesOfType: () => [] }
+      workspace: { on: () => ({ unsubscribe: () => undefined }), getLeavesOfType: () => [] }
     };
     const reloadOriginalWrite = reloadAdapter.writeBinary;
     const retiring = new PluginClass();
