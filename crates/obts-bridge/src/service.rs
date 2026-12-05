@@ -2697,7 +2697,7 @@ impl VaultBridgeService {
             return Err(ServiceError::Headless(headless.availability_error()));
         }
         let config = self.store.image_settings().await;
-        if !config.enabled {
+        if !config.serves_path(path) {
             return Err(ServiceError::NotFound);
         }
         let _projection = filesystem.projection_lock.read().await;
@@ -2718,12 +2718,16 @@ impl VaultBridgeService {
         {
             return Err(ServiceError::NotFound);
         }
-        let image = crate::images::prepare_image(path, asset.bytes.clone(), &config).map_err(
-            |error| {
-                warn!(error = %error, path_hash = %lookup_fingerprint("vault_file", path), "image attachment could not be prepared");
-                ServiceError::NotFound
-            },
-        )?;
+        let image = crate::images::prepare_image_blocking(
+            path.to_string(),
+            asset.bytes.clone(),
+            config.clone(),
+        )
+        .await
+        .map_err(|error| {
+            warn!(error = %error, path_hash = %lookup_fingerprint("vault_file", path), "image attachment could not be prepared");
+            ServiceError::NotFound
+        })?;
         Ok(VaultAsset {
             _body_lease: asset.lease.clone(),
             path: asset.path.clone(),
@@ -2788,7 +2792,10 @@ impl VaultBridgeService {
             return ImageCollection::default();
         }
         let assets = match filesystem.asset_paths().await {
-            Ok(assets) => assets,
+            Ok(assets) => assets
+                .into_iter()
+                .filter(|asset| config.serves_path(asset))
+                .collect::<Vec<_>>(),
             Err(error) => {
                 warn!(error = %error, "image attachment inventory unavailable; returning no images");
                 return ImageCollection::default();
@@ -2801,16 +2808,18 @@ impl VaultBridgeService {
             else {
                 continue;
             };
-            if !crate::images::is_image_path(&target) {
+            if !config.serves_path(&target) {
+                continue;
+            }
+            // The cap is checked before any policy work so an attachment-heavy
+            // document cannot turn one read into thousands of lookups.
+            if collection.summaries.len() >= config.max_per_call {
+                collection.truncated = true;
+                collection.omitted += 1;
                 continue;
             }
             if self.store.asset_embedders_denied(auth, &target).await {
                 collection.denied += 1;
-                continue;
-            }
-            if collection.summaries.len() >= config.max_per_call {
-                collection.truncated = true;
-                collection.omitted += 1;
                 continue;
             }
             let asset = match filesystem
@@ -2830,7 +2839,13 @@ impl VaultBridgeService {
                 collection.denied += 1;
                 continue;
             }
-            let image = match crate::images::prepare_image(&target, asset.bytes.clone(), &config) {
+            let image = match crate::images::prepare_image_blocking(
+                target.clone(),
+                asset.bytes.clone(),
+                config.clone(),
+            )
+            .await
+            {
                 Ok(image) => image,
                 Err(error) => {
                     warn!(error = %error, path_hash = %lookup_fingerprint("vault_file", &target), "embedded image could not be prepared");
@@ -5381,6 +5396,22 @@ mod reference_tests {
                 .unwrap();
         }
 
+        /// Replaces an existing projected file's content.
+        pub(super) async fn rewrite(&self, path: &str, content: &str) {
+            let revision = self.source.update(path, content, None).await.unwrap();
+            self.store
+                .project_filesystem_file(RecoveredVaultFileState {
+                    path: path.into(),
+                    content: content.into(),
+                    file_type: crate::store::file_type_from_path(path),
+                    couchdb_rev: revision,
+                    created_at: Some(Utc::now()),
+                    updated_at: Utc::now(),
+                })
+                .await
+                .unwrap();
+        }
+
         pub(super) fn image(&self, path: &str, bytes: &[u8]) {
             let target = self.root.path().join(path);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
@@ -6137,6 +6168,140 @@ mod image_tests {
         assert_eq!(read.read.images.len(), 1);
         assert_eq!(read.read.images[0].path, "Shared/Photo.png");
         assert_eq!(read.read.images_denied, 1);
+    }
+
+    #[tokio::test]
+    async fn image_embedded_with_a_markdown_space_or_encoded_destination_stays_hidden() {
+        let vault = vault().await;
+        vault.image("Shared/Spaced name.png", &png(8, 8));
+        vault
+            .file(
+                "Vault/Private/Diary.md",
+                "---\ntags:\n  - personal\n---\n\n# Diary\n\n![](Shared/Spaced%20name.png)\n",
+            )
+            .await;
+        let resolved = vault
+            .service
+            .resolve_file_reference(&reader(), "Shared/Spaced name.png")
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                vault.service.get_vault_asset(&reader(), &resolved).await,
+                Err(ServiceError::NotFound)
+            ),
+            "a percent-encoded destination must still deny the image"
+        );
+
+        // A literal space in the destination is equally an embed.
+        vault
+            .rewrite(
+                "Vault/Private/Diary.md",
+                "---\ntags:\n  - personal\n---\n\n# Diary\n\n![a](Shared/Spaced name.png \"title\")\n",
+            )
+            .await;
+        assert!(matches!(
+            vault.service.get_vault_asset(&reader(), &resolved).await,
+            Err(ServiceError::NotFound)
+        ));
+        // And the same note shows the image to a context that may read it.
+        let resolved = vault
+            .service
+            .resolve_file_reference(&admin(), "Vault/Private/Diary.md")
+            .await
+            .unwrap();
+        let read = vault
+            .service
+            .read_vault_file(
+                &admin(),
+                resolved,
+                VaultFileReadOptions {
+                    include_content: false,
+                    include_images: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            read.read
+                .images
+                .iter()
+                .map(|image| image.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Shared/Spaced name.png"]
+        );
+    }
+
+    #[tokio::test]
+    async fn image_types_configuration_restricts_what_is_served() {
+        let vault = vault().await;
+        vault.image("Attachments/Diagram.png", &png(8, 8));
+        vault.image("Attachments/Photo.jpg", &png(8, 8));
+        let content = note_with_uid(
+            "01JF8Z3T9K4Q7X2V6MB1NC5RTA",
+            "# Note\n\n![[Attachments/Diagram.png]]\n\n![[Attachments/Photo.jpg]]\n",
+        );
+        vault.file("Areas/Project/Note.md", &content).await;
+        vault
+            .store
+            .set_image_settings(crate::config::ImageConfig {
+                types: vec!["png".to_string()],
+                ..crate::config::ImageConfig::default()
+            })
+            .await;
+
+        let resolved = vault
+            .service
+            .resolve_file_reference(&admin(), "Attachments/Photo.jpg")
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                vault.service.get_vault_asset(&admin(), &resolved).await,
+                Err(ServiceError::NotFound)
+            ),
+            "a type outside images.types is not readable"
+        );
+        let resolved = vault
+            .service
+            .resolve_file_reference(&admin(), "Attachments/Diagram.png")
+            .await
+            .unwrap();
+        assert!(
+            vault
+                .service
+                .get_vault_asset(&admin(), &resolved)
+                .await
+                .is_ok()
+        );
+
+        let resolved = vault
+            .service
+            .resolve_file_reference(&admin(), "Areas/Project/Note.md")
+            .await
+            .unwrap();
+        let read = vault
+            .service
+            .read_vault_file(
+                &admin(),
+                resolved,
+                VaultFileReadOptions {
+                    include_content: false,
+                    include_images: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            read.read
+                .images
+                .iter()
+                .map(|image| image.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Attachments/Diagram.png"]
+        );
+        assert_eq!(read.read.images_denied, 0);
+        assert_eq!(read.read.images_omitted, 0);
     }
 
     #[tokio::test]

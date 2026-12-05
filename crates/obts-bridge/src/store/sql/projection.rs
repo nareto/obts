@@ -261,6 +261,14 @@ impl VaultStore {
                 )
                 .await?;
             writer.cleanup(path, None).await?;
+            // An attachment row outliving its source would keep denying the
+            // images that source showed: the embedder check reads them.
+            writer
+                .row(
+                    "DELETE FROM note_attachments WHERE source_id=$1",
+                    Parameters::default().bind(path)?,
+                )
+                .await?;
             writer
                 .row(
                     "DELETE FROM notes WHERE id=$1",

@@ -20,10 +20,19 @@ static WIKILINK_RE: Lazy<Regex> =
 static WIKI_EMBED_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"!\[\[([^\]|#\n]+)").expect("valid wikilink embed regex"));
 
-/// `![](target)` or `![alt](target "title")`, capturing the destination with
-/// its optional `<...>` form.
+/// `![](target)` or `![alt](target "title")`. The whole destination is captured
+/// up to the closing parenthesis, because an unescaped space is a legal path
+/// character in Obsidian and truncating at it would silently lose the embed.
 static MARKDOWN_EMBED_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"!\[[^\]\n]*\]\(\s*(<[^>\n]+>|[^)\s]+)").expect("valid markdown embed regex")
+    Regex::new(r"!\[[^\]\n]*\]\(\s*(<[^>\n]*>|(?:[^()\n]|\([^()\n]*\))*)\s*\)")
+        .expect("valid markdown embed regex")
+});
+
+/// A markdown image title: a quoted string or a parenthesised group after the
+/// destination. CommonMark lets a parenthesised group be a title, so a trailing
+/// one is not part of the path.
+static MARKDOWN_TITLE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\))\s*$"#).expect("valid title regex")
 });
 
 static TAG_RE: Lazy<Regex> =
@@ -156,26 +165,15 @@ pub fn extract_wikilinks(content: &str, context_window: usize) -> Vec<ExtractedL
 pub fn extract_image_embeds(content: &str) -> Vec<String> {
     let code_ranges = find_code_ranges(content);
     let mut matches: Vec<(usize, String)> = Vec::new();
-    let mut consider = |full: regex::Match<'_>, target: regex::Match<'_>| {
-        if code_ranges
-            .iter()
-            .any(|range| range.contains(&full.start()))
-        {
-            return;
-        }
-        if let Some(target) = keep_embed_target(target.as_str()) {
-            matches.push((full.start(), target));
-        }
-    };
 
     for captures in WIKI_EMBED_RE.captures_iter(content) {
         if let (Some(full), Some(target)) = (captures.get(0), captures.get(1)) {
-            consider(full, target);
+            consider_embed_target(full, target, &code_ranges, &mut matches);
         }
     }
     for captures in MARKDOWN_EMBED_RE.captures_iter(content) {
         if let (Some(full), Some(target)) = (captures.get(0), captures.get(1)) {
-            consider(full, target);
+            consider_markdown_destination(full, target, &code_ranges, &mut matches);
         }
     }
     for captures in WIKILINK_RE.captures_iter(content) {
@@ -185,7 +183,7 @@ pub fn extract_image_embeds(content: &str) -> Vec<String> {
         if full.as_str().starts_with('!') || !crate::images::is_image_path(target.as_str().trim()) {
             continue;
         }
-        consider(full, target);
+        consider_embed_target(full, target, &code_ranges, &mut matches);
     }
 
     matches.sort_by_key(|(offset, _)| *offset);
@@ -196,6 +194,60 @@ pub fn extract_image_embeds(content: &str) -> Vec<String> {
         }
     }
     targets
+}
+
+/// Records a wikilink-shaped embed target unless it sits inside code.
+fn consider_embed_target(
+    full: regex::Match<'_>,
+    target: regex::Match<'_>,
+    code_ranges: &[Range<usize>],
+    matches: &mut Vec<(usize, String)>,
+) {
+    if code_ranges
+        .iter()
+        .any(|range| range.contains(&full.start()))
+    {
+        return;
+    }
+    if let Some(target) = keep_embed_target(target.as_str()) {
+        matches.push((full.start(), target));
+    }
+}
+
+/// Records a markdown image destination unless it sits inside code: strips the
+/// `<>` wrapper and a trailing quoted title, then percent-decodes it, because a
+/// markdown destination is a URL where a wikilink target is literal text.
+fn consider_markdown_destination(
+    full: regex::Match<'_>,
+    target: regex::Match<'_>,
+    code_ranges: &[Range<usize>],
+    matches: &mut Vec<(usize, String)>,
+) {
+    if code_ranges
+        .iter()
+        .any(|range| range.contains(&full.start()))
+    {
+        return;
+    }
+    let raw_destination = target.as_str().trim();
+    let without_title = if raw_destination.starts_with('<') {
+        // The angle-bracket form ends at '>'; anything after it is a title.
+        let inner = raw_destination.trim_start_matches('<');
+        inner
+            .find('>')
+            .map(|end| inner[..end].trim())
+            .unwrap_or(raw_destination)
+    } else {
+        raw_destination
+    };
+    let stripped = MARKDOWN_TITLE_RE.replace(without_title, "");
+    let destination = stripped.trim();
+    let decoded = urlencoding::decode(destination)
+        .map(|decoded| decoded.into_owned())
+        .unwrap_or_else(|_| destination.to_string());
+    if let Some(target) = keep_embed_target(&decoded) {
+        matches.push((full.start(), target));
+    }
 }
 
 /// Keeps a target that may name an image attachment. A target with a known
@@ -1062,6 +1114,36 @@ mod tests {
                 "Attachments/Bare.png".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn a_markdown_destination_keeps_spaces_titles_and_encoding() {
+        let body = concat!(
+            "![](Attachments/Spaced name.png)\n\n",
+            "![alt](Attachments/Title name.png \"A title\")\n\n",
+            "![](Attachments/Percent%20name.png)\n\n",
+            "![alt](<Attachments/Angled name.png> 'A title')\n\n",
+            "![](Attachments/Parenthesised.png (A title))\n",
+        );
+        assert_eq!(
+            extract_image_embeds(body),
+            vec![
+                "Attachments/Spaced name.png".to_string(),
+                "Attachments/Title name.png".to_string(),
+                "Attachments/Percent name.png".to_string(),
+                "Attachments/Angled name.png".to_string(),
+                "Attachments/Parenthesised.png".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unterminated_or_text_destination_is_ignored() {
+        let body = concat!(
+            "![](Attachments/unterminated.png\n\n",
+            "![](Attachments/Note.md)\n",
+        );
+        assert!(extract_image_embeds(body).is_empty());
     }
 
     #[test]

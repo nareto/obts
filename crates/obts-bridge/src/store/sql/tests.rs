@@ -3467,6 +3467,49 @@ async fn postgres_attachment_index_hides_an_image_embedded_by_an_unreadable_note
 
 #[tokio::test]
 #[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_deleting_an_embedder_releases_the_images_it_denied() {
+    let f = Fixture::new().await;
+    std::fs::create_dir_all(f.root.path().join("Shared")).unwrap();
+    std::fs::write(f.root.path().join("Shared/Photo.png"), tiny_png()).unwrap();
+    std::fs::write(
+        f.root.path().join("Hidden.md"),
+        "---\ntags:\n  - private\n---\n\n# Hidden\n\n![[Shared/Photo.png]]\n",
+    )
+    .unwrap();
+    f.project().await;
+
+    let resolved = f
+        .service
+        .resolve_file_reference(&reader(), "Shared/Photo.png")
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            f.service.get_vault_asset(&reader(), &resolved).await,
+            Err(ServiceError::NotFound)
+        ),
+        "the unreadable embedder hides the image"
+    );
+
+    std::fs::remove_file(f.root.path().join("Hidden.md")).unwrap();
+    f.project().await;
+    let rows = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM note_attachments WHERE source_id='Hidden.md'",
+    )
+    .fetch_one(&f.service.store.db().pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 0, "a deleted source keeps no attachment rows");
+    let asset = f
+        .service
+        .get_vault_asset(&reader(), &resolved)
+        .await
+        .expect("no live unreadable embedder remains");
+    assert_eq!(asset.mime_type, "image/png");
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
 async fn postgres_include_images_returns_canvas_images_and_node_scoping() {
     let f = Fixture::new().await;
     std::fs::create_dir_all(f.root.path().join("Attachments")).unwrap();

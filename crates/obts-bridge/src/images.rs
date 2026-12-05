@@ -111,12 +111,15 @@ pub fn prepare_image(
         return Err(ImageError::SourceTooLarge);
     }
     let format = format_for_path(path).ok_or(ImageError::UnsupportedType)?;
-    let mut reader = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
-    reader.limits(limits(config));
-    let dynamic = reader.decode().map_err(|_| ImageError::Undecodable)?;
+    let (dynamic, animated_truncated) = if format == ImageFormat::Gif {
+        decode_gif_first_frame(&bytes, config)?
+    } else {
+        let mut reader = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
+        reader.limits(limits(config));
+        (reader.decode().map_err(|_| ImageError::Undecodable)?, false)
+    };
     let original_width = dynamic.width();
     let original_height = dynamic.height();
-    let animated_truncated = format == ImageFormat::Gif && is_animated_gif(&bytes);
 
     let long_side = original_width.max(original_height);
     if long_side <= config.max_long_side && original_size_bytes <= max_bytes {
@@ -209,16 +212,43 @@ fn format_for_path(path: &str) -> Option<ImageFormat> {
     })
 }
 
-/// Whether a GIF carries more than one frame. Only the first frame is served.
-fn is_animated_gif(bytes: &[u8]) -> bool {
+/// Decodes a GIF's first frame once and reports whether more frames follow, so
+/// an animated attachment is neither served partially by accident nor decoded
+/// twice.
+fn decode_gif_first_frame(
+    bytes: &[u8],
+    config: &ImageConfig,
+) -> Result<(image::DynamicImage, bool), ImageError> {
     use image::AnimationDecoder;
-    let Ok(decoder) =
+    use image::ImageDecoder as _;
+    let mut decoder =
         image::codecs::gif::GifDecoder::new(std::io::BufReader::new(Cursor::new(bytes)))
-    else {
-        return false;
-    };
+            .map_err(|_| ImageError::Undecodable)?;
+    decoder
+        .set_limits(limits(config))
+        .map_err(|_| ImageError::Undecodable)?;
     let mut frames = decoder.into_frames();
-    frames.next().is_some() && frames.next().is_some()
+    let first = frames
+        .next()
+        .ok_or(ImageError::Undecodable)?
+        .map_err(|_| ImageError::Undecodable)?;
+    let animated_truncated = frames.next().is_some();
+    Ok((
+        image::DynamicImage::ImageRgba8(first.into_buffer()),
+        animated_truncated,
+    ))
+}
+
+/// [`prepare_image`] for callers on an async worker: decoding, resizing and
+/// re-encoding are CPU work and must not block the runtime.
+pub async fn prepare_image_blocking(
+    path: String,
+    bytes: Vec<u8>,
+    config: ImageConfig,
+) -> Result<PreparedImage, ImageError> {
+    tokio::task::spawn_blocking(move || prepare_image(&path, bytes, &config))
+        .await
+        .map_err(|_| ImageError::Undecodable)?
 }
 
 fn scaled_dimensions(width: u32, height: u32, target_long_side: u32) -> (u32, u32) {

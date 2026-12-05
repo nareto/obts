@@ -760,6 +760,20 @@ impl ImageConfig {
         self.max_long_side.saturating_mul(8).clamp(1_568, 16_384)
     }
 
+    /// Whether this configuration serves `path` as an image: the feature must
+    /// be enabled and the extension must be one of the configured types.
+    pub fn serves_path(&self, path: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let Some((_, extension)) = path.rsplit_once('.') else {
+            return false;
+        };
+        self.types
+            .iter()
+            .any(|file_type| extension.eq_ignore_ascii_case(file_type.trim()))
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         if self.max_long_side == 0 || self.max_long_side > 16_384 {
             return Err(ConfigError::InvalidImages(
