@@ -86,6 +86,7 @@ pub(crate) async fn plan_relocation(
             .map_err(|error| WriteError::InvalidUpdate {
                 reason: error.to_string(),
             })?;
+    ensure_no_case_collision(&paths, &renames)?;
     let old_index = VaultLinkIndex::new(paths.iter().cloned());
     let new_index = VaultLinkIndex::new(
         paths
@@ -220,6 +221,42 @@ pub(crate) async fn apply_relocation(
             .map_err(|error| WriteError::InvalidUpdate {
                 reason: error.to_string(),
             })?;
+    }
+    Ok(())
+}
+
+/// Refuses a destination that collides, ignoring case, with an existing vault
+/// path or with another destination of the same batch.
+///
+/// The deployment runs on a case-sensitive filesystem, but every device that
+/// syncs the vault may not: `Note.md` and `note.md` are one file on a
+/// case-insensitive disk, and the collision would only surface after the vault
+/// was already mutated. A case-only rename of a single file onto itself is not a
+/// collision with another file and stays allowed.
+fn ensure_no_case_collision(paths: &[String], renames: &RenameMap) -> Result<(), WriteError> {
+    let existing = paths
+        .iter()
+        .map(|path| (crate::links::fold_path_case(path), path.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let mut planned: BTreeMap<String, String> = BTreeMap::new();
+    for (from, to) in renames {
+        if from == to {
+            continue;
+        }
+        let key = crate::links::fold_path_case(to);
+        if let Some(current) = existing.get(&key) {
+            let current_moves_away = renames
+                .get(current)
+                .is_some_and(|destination| crate::links::fold_path_case(destination) != key);
+            if current != from && !current_moves_away {
+                return Err(WriteError::AlreadyExists { path: to.clone() });
+            }
+        }
+        if let Some(other) = planned.insert(key, to.clone())
+            && other != *to
+        {
+            return Err(WriteError::AlreadyExists { path: to.clone() });
+        }
     }
     Ok(())
 }

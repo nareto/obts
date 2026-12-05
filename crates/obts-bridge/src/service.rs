@@ -4254,6 +4254,84 @@ mod relocation_tests {
     }
 
     #[tokio::test]
+    async fn a_move_onto_a_case_variant_is_refused() {
+        let fixture = fixture(move_and_edit_policy()).await;
+        add_file(&fixture, "Notes/Note.md", "# Existing\n").await;
+        add_file(&fixture, "Notes/Other.md", "[[Notes/Note]]\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Notes/Lower")).unwrap();
+
+        // `Other.md` renamed to `note` collides with the existing `Note.md` once
+        // case is folded, before anything is written.
+        let error = fixture
+            .service
+            .rename_vault_file(
+                &fixture.auth,
+                crate::service::RenameVaultFileRequest {
+                    id: "Notes/Other.md".to_string(),
+                    name: "note".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect_err("case-folded collision");
+        assert!(
+            matches!(error, ServiceError::Write(WriteError::AlreadyExists { .. })),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Notes/Note.md")).unwrap(),
+            "# Existing\n"
+        );
+        assert!(fixture.root.path().join("Notes/Other.md").exists());
+
+        // A case-only rename of the file itself is not a collision.
+        fixture
+            .service
+            .rename_vault_file(
+                &fixture.auth,
+                crate::service::RenameVaultFileRequest {
+                    id: "Notes/Other.md".to_string(),
+                    name: "other".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect("a case-only rename of the same file is allowed");
+    }
+
+    #[tokio::test]
+    async fn two_batch_destinations_that_fold_together_are_refused() {
+        let fixture = fixture(move_and_edit_policy()).await;
+        add_file(&fixture, "Notes/Alpha.md", "# Alpha\n").await;
+        add_file(&fixture, "Notes/Beta.md", "# Beta\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+
+        let error = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                batch_request(vec![
+                    batch_item(serde_json::json!({
+                        "op": "rename_file",
+                        "id": "Notes/Alpha.md",
+                        "name": "Shared",
+                    })),
+                    batch_item(serde_json::json!({
+                        "op": "rename_file",
+                        "id": "Notes/Beta.md",
+                        "name": "shared",
+                    })),
+                ]),
+            )
+            .await
+            .expect_err("the two destinations fold together");
+        assert!(format!("{error:?}").contains("AlreadyExists"), "{error:?}");
+        assert!(fixture.root.path().join("Notes/Alpha.md").exists());
+        assert!(fixture.root.path().join("Notes/Beta.md").exists());
+        assert!(!fixture.root.path().join("Notes/Shared.md").exists());
+    }
+
+    #[tokio::test]
     async fn relocation_plans_rewrites_for_encoded_and_angle_bracket_links() {
         // The planner's candidate prefilter must not skip a file whose only
         // reference to the moved path is percent-encoded.
