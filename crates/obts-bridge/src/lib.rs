@@ -13,6 +13,7 @@ mod error_metadata;
 pub mod filesystem;
 pub mod graph;
 pub mod headless;
+pub mod links;
 pub mod livesync;
 pub mod markdown;
 pub mod mcp;

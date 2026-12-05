@@ -1,0 +1,177 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "wikilinks-preserve-alias-heading-block-and-code",
+      "kind": "markdown",
+      "files": [
+        "Q: what?.md",
+        "img?1.png",
+        "index.md"
+      ],
+      "renames": [
+        {
+          "from": "Q: what?.md",
+          "to": "Q - what.md"
+        },
+        {
+          "from": "img?1.png",
+          "to": "img1.png"
+        }
+      ],
+      "source": "index.md",
+      "source_new": "index.md",
+      "text": "See [[Q: what?]] and [[Q: what?#Heading|alias]] and [[Q: what?#^blk]] and ![[img?1.png]].\n`[[Q: what?]]` stays\n```text\n[[Q: what?]]\n```\n| table [[Q: what?\\|alias]] |",
+      "expected": "See [[Q - what]] and [[Q - what#Heading|alias]] and [[Q - what#^blk]] and ![[img1.png]].\n`[[Q: what?]]` stays\n```text\n[[Q: what?]]\n```\n| table [[Q - what\\|alias]] |",
+      "count": 5
+    },
+    {
+      "name": "markdown-relative-absolute-percent-encoded-and-angle-bracketed",
+      "kind": "markdown",
+      "files": [
+        "dir/Q: what?.md",
+        "dir/index.md",
+        "other.md"
+      ],
+      "renames": [
+        {
+          "from": "dir/Q: what?.md",
+          "to": "dir/Q - what.md"
+        }
+      ],
+      "source": "dir/index.md",
+      "source_new": "dir/index.md",
+      "text": "[a](Q%3A%20what%3F.md)\n[b](</dir/Q: what?.md#Top>)\n[c](https://example.com/Q:what?)\n[d](../other.md)",
+      "expected": "[a](Q%20-%20what.md)\n[b](</dir/Q - what.md#Top>)\n[c](https://example.com/Q:what?)\n[d](../other.md)",
+      "count": 2
+    },
+    {
+      "name": "wikilink-keeps-the-shortest-correct-path",
+      "kind": "markdown",
+      "files": [
+        "a/Note?.md",
+        "b/Note.md",
+        "index.md"
+      ],
+      "renames": [
+        {
+          "from": "a/Note?.md",
+          "to": "a/Note.md"
+        }
+      ],
+      "source": "index.md",
+      "source_new": "index.md",
+      "text": "[[a/Note?]] and [[Only?]]",
+      "expected": "[[a/Note]] and [[Only?]]",
+      "count": 1
+    },
+    {
+      "name": "already-correct-links-are-not-rewritten",
+      "kind": "markdown",
+      "files": [
+        "a.md",
+        "index.md"
+      ],
+      "renames": [
+        {
+          "from": "a.md",
+          "to": "b.md"
+        }
+      ],
+      "source": "index.md",
+      "source_new": "index.md",
+      "text": "[[a]] and [x](a.md)",
+      "expected": "[[b]] and [x](b.md)",
+      "count": 2
+    },
+    {
+      "name": "moved-file-rewrites-its-own-links",
+      "kind": "markdown",
+      "files": [
+        "Notes/Inbox/Note?.md",
+        "Notes/Inbox/Other.md"
+      ],
+      "renames": [
+        {
+          "from": "Notes/Inbox/Note?.md",
+          "to": "Areas/Project/Note.md"
+        }
+      ],
+      "source": "Notes/Inbox/Note?.md",
+      "source_new": "Areas/Project/Note.md",
+      "text": "[self](Note%3F.md) and [[Note?]] and [[Other]]",
+      "expected": "[self](Note.md) and [[Note]] and [[Other]]",
+      "count": 2
+    },
+    {
+      "name": "leading-slash-and-extension-forms",
+      "kind": "markdown",
+      "files": [
+        "Notes/Inbox/Alpha.md"
+      ],
+      "renames": [
+        {
+          "from": "Notes/Inbox/Alpha.md",
+          "to": "Areas/Alpha Renamed.md"
+        }
+      ],
+      "source": "index.md",
+      "source_new": "index.md",
+      "text": "[[/Notes/Inbox/Alpha]] [[Notes/Inbox/Alpha.md]] [[Notes/Inbox/Alpha]]",
+      "expected": "[[/Areas/Alpha Renamed]] [[Areas/Alpha Renamed.md]] [[Areas/Alpha Renamed]]",
+      "count": 3
+    },
+    {
+      "name": "fenced-code-with-info-string-and-inline-code-stay-untouched",
+      "kind": "markdown",
+      "files": [
+        "Notes/Alpha?.md",
+        "index.md"
+      ],
+      "renames": [
+        {
+          "from": "Notes/Alpha?.md",
+          "to": "Notes/Alpha.md"
+        }
+      ],
+      "source": "index.md",
+      "source_new": "index.md",
+      "text": "Outside [[Notes/Alpha?]]\n````markdown\n[[Notes/Alpha?]]\n````\nInline `[[Notes/Alpha?]]` and ``[[Notes/Alpha?]]`` stay\nAgain [[Notes/Alpha?]]",
+      "expected": "Outside [[Notes/Alpha]]\n````markdown\n[[Notes/Alpha?]]\n````\nInline `[[Notes/Alpha?]]` and ``[[Notes/Alpha?]]`` stay\nAgain [[Notes/Alpha]]",
+      "count": 2
+    },
+    {
+      "name": "canvas-file-nodes-are-rewritten-byte-preservingly",
+      "kind": "canvas",
+      "files": [
+        "Q: what?.md",
+        "keep.md"
+      ],
+      "renames": [
+        {
+          "from": "Q: what?.md",
+          "to": "Q - what.md"
+        }
+      ],
+      "source": "index.md",
+      "source_new": "index.md",
+      "text": "{\n\t\"nodes\":[\n\t\t{\"id\":\"1\",\"type\":\"file\",\"file\":\"Q: what?.md\",\"x\":0,\"y\":0,\"width\":400,\"height\":400},\n\t\t{\"id\":\"2\",\"type\":\"file\",\"file\":\"keep.md\",\"x\":0,\"y\":0,\"width\":400,\"height\":400}\n\t],\n\t\"edges\":[]\n}",
+      "expected": "{\n\t\"nodes\":[\n\t\t{\"id\":\"1\",\"type\":\"file\",\"file\":\"Q - what.md\",\"x\":0,\"y\":0,\"width\":400,\"height\":400},\n\t\t{\"id\":\"2\",\"type\":\"file\",\"file\":\"keep.md\",\"x\":0,\"y\":0,\"width\":400,\"height\":400}\n\t],\n\t\"edges\":[]\n}",
+      "count": 1
+    },
+    {
+      "name": "unchanged-content-returns-nothing",
+      "kind": "markdown",
+      "files": [
+        "Notes/Alpha.md",
+        "index.md"
+      ],
+      "renames": [],
+      "source": "index.md",
+      "source_new": "index.md",
+      "text": "[[Alpha]] and [x](../Notes/Alpha.md) and ![img](pic.png)",
+      "expected": null,
+      "count": 0
+    }
+  ]
+}

@@ -15,6 +15,7 @@ export const fastTests = [
   'tests/dashboard-live-status.test.ts',
   'tests/openapi-contract.test.ts',
   'tests/name-portability.test.ts',
+  'tests/link-rewrite-parity.test.ts',
   'tests/git-ancestry.test.ts'
 ];
 
