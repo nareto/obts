@@ -260,6 +260,21 @@ impl AccessMatcher {
         self.matches_path_target(PolicyTarget::File(note), principal, now)
     }
 
+    /// Whether the rule's note and path conditions match, ignoring the tag
+    /// patterns. A tag rule protects `preserve_tags` for every tag write in its
+    /// scope, not only for the tags it happens to grant.
+    pub fn matches_note_scope(
+        &self,
+        note: &PolicyNote,
+        principal: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if self.default.unwrap_or(false) {
+            return true;
+        }
+        self.matches_path_target(PolicyTarget::File(note), principal, now)
+    }
+
     /// Case-insensitive glob match of one tag against `tag_patterns`.
     pub fn matches_tag_pattern(&self, tag: &str) -> bool {
         let tag = normalize_tag(tag).to_lowercase();

@@ -3818,8 +3818,13 @@ impl VaultStore {
         Ok(response)
     }
 
-    /// Authorization view of one vault file: the indexed note when it is a
-    /// Markdown note, otherwise the raw file's own policy metadata.
+    /// Authorization view of one vault file.
+    ///
+    /// The indexed note is used when it exists, but the SQL backend deliberately
+    /// keeps no resident notes, so a Markdown file that is not in the index must
+    /// be parsed from its own bytes. Falling back to the raw-file view there
+    /// would carry empty tags and no owner, and every tag- or owner-based rule
+    /// would then fail open.
     pub(crate) async fn policy_note_for_vault_file(
         &self,
         path: &str,
@@ -3832,6 +3837,8 @@ impl VaultStore {
             if let Some(note) = guard.notes.get(&NoteId::new(path.to_string())) {
                 return policy_note_from_stored(note);
             }
+            drop(guard);
+            return markdown_policy_note_from_content(path, content, created_at, updated_at);
         }
         raw_file_policy_note(path, content, created_at, updated_at)
     }
@@ -4162,9 +4169,11 @@ impl VaultStore {
                 let Some(matcher) = rule.matcher() else {
                     continue;
                 };
-                if rule.is_allow()
-                    && matcher.matches_target(PolicyTarget::File(note), &auth.principal, now)
-                {
+                // A tag rule cannot match through `matches_target` because its
+                // tag patterns are evaluated with the tag under test, so the
+                // scope is matched here instead: the rule protects its tags for
+                // every tag write it covers.
+                if rule.is_allow() && matcher.matches_note_scope(note, &auth.principal, now) {
                     for tag in &rule.preserve_tags {
                         add_unique_tag(&mut preserved, tag);
                     }
@@ -5558,6 +5567,26 @@ pub(crate) fn raw_file_policy_note(
 /// `is_supported_vault_file_path`; anything else is treated as a raw Bases file.
 pub(crate) fn file_type_from_path(path: &str) -> NewNoteFileType {
     NewNoteFileType::from_path(path).unwrap_or(NewNoteFileType::Base)
+}
+
+/// Policy metadata parsed from a Markdown file's own bytes: frontmatter tags and
+/// owner. Used whenever the note is not in the resident index, which is the
+/// normal case on the SQL backend.
+fn markdown_policy_note_from_content(
+    path: &str,
+    content: &str,
+    created_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
+) -> PolicyNote {
+    let note = note_input_from_raw_markdown(path, content, "", created_at, updated_at, 0);
+    PolicyNote {
+        path: path.to_string(),
+        title: note.title,
+        tags: note.tags,
+        created_at: note.created_at,
+        updated_at: note.updated_at,
+        owner: owner_from_frontmatter(&note.frontmatter).map(str::to_string),
+    }
 }
 
 fn source_policy_note(file: &crate::filesystem::FilesystemFile) -> (Option<NoteInput>, PolicyNote) {

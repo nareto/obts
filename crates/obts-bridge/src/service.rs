@@ -155,6 +155,35 @@ pub struct VaultFolderResponse {
     pub operation_id: String,
 }
 
+/// A vault file's bytes and policy-relevant metadata, with its body lease
+/// released.
+///
+/// A `VaultFile` read on the SQL backend holds one of the bounded body permits.
+/// Keeping it alive while a later read acquires another permit deadlocks as soon
+/// as `client.projection_max_inflight_bodies` is small, so every operation that
+/// reads more bodies snapshots what it needs and drops the lease first.
+struct SourceFileSnapshot {
+    path: String,
+    content: String,
+    revision: String,
+    file_type: crate::new_note::NewNoteFileType,
+    created_at: Option<chrono::DateTime<Utc>>,
+    updated_at: chrono::DateTime<Utc>,
+}
+
+impl SourceFileSnapshot {
+    fn take(file: VaultFile) -> Self {
+        Self {
+            path: file.path,
+            content: file.content,
+            revision: file.revision,
+            file_type: file.file_type,
+            created_at: file.created_at,
+            updated_at: file.updated_at,
+        }
+    }
+}
+
 struct AppliedRelocation {
     revisions: std::collections::BTreeMap<String, String>,
     rewritten: Vec<String>,
@@ -1448,7 +1477,7 @@ impl VaultBridgeService {
             .await
             .map_err(|_| ServiceError::Headless(HeadlessError::Busy))?;
         let _vault_write_guard = self.write_guard(deadline).await?;
-        let file = self.ensure_vault_file_available(auth, file_id).await?;
+        let file = SourceFileSnapshot::take(self.ensure_vault_file_available(auth, file_id).await?);
         if let Some(expected) = expected_revision
             && expected != file.revision
         {
@@ -1542,7 +1571,8 @@ impl VaultBridgeService {
             .await
             .map_err(|_| ServiceError::Headless(HeadlessError::Busy))?;
         let _vault_write_guard = self.write_guard(deadline).await?;
-        let file = self.ensure_vault_file_available(auth, &file_id).await?;
+        let file =
+            SourceFileSnapshot::take(self.ensure_vault_file_available(auth, &file_id).await?);
         let write = self
             .store
             .prepare_tag_update(
@@ -1969,9 +1999,10 @@ impl VaultBridgeService {
         expected_revision: Option<&str>,
         now: chrono::DateTime<Utc>,
     ) -> Result<(), ServiceError> {
-        let file = self
-            .ensure_vault_file_available(auth, &NoteId::new(source.to_string()))
-            .await?;
+        let file = SourceFileSnapshot::take(
+            self.ensure_vault_file_available(auth, &NoteId::new(source.to_string()))
+                .await?,
+        );
         if let Some(expected) = expected_revision
             && expected != file.revision
         {

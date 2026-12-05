@@ -17,10 +17,24 @@ impl Fixture {
     async fn new() -> Self {
         Self::with_budgets(128, 8 * 1024 * 1024).await
     }
+    /// A fixture with the production default of two in-flight bodies. Several
+    /// assertions in one test read a file, act on it and read again; a single
+    /// permit makes that depend on exactly when a read's lease is dropped.
+    async fn with_default_body_budget() -> Self {
+        Self::with_pool_limit_and_bodies(128, 8 * 1024 * 1024, 4, 2).await
+    }
     async fn with_budgets(rows: usize, bytes: u64) -> Self {
         Self::with_pool_limit(rows, bytes, 4).await
     }
     async fn with_pool_limit(rows: usize, bytes: u64, connections: u32) -> Self {
+        Self::with_pool_limit_and_bodies(rows, bytes, connections, 1).await
+    }
+    async fn with_pool_limit_and_bodies(
+        rows: usize,
+        bytes: u64,
+        connections: u32,
+        body_budget: usize,
+    ) -> Self {
         let url = std::env::var("OBTS_SYNTHETIC_POSTGRES_URL").expect(
             "set OBTS_SYNTHETIC_POSTGRES_URL to a disposable synthetic PostgreSQL database",
         );
@@ -66,7 +80,7 @@ impl Fixture {
                 root.path(),
                 persistence.clone(),
                 64 * 1024 * 1024,
-                1,
+                body_budget,
             )
             .await
             .unwrap(),
@@ -329,6 +343,207 @@ async fn postgres_canvas_policy_columns_gate_agent_edits() {
     let edited = f.service.get_vault_file(&agent, &created.id).await.unwrap();
     assert_eq!(edited.content, moved);
     drop(edited);
+    f.cleanup().await;
+}
+
+// Regression: the SQL backend keeps no resident notes, so a policy note built
+// from an empty index would lose every Markdown tag and owner. Move, rename and
+// tag-only writes must evaluate tag/owner rules and protected tags against the
+// file's real frontmatter, or they fail open.
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_move_rename_and_tag_honour_markdown_tag_and_owner_rules() {
+    let f = Fixture::with_default_body_budget().await;
+    std::fs::create_dir_all(f.root.path().join("Areas")).unwrap();
+    std::fs::create_dir_all(f.root.path().join("Archive")).unwrap();
+    std::fs::write(
+        f.root.path().join("Notes.md"),
+        "---\ntags:\n  - private\ncreated_by: mcp_token:owner\n---\n\n# Notes\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.root.path().join("Other.md"),
+        "---\ntags:\n  - pinned\n---\n\n# Other\n",
+    )
+    .unwrap();
+    f.project().await;
+    // `move`, `edit` and `tag` all deny the private tag and only allow the
+    // owner's files; `edit` protects `pinned` on files that carry it.
+    let policy = AccessPolicy {
+        read: vec![AccessRule::allow(AccessMatcher::allow_all())],
+        create: vec![AccessRule::allow(AccessMatcher::allow_all())],
+        edit: vec![
+            AccessRule::deny(AccessMatcher {
+                tags_any: vec!["private".into()],
+                ..Default::default()
+            }),
+            AccessRule {
+                allow: Some(AccessMatcher {
+                    owner: Some(true),
+                    tags_any: vec!["pinned".into()],
+                    ..Default::default()
+                }),
+                preserve_tags: vec!["pinned".into()],
+                ..AccessRule::default()
+            },
+            AccessRule::allow(AccessMatcher::allow_all()),
+        ],
+        r#move: vec![
+            AccessRule::deny(AccessMatcher {
+                tags_any: vec!["private".into()],
+                ..Default::default()
+            }),
+            AccessRule::allow(AccessMatcher::allow_all()),
+        ],
+        tag: vec![
+            AccessRule::deny(AccessMatcher {
+                tags_any: vec!["private".into()],
+                ..Default::default()
+            }),
+            AccessRule {
+                allow: Some(AccessMatcher {
+                    tag_patterns: vec!["**".into()],
+                    ..Default::default()
+                }),
+                preserve_tags: vec!["pinned".into()],
+                ..AccessRule::default()
+            },
+        ],
+        folders: crate::authorization::FolderPolicy {
+            create: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            rename: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            delete: vec![AccessRule::allow(AccessMatcher::allow_all())],
+        },
+    };
+    f.service
+        .store
+        .set_authorization_config(std::collections::BTreeMap::from([(
+            "agent".to_string(),
+            policy,
+        )]))
+        .await;
+    let agent = AuthContext::new(ContextName::new("agent"), "mcp_token:agent".to_string());
+
+    // The tagged-private file must not move: the tag deny is the only thing that
+    // refuses it, so an empty policy note would let the move through.
+    assert!(
+        matches!(
+            f.service
+                .move_vault_file(
+                    &agent,
+                    crate::service::MoveVaultFileRequest {
+                        id: "Notes.md".into(),
+                        to_folder: "Areas".into(),
+                        expected_revision: None,
+                    },
+                )
+                .await,
+            Err(ServiceError::Write(WriteError::PolicyDenied {
+                operation: "move",
+                ..
+            }))
+        ),
+        "a move must see the note's private tag on the SQL backend"
+    );
+    assert!(f.root.path().join("Notes.md").exists());
+
+    // Rename follows edit, so the same deny refuses it.
+    assert!(matches!(
+        f.service
+            .rename_vault_file(
+                &agent,
+                crate::service::RenameVaultFileRequest {
+                    id: "Notes.md".into(),
+                    name: "Renamed".into(),
+                    expected_revision: None,
+                },
+            )
+            .await,
+        Err(ServiceError::Write(WriteError::PolicyDenied {
+            operation: "edit",
+            ..
+        }))
+    ));
+    assert!(f.root.path().join("Notes.md").exists());
+
+    // A tag-only write on the private file is refused by the tag deny.
+    // A read holds one of the bounded body permits, so the test releases it
+    // before asking the service to read the file again.
+    let (notes_revision, notes_content) = {
+        let notes = f
+            .service
+            .get_vault_file(&agent, &crate::model::NoteId::new("Notes.md".to_string()))
+            .await
+            .unwrap();
+        (notes.revision.clone(), notes.content.clone())
+    };
+    assert!(matches!(
+        f.service
+            .update_vault_file_tags(
+                &agent,
+                crate::new_note::UpdateVaultFileTagsRequest {
+                    id: "Notes.md".into(),
+                    add: vec!["space/work".into()],
+                    remove: Vec::new(),
+                    expected_revision: Some(notes_revision),
+                },
+            )
+            .await,
+        Err(ServiceError::Write(WriteError::PolicyDenied {
+            operation: "tag",
+            ..
+        }))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(f.root.path().join("Notes.md")).unwrap(),
+        notes_content
+    );
+
+    // `pinned` is protected by the tag rule itself: removing it is refused.
+    let (other_revision, other_content) = {
+        let other = f
+            .service
+            .get_vault_file(&agent, &crate::model::NoteId::new("Other.md".to_string()))
+            .await
+            .unwrap();
+        (other.revision.clone(), other.content.clone())
+    };
+    assert!(matches!(
+        f.service
+            .update_vault_file_tags(
+                &agent,
+                crate::new_note::UpdateVaultFileTagsRequest {
+                    id: "Other.md".into(),
+                    add: Vec::new(),
+                    remove: vec!["pinned".into()],
+                    expected_revision: Some(other_revision.clone()),
+                },
+            )
+            .await,
+        Err(ServiceError::Write(WriteError::PolicyDenied {
+            operation: "tag",
+            ..
+        }))
+    ));
+    // Adding a tag is allowed and leaves everything else untouched.
+    let revision = other_revision;
+    f.service
+        .update_vault_file_tags(
+            &agent,
+            crate::new_note::UpdateVaultFileTagsRequest {
+                id: "Other.md".into(),
+                add: vec!["space/work".into()],
+                remove: Vec::new(),
+                expected_revision: Some(revision),
+            },
+        )
+        .await
+        .unwrap();
+    let updated = std::fs::read_to_string(f.root.path().join("Other.md")).unwrap();
+    assert!(updated.contains("space/work"), "{updated}");
+    assert!(updated.contains("pinned"), "{updated}");
+    assert!(crate::markdown::only_tags_changed(&other_content, &updated));
     f.cleanup().await;
 }
 
