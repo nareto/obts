@@ -31,6 +31,7 @@ pub struct AppConfig {
     pub new_note: NewNoteConfig,
     pub writes: WritesConfig,
     pub audit: AuditConfig,
+    pub images: ImageConfig,
 }
 
 /// Bounded write admission for one Bridge call.
@@ -102,6 +103,7 @@ impl AppConfig {
         validate_context_tokens("MCP token", &self.mcp_tokens)?;
         self.embedding.validate()?;
         self.client.validate()?;
+        self.images.validate()?;
         if self.writes.max_batch_items == 0 {
             return Err(ConfigError::InvalidClient(
                 "writes.max_batch_items must be at least 1".to_string(),
@@ -719,6 +721,87 @@ impl Default for AuditConfig {
     }
 }
 
+/// Bounds for image attachments returned to a vision-capable agent. The
+/// defaults fit common model input limits; `max_long_side` is the pixel side a
+/// downscaled image is fitted to, `max_bytes` is the per-returned-image budget
+/// after downscaling, and `max_source_bytes` refuses to decode a larger
+/// original.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ImageConfig {
+    pub enabled: bool,
+    pub max_long_side: u32,
+    pub max_bytes: u64,
+    pub max_source_bytes: u64,
+    pub max_per_call: usize,
+    pub types: Vec<String>,
+}
+
+impl Default for ImageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_long_side: 1_568,
+            max_bytes: 1_572_864,
+            max_source_bytes: 33_554_432,
+            max_per_call: 12,
+            types: crate::images::IMAGE_EXTENSIONS
+                .iter()
+                .map(|extension| (*extension).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl ImageConfig {
+    /// Largest long side the resize step may attempt. Keeps a decoded image
+    /// bounded well below the decoder allocation limit.
+    pub fn max_decoded_long_side(&self) -> u32 {
+        self.max_long_side.saturating_mul(8).clamp(1_568, 16_384)
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_long_side == 0 || self.max_long_side > 16_384 {
+            return Err(ConfigError::InvalidImages(
+                "images.max_long_side must be between 1 and 16384".to_string(),
+            ));
+        }
+        if self.max_bytes == 0 {
+            return Err(ConfigError::InvalidImages(
+                "images.max_bytes must be positive".to_string(),
+            ));
+        }
+        if self.max_source_bytes == 0 {
+            return Err(ConfigError::InvalidImages(
+                "images.max_source_bytes must be positive".to_string(),
+            ));
+        }
+        if self.max_bytes > self.max_source_bytes {
+            return Err(ConfigError::InvalidImages(
+                "images.max_bytes must not exceed images.max_source_bytes".to_string(),
+            ));
+        }
+        if self.max_per_call == 0 || self.max_per_call > 128 {
+            return Err(ConfigError::InvalidImages(
+                "images.max_per_call must be between 1 and 128".to_string(),
+            ));
+        }
+        for file_type in &self.types {
+            if !crate::images::IMAGE_EXTENSIONS
+                .iter()
+                .any(|supported| supported.eq_ignore_ascii_case(file_type.trim()))
+            {
+                return Err(ConfigError::InvalidImages(format!(
+                    "images.types entry '{}' is not a supported image type ({}); svg is not an image",
+                    file_type,
+                    crate::images::IMAGE_EXTENSIONS.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to read config: {0}")]
@@ -731,6 +814,8 @@ pub enum ConfigError {
     InvalidPort(String),
     #[error("invalid headless client configuration: {0}")]
     InvalidClient(String),
+    #[error("invalid image configuration: {0}")]
+    InvalidImages(String),
     #[error("{kind} names must not be empty")]
     EmptyTokenName { kind: &'static str },
     #[error("{kind} '{name}' must declare a context")]

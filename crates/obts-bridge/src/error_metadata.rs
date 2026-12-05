@@ -140,6 +140,17 @@ pub(crate) fn service_error_metadata(
             "The requested note or graph resource is not visible to this context",
         )
         .with_http_status(404),
+        ServiceError::AmbiguousReference { candidates } => ErrorMetadata::new(
+            ErrorCategory::Business,
+            false,
+            "ambiguous reference",
+            format!(
+                "Several readable files carry that uid: {}; pass the uid of one of them or a vault path",
+                candidates.join(", ")
+            ),
+        )
+        .with_http_status(409)
+        .with_details(serde_json::json!({ "candidates": candidates })),
         ServiceError::Forbidden => ErrorMetadata::new(
             ErrorCategory::Permission,
             false,
@@ -219,6 +230,13 @@ pub(crate) fn service_error_metadata(
                 false,
                 "vault file not found",
                 error.to_string(),
+            )
+            .with_http_status(404),
+            crate::filesystem::FilesystemError::AssetLimitExceeded { .. } => ErrorMetadata::new(
+                ErrorCategory::Business,
+                false,
+                "vault file not found",
+                "The requested attachment is not readable in this context",
             )
             .with_http_status(404),
             _ => ErrorMetadata::new(

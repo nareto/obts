@@ -24,7 +24,7 @@ resourceTemplates:
   - id: vault_file_by_id
     uriTemplate: obts-bridge://files/{id}
     name: Vault File By ID
-    description: "Read a raw vault file by exact canonical vault-relative ID, for example `obts-bridge://files/11New/dashboard.base`. Returns raw content plus file metadata; supports `.md`, `.base` and `.canvas` files."
+    description: "Read a raw vault file by file ID: a vault-relative path such as `11New/dashboard.base`, a bare 26-character uid, or a percent-encoded `obsidian://obts?uid=...` reference. Returns raw content plus file metadata; supports `.md`, `.base` and `.canvas` files."
     mimeType: application/json
 
 
@@ -140,7 +140,7 @@ tools:
       properties:
         id:
           type: string
-          description: Center note ID
+          description: "Center note ID: vault-relative path, bare uid, or `obsidian://obts` reference"
         depth:
           type: integer
           default: 1
@@ -178,7 +178,7 @@ tools:
 
   - id: create_vault_file
     name: create_vault_file
-    description: "Create a new vault file in the configured new-file location. The server generates the path from `title` and `file_type`. Long titles are shortened at a word boundary to the configured limit (by default 200 bytes for title names, 60 for slugs); the response then reports `title_truncated: true` and the final `title`. `content` is complete raw file content, not a body fragment. Use full Markdown with any frontmatter for `md`, full Bases YAML for `base`, JSON Canvas for `canvas`. Policy may add managed tags/owner/created (canvas: in `metadata.frontmatter`). Returns `indexed_as_note` (true only for `.md`). Example: `{ \"title\": \"Sync Notes\", \"content\": \"# Sync Notes\\n\\nBody\", \"file_type\": \"md\" }`."
+    description: "Create a new vault file in the configured new-file location. The server generates the path from `title` and `file_type`; an over-long title is shortened at a word boundary and reported with `title_truncated` and the final `title`. `content` is complete raw file content, not a body fragment: full Markdown with any frontmatter for `md`, full Bases YAML for `base`, JSON Canvas for `canvas`. Policy adds managed tags/uid/owner/created (canvas: in `metadata.frontmatter`) and a caller-supplied `uid` is kept; the receipt returns `uid` for Markdown and canvas plus `indexed_as_note` (true only for `.md`). Example: `{ \"title\": \"Sync Notes\", \"content\": \"# Sync Notes\\n\\nBody\", \"file_type\": \"md\" }`."
     inputSchema:
       type: object
       additionalProperties: false
@@ -191,7 +191,7 @@ tools:
           description: "Complete raw file content. A canvas needs `nodes` and `edges` arrays, and every edge needs `fromSide` and `toSide`. The stored canvas has sorted keys and one node or edge per line; read it before patching."
         template_id:
           type: string
-          description: "Optional exact vault-relative template path used to produce this content. Read the template first; do not guess."
+          description: "Optional template file ID (vault path, bare uid or `obsidian://obts` reference) used to produce this content. Read the template first; do not guess."
         file_type:
           type: string
           enum: [md, base, canvas]
@@ -201,17 +201,25 @@ tools:
 
   - id: get_vault_file
     name: get_vault_file
-    description: "Read one raw readable vault file by exact vault-relative `id`. Example: `{ \"id\": \"11New/dashboard.base\" }` reads a Bases file; `{ \"id\": \"03Concepts/rust-phantom-types.md\" }` reads Markdown including YAML frontmatter. Returns raw text, file metadata, and the opaque whole-file `revision` required by `edit_vault_file`. Enforces read policy boundaries. A 404 means missing or not visible. Pass `raw: true` only to skip embedded image stripping."
+    description: "Read one readable vault file: Markdown, Bases, JSON Canvas or a `png`/`jpg`/`jpeg`/`gif`/`webp` image. `id` is a vault path, a bare 26-character uid, or an `obsidian://obts?uid=`/`?path=` reference; pass `raw: true` to skip embedded image stripping. Text reads return `uid`, `content` and the whole-file `revision`; with a selection they return `selection` and omit `content` unless `include_content`. An image returns an image block. `include_images` adds the images a canvas or note shows, capped and counted in `images_denied` and `images_omitted`. A 404 means missing, not visible, or shown by an unreadable file. Example: `{ \"id\": \"Areas/Board.canvas\", \"include_images\": true }`."
     inputSchema:
       type: object
       properties:
         id:
           type: string
-          description: "Exact vault-relative file ID (e.g. '11New/dashboard.base')"
+          description: "File ID: a vault-relative path, a bare 26-character uid, or an `obsidian://obts?uid=...|path=...&lines=...|nodes=...` reference"
         raw:
           type: boolean
           default: false
           description: "Return unsanitized content (skip embedded image data URI stripping)"
+        include_images:
+          type: boolean
+          default: false
+          description: "Also return the images the file displays: canvas image file nodes, or note `![[image.png]]`/`![](image.png)` embeds"
+        include_content:
+          type: boolean
+          default: false
+          description: "Return the whole file even when the reference carries a lines or nodes selection"
       required: [id]
 
   - id: edit_vault_file
@@ -223,7 +231,7 @@ tools:
       properties:
         id:
           type: string
-          description: "Vault-relative file ID"
+          description: "File ID: a vault-relative path, a bare 26-character uid, or an `obsidian://obts` reference without a lines or nodes selection"
         expected_revision:
           type: string
           minLength: 1

@@ -107,6 +107,7 @@ pub(crate) fn openapi_spec() -> Value {
                             "description": "Opaque whole-file revision required as expected_revision for an update."
                         },
                         "path": {"type": "string"},
+                        "uid": {"type": "string", "description": "Stable note reference from `uid` frontmatter. Absent until the note is given one."},
                         "title": {
                             "type": "string",
                             "description": "Exact filename-derived title. Use `query_notes(title_exact=...)` for title lookup; this may differ from the first markdown H1."
@@ -126,7 +127,8 @@ pub(crate) fn openapi_spec() -> Value {
                 },
                 "VaultFile": {
                     "type": "object",
-                    "required": ["id", "revision", "path", "file_type", "content", "content_sha256", "size_bytes", "updated_at"],
+                    "required": ["id", "revision", "path", "file_type", "size_bytes", "updated_at"],
+                    "description": "One readable vault file. `content` and `content_sha256` are omitted only when the reference carried a `lines` or `nodes` selection without `include_content`.",
                     "properties": {
                         "id": {"type": "string"},
                         "revision": {
@@ -135,12 +137,53 @@ pub(crate) fn openapi_spec() -> Value {
                             "description": "Opaque whole-file revision required as expected_revision for an edit."
                         },
                         "path": {"type": "string"},
+                        "uid": {"type": "string", "description": "Stable file reference: Markdown frontmatter `uid` or canvas `metadata.frontmatter.uid`. Absent for Bases files and files without a uid."},
                         "file_type": {"type": "string", "enum": ["md", "base", "canvas"]},
-                        "content": {"type": "string"},
+                        "content": {"type": "string", "description": "Whole raw file content including frontmatter. Never a partial body."},
                         "content_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                         "size_bytes": {"type": "integer", "minimum": 0},
                         "created_at": {"type": ["string", "null"], "format": "date-time"},
-                        "updated_at": {"type": "string", "format": "date-time"}
+                        "updated_at": {"type": "string", "format": "date-time"},
+                        "selection": {"$ref": "#/components/schemas/VaultFileSelection"},
+                        "images": {
+                            "type": "array",
+                            "description": "Images the file displays, in document order, when include_images is set.",
+                            "items": {"$ref": "#/components/schemas/VaultImageSummary"}
+                        },
+                        "images_denied": {"type": "integer", "minimum": 0, "description": "Images omitted because this context may not read them."},
+                        "images_omitted": {"type": "integer", "minimum": 0, "description": "Images omitted because the per-call cap was reached."},
+                        "images_truncated": {"type": "boolean", "description": "True when the per-call image cap was reached."}
+                    }
+                },
+                "VaultFileSelection": {
+                    "type": "object",
+                    "description": "The part of the file an `obsidian://obts` reference selected. `content` stays whole-file or is omitted.",
+                    "required": ["kind"],
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["lines", "nodes"]},
+                        "start": {"type": "integer", "minimum": 1, "description": "First selected body line, 1-based and inclusive (lines)."},
+                        "end": {"type": "integer", "minimum": 1, "description": "Last selected body line, inclusive (lines)."},
+                        "text": {"type": "string", "description": "The exact selected lines (lines)."},
+                        "truncated": {"type": "boolean", "description": "The requested range extended past the end of the file (lines)."},
+                        "nodes": {"type": "array", "items": {}, "description": "Selected canvas node objects in document order (nodes)."},
+                        "edges": {"type": "array", "items": {}, "description": "Canvas edges whose both endpoints are selected (nodes)."},
+                        "missing_nodes": {"type": "array", "items": {"type": "string"}, "description": "Requested canvas node ids the file no longer carries (nodes)."}
+                    }
+                },
+                "VaultImageSummary": {
+                    "type": "object",
+                    "required": ["path", "mime_type", "revision", "width", "height", "size_bytes", "original_size_bytes", "downscaled"],
+                    "properties": {
+                        "path": {"type": "string"},
+                        "mime_type": {"type": "string", "enum": ["image/png", "image/jpeg", "image/gif", "image/webp"]},
+                        "revision": {"type": "string", "pattern": "^v1:sha256:[0-9a-f]{64}$"},
+                        "width": {"type": "integer", "minimum": 1},
+                        "height": {"type": "integer", "minimum": 1},
+                        "size_bytes": {"type": "integer", "minimum": 0},
+                        "original_size_bytes": {"type": "integer", "minimum": 0},
+                        "downscaled": {"type": "boolean"},
+                        "byte_cap_exceeded": {"type": "boolean"},
+                        "animated_truncated": {"type": "boolean"}
                     }
                 },
                 "SearchMode": {
@@ -494,6 +537,7 @@ pub(crate) fn openapi_spec() -> Value {
                         "status": {"type": "string", "enum": ["created", "accepted"]},
                         "file_type": {"type": "string", "enum": ["md", "base", "canvas"]},
                         "indexed_as_note": {"type": "boolean"},
+                        "uid": {"type": "string", "description": "Stable uid of the created file. Absent for Bases files."},
                         "local_projection": {"type": "string", "enum": ["applied", "pending"]},
                         "operation_id": {"type": "string"}
                     }
@@ -1398,18 +1442,36 @@ pub(crate) fn openapi_spec() -> Value {
             "/api/v1/vault-files/{id}": {
                 "get": {
                     "tags": ["obts_bridge"],
-                    "summary": "Read a raw vault file",
+                    "summary": "Read a raw vault file or an image attachment",
+                    "description": "`id` is a percent-encoded vault path, a bare 26-character uid, or an `obsidian://obts?uid=...|path=...&lines=...|nodes=...` reference. A text file returns JSON; a `png`/`jpg`/`jpeg`/`gif`/`webp` attachment returns its bytes with the matching `Content-Type` and an `ETag`.",
                     "security": [{"api_key": []}],
-                    "parameters": [{
-                        "name": "id",
-                        "in": "path",
-                        "required": true,
-                        "schema": {"type": "string"}
-                    }],
+                    "parameters": [
+                        {
+                            "name": "id",
+                            "in": "path",
+                            "required": true,
+                            "schema": {"type": "string"}
+                        },
+                        query_param(
+                            "include_images",
+                            false,
+                            json!({"type": "boolean", "default": false}),
+                            "Also return the images the file displays, capped by the configured per-call limit.",
+                        ),
+                        query_param(
+                            "include_content",
+                            false,
+                            json!({"type": "boolean", "default": false}),
+                            "Return the whole file even when the reference carries a lines or nodes selection.",
+                        )
+                    ],
                     "responses": {
-                        "200": read_json_response("#/components/schemas/VaultFile", "Raw vault file"),
+                        "200": read_json_response("#/components/schemas/VaultFile", "Raw vault file, or image bytes with their content type"),
+                        "304": {"description": "The image ETag matches If-None-Match", "headers": {"ETag": {"schema": {"type": "string"}}}},
+                        "400": json_response("#/components/schemas/ApiError", "Malformed reference, or a selection on a surface that takes the whole file"),
                         "401": json_response("#/components/schemas/ApiError", "Missing or invalid API key"),
-                        "404": json_response("#/components/schemas/ApiError", "File not found or not visible"),
+                        "404": json_response("#/components/schemas/ApiError", "File not found, not visible, or referenced by a file this context cannot read"),
+                        "409": json_response("#/components/schemas/ApiError", "The uid is ambiguous: several readable files carry it"),
                         "503": json_response("#/components/schemas/ApiError", "Source reconciliation unavailable")
                     }
                 },
@@ -1434,10 +1496,11 @@ pub(crate) fn openapi_spec() -> Value {
                     "responses": {
                         "200": json_response("#/components/schemas/UpdateNoteResponse", "File updated and locally projected"),
                         "202": json_response("#/components/schemas/UpdateNoteResponse", "Source committed; local projection pending"),
-                        "400": json_response("#/components/schemas/ApiError", "Invalid edit or content patch"),
+                        "400": json_response("#/components/schemas/ApiError", "Invalid edit, content patch, malformed reference, or a reference that carries a selection"),
                         "401": json_response("#/components/schemas/ApiError", "Missing or invalid API key"),
                         "403": json_response("#/components/schemas/ApiError", "Edit denied by context policy"),
                         "404": json_response("#/components/schemas/ApiError", "File not found or not editable"),
+                        "409": json_response("#/components/schemas/ApiError", "The uid is ambiguous: several readable files carry it"),
                         "412": json_response("#/components/schemas/ApiError", "expected_revision does not match the current whole-file revision"),
                         "428": json_response("#/components/schemas/ApiError", "expected_revision is required"),
                         "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")

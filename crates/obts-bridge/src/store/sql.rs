@@ -222,6 +222,13 @@ impl VaultStore {
             id: note.id,
             revision: whole_file_revision(&file.content),
             path: note.path,
+            uid: note
+                .frontmatter
+                .get("uid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|uid| !uid.is_empty())
+                .map(str::to_string),
             title: note.title,
             heading_title: note.heading_title,
             content,
@@ -290,6 +297,7 @@ impl VaultStore {
             id: id.clone(),
             revision: whole_file_revision(&file.content),
             path: file.path.clone(),
+            uid: uid_from_content(id.as_str(), &file.content),
             file_type: super::file_type_from_path(id.as_str()),
             content_sha256: hex::encode(Sha256::digest(file.content.as_bytes())),
             size_bytes: file.content.len(),
@@ -299,13 +307,144 @@ impl VaultStore {
         })
     }
 
+    /// Readable Markdown notes carrying `uid` in frontmatter.
+    async fn sql_uid_note_targets(&self, auth: &AuthContext, uid: &str) -> Vec<NoteId> {
+        let ids = match sqlx::query_scalar::<_, String>(
+            "SELECT id FROM notes WHERE frontmatter->>'uid'=$1 ORDER BY id COLLATE \"C\"",
+        )
+        .bind(uid)
+        .fetch_all(&self.db().pool)
+        .await
+        {
+            Ok(ids) => ids,
+            Err(_) => return Vec::new(),
+        };
+        let mut targets = Vec::new();
+        for id in ids {
+            let id = NoteId::new(id);
+            if self.sql_authorized(auth, &id).await.is_ok() {
+                targets.push(id);
+            }
+        }
+        targets
+    }
+
+    /// Readable non-Markdown files carrying `uid` in the derived column.
+    async fn sql_uid_file_targets(&self, auth: &AuthContext, uid: &str) -> Vec<NoteId> {
+        let rows = match sqlx::query(
+            "SELECT path, created_at, updated_at, policy_tags, policy_owner FROM vault_files WHERE uid=$1 ORDER BY path COLLATE \"C\" LIMIT 501",
+        )
+        .bind(uid)
+        .fetch_all(&self.db().pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(_) => return Vec::new(),
+        };
+        let config = self.authorization_config().await;
+        let now = Utc::now();
+        let mut targets = Vec::new();
+        for row in rows {
+            let Ok(path) = row.try_get::<String, _>("path") else {
+                continue;
+            };
+            let Ok(created_at) = row.try_get::<Option<DateTime<Utc>>, _>("created_at") else {
+                continue;
+            };
+            let Ok(updated_at) = row.try_get::<DateTime<Utc>, _>("updated_at") else {
+                continue;
+            };
+            let Ok(policy) = raw_file_policy_from_row(&path, &row, created_at, updated_at) else {
+                continue;
+            };
+            if policy_allows(&config, auth, "read", &policy, now) {
+                targets.push(NoteId::new(path));
+            }
+        }
+        targets
+    }
+
+    /// Every readable target of `uid`, sorted. Ambiguity is reported by the
+    /// caller, so all readable duplicates are returned.
+    pub(crate) async fn sql_uid_targets_for_policy(
+        &self,
+        auth: &AuthContext,
+        uid: &str,
+    ) -> Vec<NoteId> {
+        let mut targets = self.sql_uid_note_targets(auth, uid).await;
+        targets.extend(self.sql_uid_file_targets(auth, uid).await);
+        targets.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        targets.dedup();
+        targets
+    }
+
+    /// Whether any file the caller cannot read embeds or links one of the
+    /// image's candidate spellings. Fail-closed above the row budget.
+    pub(crate) async fn sql_asset_embedders_denied(
+        &self,
+        auth: &AuthContext,
+        candidates: &[String],
+    ) -> bool {
+        let budget = super::MAX_ASSET_EMBEDDER_ROWS as i64;
+        let sources = match sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT source_id FROM note_attachments WHERE lower(target)=ANY($1) LIMIT $2",
+        )
+        .bind(candidates.to_vec())
+        .bind(budget + 1)
+        .fetch_all(&self.db().pool)
+        .await
+        {
+            Ok(sources) => sources,
+            // An unreadable attachment index cannot prove the image is safe.
+            Err(_) => return true,
+        };
+        if sources.len() as i64 > budget {
+            return true;
+        }
+        let config = self.authorization_config().await;
+        let now = Utc::now();
+        for source in sources {
+            let id = NoteId::new(source.clone());
+            if super::is_markdown_note_path(&source) {
+                if self.sql_authorized(auth, &id).await.is_err() {
+                    return true;
+                }
+                continue;
+            }
+            let row = match sqlx::query(
+                "SELECT created_at, updated_at, policy_tags, policy_owner FROM vault_files WHERE path=$1",
+            )
+            .bind(&source)
+            .fetch_optional(&self.db().pool)
+            .await
+            {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(_) => return true,
+            };
+            let (Ok(created_at), Ok(updated_at)) = (
+                row.try_get::<Option<DateTime<Utc>>, _>("created_at"),
+                row.try_get::<DateTime<Utc>, _>("updated_at"),
+            ) else {
+                return true;
+            };
+            let Ok(policy) = raw_file_policy_from_row(&source, &row, created_at, updated_at) else {
+                return true;
+            };
+            if !policy_allows(&config, auth, "read", &policy, now) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) async fn sql_revisions(
         &self,
     ) -> Result<HashMap<String, String>, crate::persistence::PersistenceError> {
         let mut result = HashMap::new();
         let mut after = String::new();
         loop {
-            let rows = sqlx::query("SELECT path, CASE WHEN projection_complete AND (path NOT LIKE '%.md' OR (EXISTS (SELECT 1 FROM notes WHERE notes.id=vault_files.path AND notes.couchdb_rev=vault_files.couchdb_rev AND lexical_plaintext IS NOT NULL AND lexical_title IS NOT NULL) AND projected_row_count=3+(SELECT count(*) FROM tags WHERE note_id=vault_files.path)+(SELECT count(*) FROM links WHERE source_id=vault_files.path)+(SELECT count(*) FROM blocks WHERE note_id=vault_files.path))) THEN couchdb_rev ELSE '' END AS couchdb_rev FROM vault_files WHERE path>$1 ORDER BY path LIMIT $2")
+            let rows = sqlx::query("SELECT path, CASE WHEN projection_complete AND (path NOT LIKE '%.md' OR (EXISTS (SELECT 1 FROM notes WHERE notes.id=vault_files.path AND notes.couchdb_rev=vault_files.couchdb_rev AND lexical_plaintext IS NOT NULL AND lexical_title IS NOT NULL) AND projected_row_count=3+(SELECT count(*) FROM tags WHERE note_id=vault_files.path)+(SELECT count(*) FROM links WHERE source_id=vault_files.path)+(SELECT count(*) FROM blocks WHERE note_id=vault_files.path)+(SELECT count(*) FROM note_attachments WHERE source_id=vault_files.path))) THEN couchdb_rev ELSE '' END AS couchdb_rev FROM vault_files WHERE path>$1 ORDER BY path LIMIT $2")
                 .bind(&after).bind(PAGE).fetch_all(&self.db().pool).await?;
             if rows.is_empty() {
                 break;

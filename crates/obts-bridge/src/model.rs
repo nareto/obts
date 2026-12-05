@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fmt;
 
 use crate::new_note::NewNoteFileType;
@@ -58,6 +59,10 @@ pub struct Note {
     pub id: NoteId,
     pub revision: String,
     pub path: String,
+    /// Stable note reference from `uid` frontmatter. Absent until the note is
+    /// given one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heading_title: Option<String>,
@@ -82,6 +87,10 @@ pub struct VaultFile {
     pub id: NoteId,
     pub revision: String,
     pub path: String,
+    /// Stable file reference: Markdown `uid` frontmatter or canvas
+    /// `metadata.frontmatter.uid`. Bases files carry none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub file_type: NewNoteFileType,
     pub content: String,
     pub content_sha256: String,
@@ -91,13 +100,119 @@ pub struct VaultFile {
     pub size_bytes: usize,
 }
 
+/// The result of reading one vault file through a reference or a path.
+///
+/// `content` is the whole file and is omitted only when the caller asked for a
+/// selection without `include_content`: a whole-file revision next to a
+/// partial body would invite a destructive whole-file replace.
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultFileRead {
+    #[serde(skip)]
+    pub(crate) _body_lease: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
+    pub id: NoteId,
+    pub revision: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    pub file_type: NewNoteFileType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+    pub size_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<SelectionResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<VaultImageSummary>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub images_denied: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub images_omitted: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub images_truncated: bool,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+impl VaultFileRead {
+    pub fn from_file(file: VaultFile) -> Self {
+        Self {
+            _body_lease: file._body_lease,
+            id: file.id,
+            revision: file.revision,
+            path: file.path,
+            uid: file.uid,
+            file_type: file.file_type,
+            content: Some(file.content),
+            content_sha256: Some(file.content_sha256),
+            created_at: file.created_at,
+            updated_at: file.updated_at,
+            size_bytes: file.size_bytes,
+            selection: None,
+            images: Vec::new(),
+            images_denied: 0,
+            images_omitted: 0,
+            images_truncated: false,
+        }
+    }
+}
+
+/// The part of a file a reference selected.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SelectionResult {
+    /// A 1-based inclusive line range of a Markdown or Bases file. `truncated`
+    /// reports that `end` was clamped to the file's last line.
+    Lines {
+        start: usize,
+        end: usize,
+        text: String,
+        truncated: bool,
+    },
+    /// Selected canvas nodes, the edges whose endpoints are both selected, and
+    /// the requested node ids the canvas no longer carries.
+    Nodes {
+        nodes: Vec<Value>,
+        edges: Vec<Value>,
+        missing_nodes: Vec<String>,
+    },
+}
+
+/// One image returned with a file read.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct VaultImageSummary {
+    pub path: String,
+    pub mime_type: String,
+    pub revision: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: usize,
+    pub original_size_bytes: usize,
+    pub downscaled: bool,
+    pub byte_cap_exceeded: bool,
+    pub animated_truncated: bool,
+}
+
 impl UnscopedNote {
     pub fn into_note(self) -> Note {
+        let uid = self
+            .frontmatter
+            .get("uid")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|uid| !uid.is_empty())
+            .map(str::to_string);
         Note {
             _body_lease: None,
             id: self.id.clone(),
             revision: self.revision,
             path: self.path,
+            uid,
             title: self.title,
             heading_title: self.heading_title,
             content: self.content,

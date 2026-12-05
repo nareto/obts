@@ -3292,3 +3292,321 @@ async fn postgres_worker_projection_invalidates_block_source_generation() {
 }
 
 mod embedding;
+
+use serde_json::json;
+
+fn uid_note(uid: &str, body: &str) -> String {
+    format!("---\nuid: {uid}\n---\n\n{body}\n")
+}
+
+fn uid_canvas(uid: &str, nodes: serde_json::Value, edges: serde_json::Value) -> String {
+    serde_json::json!({
+        "nodes": nodes,
+        "edges": edges,
+        "metadata": {"frontmatter": {"uid": uid}},
+    })
+    .to_string()
+}
+
+fn tiny_png() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        8,
+        8,
+        image::Rgba([3, 5, 7, 255]),
+    ))
+    .write_to(
+        &mut std::io::Cursor::new(&mut bytes),
+        image::ImageFormat::Png,
+    )
+    .expect("encode png");
+    bytes
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_uid_references_resolve_projected_files_and_report_uid_on_reads() {
+    let f = Fixture::new().await;
+    let note_uid = "01JF8Z3T9K4Q7X2V6MB1NC5RTA";
+    let canvas_uid = "01JF8Z3T9K4Q7X2V6MB1NC5RTB";
+    std::fs::create_dir_all(f.root.path().join("Areas/Project")).unwrap();
+    std::fs::write(
+        f.root.path().join("Areas/Project/Plan.md"),
+        uid_note(note_uid, "# Plan\n\nBody"),
+    )
+    .unwrap();
+    std::fs::write(
+        f.root.path().join("Areas/Board.canvas"),
+        uid_canvas(canvas_uid, json!([]), json!([])),
+    )
+    .unwrap();
+    f.project().await;
+
+    let resolved = f
+        .service
+        .resolve_file_reference(&admin(), note_uid)
+        .await
+        .unwrap();
+    assert_eq!(resolved.id.as_str(), "Areas/Project/Plan.md");
+    let note = f.service.get_note(&admin(), &resolved.id).await.unwrap();
+    assert_eq!(note.uid.as_deref(), Some(note_uid));
+
+    let resolved = f
+        .service
+        .resolve_file_reference(
+            &admin(),
+            &format!("obsidian://obts?uid={canvas_uid}&vault={}", "board"),
+        )
+        .await;
+    assert!(resolved.is_err(), "the bridge cannot confirm another vault");
+    let resolved = f
+        .service
+        .resolve_file_reference(&admin(), &format!("obsidian://obts?uid={canvas_uid}"))
+        .await
+        .unwrap();
+    assert_eq!(resolved.id.as_str(), "Areas/Board.canvas");
+    let file = f
+        .service
+        .get_vault_file(&admin(), &resolved.id)
+        .await
+        .unwrap();
+    assert_eq!(file.uid.as_deref(), Some(canvas_uid));
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_uid_duplicates_are_ambiguous_only_through_readable_targets() {
+    let f = Fixture::new().await;
+    let uid = "01JF8Z3T9K4Q7X2V6MB1NC5RTC";
+    std::fs::create_dir_all(f.root.path().join("Areas/Shared")).unwrap();
+    std::fs::write(
+        f.root.path().join("Areas/Shared/Plan.md"),
+        uid_note(uid, "# Shared"),
+    )
+    .unwrap();
+    std::fs::write(
+        f.root.path().join("Hidden.md"),
+        format!("---\nuid: {uid}\ntags:\n  - private\n---\n\n# Hidden\n"),
+    )
+    .unwrap();
+    f.project().await;
+
+    let resolved = f
+        .service
+        .resolve_file_reference(&reader(), uid)
+        .await
+        .unwrap();
+    assert_eq!(resolved.id.as_str(), "Areas/Shared/Plan.md");
+    let error = f
+        .service
+        .resolve_file_reference(&admin(), uid)
+        .await
+        .unwrap_err();
+    let crate::service::ServiceError::AmbiguousReference { candidates } = &error else {
+        panic!("{error}");
+    };
+    assert_eq!(
+        candidates,
+        &vec!["Areas/Shared/Plan.md".to_string(), "Hidden.md".to_string()]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_attachment_index_hides_an_image_embedded_by_an_unreadable_note() {
+    let f = Fixture::new().await;
+    std::fs::create_dir_all(f.root.path().join("Shared")).unwrap();
+    std::fs::create_dir_all(f.root.path().join("Areas/Project")).unwrap();
+    std::fs::write(f.root.path().join("Shared/Photo.png"), tiny_png()).unwrap();
+    std::fs::write(
+        f.root.path().join("Hidden.md"),
+        "---\ntags:\n  - private\n---\n\n# Hidden\n\n![[Shared/Photo.png]]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.root.path().join("Areas/Project/Note.md"),
+        "# Note\n\n![[Shared/Photo.png]]\n",
+    )
+    .unwrap();
+    f.project().await;
+
+    let targets = sqlx::query_as::<_, (String, String)>(
+        "SELECT source_id, target FROM note_attachments ORDER BY source_id",
+    )
+    .fetch_all(&f.service.store.db().pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        targets,
+        vec![
+            (
+                "Areas/Project/Note.md".to_string(),
+                "Shared/Photo.png".to_string()
+            ),
+            ("Hidden.md".to_string(), "Shared/Photo.png".to_string()),
+        ]
+    );
+
+    let resolved = f
+        .service
+        .resolve_file_reference(&reader(), "Shared/Photo.png")
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.service.get_vault_asset(&reader(), &resolved).await,
+        Err(ServiceError::NotFound)
+    ));
+    let asset = f
+        .service
+        .get_vault_asset(&admin(), &resolved)
+        .await
+        .unwrap();
+    assert_eq!(asset.mime_type, "image/png");
+    assert_eq!(asset.width, 8);
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_include_images_returns_canvas_images_and_node_scoping() {
+    let f = Fixture::new().await;
+    std::fs::create_dir_all(f.root.path().join("Attachments")).unwrap();
+    std::fs::create_dir_all(f.root.path().join("Areas")).unwrap();
+    std::fs::write(f.root.path().join("Attachments/First.png"), tiny_png()).unwrap();
+    std::fs::write(f.root.path().join("Attachments/Second.png"), tiny_png()).unwrap();
+    std::fs::write(
+        f.root.path().join("Areas/Board.canvas"),
+        json!({
+            "nodes": [
+                {"id": "n1", "type": "file", "file": "Attachments/First.png", "x": 0, "y": 0, "width": 10, "height": 10},
+                {"id": "n2", "type": "file", "file": "Attachments/Second.png", "x": 0, "y": 0, "width": 10, "height": 10}
+            ],
+            "edges": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    f.project().await;
+
+    let resolved = f
+        .service
+        .resolve_file_reference(&admin(), "Areas/Board.canvas")
+        .await
+        .unwrap();
+    let read = f
+        .service
+        .read_vault_file(
+            &admin(),
+            resolved,
+            crate::service::VaultFileReadOptions {
+                include_content: false,
+                include_images: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(read.read.images.len(), 2);
+    assert_eq!(read.image_blocks.len(), 2);
+
+    let resolved = f
+        .service
+        .resolve_file_reference(
+            &admin(),
+            "obsidian://obts?path=Areas%2FBoard.canvas&nodes=n2",
+        )
+        .await
+        .unwrap();
+    let read = f
+        .service
+        .read_vault_file(
+            &admin(),
+            resolved,
+            crate::service::VaultFileReadOptions {
+                include_content: false,
+                include_images: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read.read
+            .images
+            .iter()
+            .map(|image| image.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Attachments/Second.png"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_created_files_receive_a_uid_that_reads_return() {
+    let f = Fixture::new().await;
+    f.project().await;
+    let created = f
+        .service
+        .create_vault_file(
+            &admin(),
+            crate::new_note::NewNoteRequest {
+                title: "Uid receipt".into(),
+                content: "# Uid receipt\n\nBody\n".into(),
+                template_id: None,
+                folder: None,
+                file_type: crate::new_note::NewNoteFileType::Md,
+            },
+        )
+        .await
+        .unwrap();
+    let uid = created.uid.clone().expect("markdown create returns a uid");
+    assert!(crate::reference::is_uid(&uid), "{uid}");
+    let file = f
+        .service
+        .get_vault_file(&admin(), &created.id)
+        .await
+        .unwrap();
+    assert_eq!(file.uid.as_deref(), Some(uid.as_str()));
+    let resolved = f
+        .service
+        .resolve_file_reference(&admin(), &uid)
+        .await
+        .unwrap();
+    assert_eq!(resolved.id.as_str(), created.id.as_str());
+
+    let canvas = f
+        .service
+        .create_vault_file(
+            &admin(),
+            crate::new_note::NewNoteRequest {
+                title: "Uid canvas".into(),
+                content: r#"{"nodes":[],"edges":[]}"#.into(),
+                template_id: None,
+                folder: None,
+                file_type: crate::new_note::NewNoteFileType::Canvas,
+            },
+        )
+        .await
+        .unwrap();
+    let canvas_uid = canvas.uid.clone().expect("canvas create returns a uid");
+    let column =
+        sqlx::query_scalar::<_, Option<String>>("SELECT uid FROM vault_files WHERE path=$1")
+            .bind(canvas.id.as_str())
+            .fetch_one(&f.service.store.db().pool)
+            .await
+            .unwrap();
+    assert_eq!(column.as_deref(), Some(canvas_uid.as_str()));
+
+    let base = f
+        .service
+        .create_vault_file(
+            &admin(),
+            crate::new_note::NewNoteRequest {
+                title: "Uid base".into(),
+                content: "views: []\n".into(),
+                template_id: None,
+                folder: None,
+                file_type: crate::new_note::NewNoteFileType::Base,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(base.uid.is_none(), "Bases files carry no uid");
+}

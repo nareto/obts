@@ -15,9 +15,10 @@ use crate::context::{AssembleContextRequest, AssembleContextResponse};
 use crate::filesystem::{FilesystemError, FilesystemSource};
 use crate::headless::{HeadlessClient, HeadlessError, HeadlessFilesystemGuard};
 use crate::links::RenameMap;
-use crate::model::{Note, NoteId, VaultFile};
+use crate::model::{Note, NoteId, SelectionResult, VaultFile, VaultFileRead, VaultImageSummary};
 use crate::new_note::{
-    NewNoteRequest, PersistenceFailureKind, UpdateNoteRequest, WriteError, created_file_title,
+    NewNoteFileType, NewNoteRequest, PersistenceFailureKind, UpdateNoteRequest, WriteError,
+    created_file_title,
 };
 use crate::search::{SearchMode, SearchResponse};
 use crate::store::{
@@ -707,6 +708,7 @@ impl VaultBridgeService {
         auth: &AuthContext,
         request: NewNoteRequest,
     ) -> Result<NewNoteResponse, ServiceError> {
+        let request = self.resolve_template_id(auth, request).await?;
         let deadline = self.write_deadline();
         let _vault_write_guard = self.write_guard(deadline).await?;
         let now = Utc::now();
@@ -732,6 +734,7 @@ impl VaultBridgeService {
         let indexed_as_note = write.note.is_some();
         let operation_id = write.operation_id.clone();
         let response_revision = whole_file_revision(&write.content);
+        let response_uid = crate::store::uid_from_content(&write.path, &write.content);
         let filesystem = self
             .filesystem
             .as_ref()
@@ -762,6 +765,7 @@ impl VaultBridgeService {
             id: response_id,
             title,
             title_truncated,
+            uid: response_uid,
             revision: response_revision,
             status: projection.response_status("created"),
             file_type,
@@ -967,6 +971,7 @@ impl VaultBridgeService {
         auth: &AuthContext,
         request: NewNoteRequest,
     ) -> Result<NewNoteResponse, ServiceError> {
+        let request = self.resolve_template_id(auth, request).await?;
         let deadline = self.write_deadline();
         let _vault_write_guard = self.write_guard(deadline).await?;
         let now = Utc::now();
@@ -1008,6 +1013,7 @@ impl VaultBridgeService {
         let indexed_as_note = write.note.is_some();
         let operation_id = write.operation_id.clone();
         let response_revision = whole_file_revision(&write.content);
+        let response_uid = crate::store::uid_from_content(&write.path, &write.content);
         let filesystem = self
             .filesystem
             .as_ref()
@@ -1038,6 +1044,7 @@ impl VaultBridgeService {
             id: response_id,
             title,
             title_truncated,
+            uid: response_uid,
             revision: response_revision,
             status: projection.response_status("created"),
             file_type,
@@ -2406,6 +2413,450 @@ impl VaultBridgeService {
         })
     }
 
+    /// Resolves any file id a caller supplied: a vault path, a bare uid or an
+    /// `obsidian://obts` link, including the selection it may carry.
+    ///
+    /// A uid resolves to the single readable file that carries it. Nothing
+    /// readable is not found; several readable files is an ambiguity that names
+    /// only the readable candidates.
+    pub async fn resolve_file_reference(
+        &self,
+        auth: &AuthContext,
+        input: &str,
+    ) -> Result<ResolvedFileReference, ServiceError> {
+        let parsed = crate::reference::parse_file_reference(input)
+            .map_err(|error| ServiceError::BadRequest(error.to_string()))?;
+        let Some(reference) = parsed.reference() else {
+            return Ok(ResolvedFileReference {
+                id: NoteId::new(input),
+                selection: None,
+            });
+        };
+        if let Some(vault) = &reference.vault
+            && !self.serves_vault(vault)
+        {
+            return Err(ServiceError::BadRequest(format!(
+                "reference belongs to vault '{vault}'; this bridge serves a different vault"
+            )));
+        }
+        let selection = match (&reference.lines, &reference.nodes) {
+            (Some(lines), _) => Some(ReferenceSelection::Lines(*lines)),
+            (None, Some(nodes)) => Some(ReferenceSelection::Nodes(nodes.clone())),
+            (None, None) => None,
+        };
+        let id = match &reference.target {
+            crate::reference::ReferenceTarget::Path(path) => NoteId::new(path.clone()),
+            crate::reference::ReferenceTarget::Uid(uid) => {
+                let mut targets = self.store.uid_targets_for_policy(auth, uid).await;
+                match targets.len() {
+                    0 => return Err(ServiceError::NotFound),
+                    1 => targets.remove(0),
+                    _ => {
+                        let candidates = targets.iter().map(|id| id.as_str().to_string()).collect();
+                        return Err(ServiceError::AmbiguousReference { candidates });
+                    }
+                }
+            }
+        };
+        Ok(ResolvedFileReference { id, selection })
+    }
+
+    /// Resolves a file id for a surface that takes the whole file: a note read,
+    /// a graph read, or any write. Only `get_vault_file` honours a reference
+    /// selection, so a selection here is refused instead of silently ignored.
+    pub async fn resolve_file_id(
+        &self,
+        auth: &AuthContext,
+        input: &str,
+    ) -> Result<NoteId, ServiceError> {
+        let resolved = self.resolve_file_reference(auth, input).await?;
+        if resolved.selection.is_some() {
+            return Err(ServiceError::BadRequest(
+                "this surface reads or writes the whole file; drop lines= or nodes= from the reference and use get_vault_file to read a selection"
+                    .to_string(),
+            ));
+        }
+        Ok(resolved.id)
+    }
+
+    /// Whether `requested` names this bridge's own vault. The bridge knows its
+    /// vault id and device name from headless state and its vault directory
+    /// name; a reference for any other vault is refused rather than resolved
+    /// against the wrong files.
+    fn serves_vault(&self, requested: &str) -> bool {
+        let requested = requested.trim();
+        let mut known: Vec<String> = Vec::new();
+        if let Some(headless) = self.headless.as_ref() {
+            let state = headless.cached_state();
+            for key in ["vault_id", "device_name"] {
+                if let Some(value) = state.get(key).and_then(Value::as_str)
+                    && !value.trim().is_empty()
+                {
+                    known.push(value.to_string());
+                }
+            }
+        }
+        if let Some(filesystem) = self.filesystem.as_ref()
+            && let Some(name) = filesystem.root().file_name().and_then(|name| name.to_str())
+        {
+            known.push(name.to_string());
+        }
+        known
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(requested))
+    }
+
+    /// Resolves `template_id` through the reference resolver, so a template can
+    /// be named by a uid or an `obsidian://obts` link as well as a path.
+    async fn resolve_template_id(
+        &self,
+        auth: &AuthContext,
+        request: NewNoteRequest,
+    ) -> Result<NewNoteRequest, ServiceError> {
+        let Some(template_id) = request.template_id.clone() else {
+            return Ok(request);
+        };
+        let resolved = self.resolve_file_id(auth, template_id.trim()).await?;
+        Ok(NewNoteRequest {
+            template_id: Some(resolved.as_str().to_string()),
+            ..request
+        })
+    }
+
+    /// Reads one resolved vault file, applying its reference selection and, when
+    /// asked, the images it displays.
+    pub async fn read_vault_file(
+        &self,
+        auth: &AuthContext,
+        resolved: ResolvedFileReference,
+        options: VaultFileReadOptions,
+    ) -> Result<VaultFileReadResult, ServiceError> {
+        if crate::images::is_image_path(resolved.id.as_str()) {
+            return Err(ServiceError::NotFound);
+        }
+        let file = self.get_vault_file(auth, &resolved.id).await?;
+        let selection = self.selection_result(&file, resolved.selection.as_ref())?;
+        let content = if selection.is_none() || options.include_content {
+            Some(file.content.clone())
+        } else {
+            None
+        };
+        let mut read = VaultFileRead {
+            _body_lease: file._body_lease.clone(),
+            id: file.id.clone(),
+            revision: file.revision.clone(),
+            path: file.path.clone(),
+            uid: file.uid.clone(),
+            file_type: file.file_type,
+            content,
+            content_sha256: Some(file.content_sha256.clone()),
+            created_at: file.created_at,
+            updated_at: file.updated_at,
+            size_bytes: file.size_bytes,
+            selection,
+            images: Vec::new(),
+            images_denied: 0,
+            images_omitted: 0,
+            images_truncated: false,
+        };
+        let mut image_blocks = Vec::new();
+        if options.include_images {
+            let collection = self
+                .collect_file_images(auth, &file, resolved.selection.as_ref())
+                .await;
+            read.images = collection.summaries;
+            read.images_denied = collection.denied;
+            read.images_omitted = collection.omitted;
+            read.images_truncated = collection.truncated;
+            image_blocks = collection.blocks;
+        }
+        Ok(VaultFileReadResult { read, image_blocks })
+    }
+
+    fn selection_result(
+        &self,
+        file: &VaultFile,
+        selection: Option<&ReferenceSelection>,
+    ) -> Result<Option<SelectionResult>, ServiceError> {
+        let Some(selection) = selection else {
+            return Ok(None);
+        };
+        match selection {
+            ReferenceSelection::Lines(lines) => {
+                if file.file_type == NewNoteFileType::Canvas {
+                    return Err(ServiceError::BadRequest(
+                        "a line selection applies to Markdown and Bases files, not to a canvas; select canvas nodes instead"
+                            .to_string(),
+                    ));
+                }
+                // Obsidian's editor hides frontmatter, so a line reference from
+                // the plugin counts body lines.
+                let text = if file.file_type.is_markdown() {
+                    crate::markdown::parse_frontmatter(&file.content).1
+                } else {
+                    file.content.clone()
+                };
+                let lines_of_text = text.lines().collect::<Vec<_>>();
+                let total = lines_of_text.len();
+                if total == 0 {
+                    return Ok(Some(SelectionResult::Lines {
+                        start: lines.start,
+                        end: lines.start,
+                        text: String::new(),
+                        truncated: false,
+                    }));
+                }
+                let start = lines.start.min(total);
+                let end = lines.end.min(total).max(start);
+                let truncated = start != lines.start || end != lines.end;
+                let text = lines_of_text[start - 1..end].join("\n");
+                Ok(Some(SelectionResult::Lines {
+                    start,
+                    end,
+                    text,
+                    truncated,
+                }))
+            }
+            ReferenceSelection::Nodes(ids) => {
+                if file.file_type != NewNoteFileType::Canvas {
+                    return Err(ServiceError::BadRequest(
+                        "a node selection applies to JSON Canvas files; use lines for a note"
+                            .to_string(),
+                    ));
+                }
+                let document: Value = serde_json::from_str(&file.content).map_err(|_| {
+                    ServiceError::BadRequest("canvas content is not valid JSON".to_string())
+                })?;
+                let nodes = document
+                    .get("nodes")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut selected = Vec::new();
+                let mut selected_ids = Vec::new();
+                for id in ids {
+                    match nodes
+                        .iter()
+                        .find(|node| node.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                    {
+                        Some(node) => {
+                            selected_ids.push(id.clone());
+                            selected.push(node.clone());
+                        }
+                        None => {}
+                    }
+                }
+                let missing_nodes = ids
+                    .iter()
+                    .filter(|id| !selected_ids.contains(id))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let edges = document
+                    .get("edges")
+                    .and_then(Value::as_array)
+                    .map(|edges| {
+                        edges
+                            .iter()
+                            .filter(|edge| {
+                                let endpoint = |field: &str| {
+                                    edge.get(field).and_then(Value::as_str).unwrap_or_default()
+                                };
+                                selected_ids.iter().any(|id| id == endpoint("fromNode"))
+                                    && selected_ids.iter().any(|id| id == endpoint("toNode"))
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                Ok(Some(SelectionResult::Nodes {
+                    nodes: selected,
+                    edges,
+                    missing_nodes,
+                }))
+            }
+        }
+    }
+
+    /// Reads one image attachment and prepares it for a model.
+    pub async fn get_vault_asset(
+        &self,
+        auth: &AuthContext,
+        resolved: &ResolvedFileReference,
+    ) -> Result<VaultAsset, ServiceError> {
+        let path = resolved.id.as_str();
+        if !crate::images::is_image_path(path) {
+            return Err(ServiceError::NotFound);
+        }
+        let filesystem = self
+            .filesystem
+            .as_ref()
+            .ok_or_else(|| ServiceError::BadRequest("filesystem source is disabled".to_string()))?;
+        if let Some(headless) = self.headless.as_ref()
+            && (!headless.is_paired() || !headless.is_available())
+        {
+            return Err(ServiceError::Headless(headless.availability_error()));
+        }
+        let config = self.store.image_settings().await;
+        if !config.enabled {
+            return Err(ServiceError::NotFound);
+        }
+        let _projection = filesystem.projection_lock.read().await;
+        self.capture_read_sync_status();
+        let asset = filesystem
+            .read_bytes(path, config.max_source_bytes)
+            .await
+            .map_err(|error| match error {
+                FilesystemError::NotFound => ServiceError::NotFound,
+                FilesystemError::UnsupportedPath(_) => ServiceError::NotFound,
+                FilesystemError::AssetLimitExceeded { .. } => ServiceError::NotFound,
+                error => ServiceError::FilesystemWrite(error),
+            })?;
+        if !self
+            .asset_readable(auth, &asset.path, asset.created_at, asset.updated_at)
+            .await
+            || self.store.asset_embedders_denied(auth, &asset.path).await
+        {
+            return Err(ServiceError::NotFound);
+        }
+        let image = crate::images::prepare_image(path, asset.bytes.clone(), &config).map_err(
+            |error| {
+                warn!(error = %error, path_hash = %lookup_fingerprint("vault_file", path), "image attachment could not be prepared");
+                ServiceError::NotFound
+            },
+        )?;
+        Ok(VaultAsset {
+            _body_lease: asset.lease.clone(),
+            path: asset.path.clone(),
+            mime_type: image.mime_type.clone(),
+            revision: crate::images::image_revision(&asset.bytes),
+            size_bytes: image.size_bytes,
+            original_size_bytes: image.original_size_bytes,
+            width: image.width,
+            height: image.height,
+            original_width: image.original_width,
+            original_height: image.original_height,
+            downscaled: image.downscaled,
+            byte_cap_exceeded: image.byte_cap_exceeded,
+            animated_truncated: image.animated_truncated,
+            created_at: asset.created_at,
+            updated_at: asset.updated_at,
+            image,
+        })
+    }
+
+    /// Whether an image path may be read by this context. Images have no
+    /// frontmatter or tags, so only path rules can match them.
+    async fn asset_readable(
+        &self,
+        auth: &AuthContext,
+        path: &str,
+        created_at: Option<chrono::DateTime<Utc>>,
+        updated_at: chrono::DateTime<Utc>,
+    ) -> bool {
+        self.store
+            .asset_readable_for_policy(auth, path, created_at, updated_at)
+            .await
+    }
+
+    /// Images a file displays, filtered by policy and capped, in document order.
+    async fn collect_file_images(
+        &self,
+        auth: &AuthContext,
+        file: &VaultFile,
+        selection: Option<&ReferenceSelection>,
+    ) -> ImageCollection {
+        let config = self.store.image_settings().await;
+        if !config.enabled {
+            return ImageCollection::default();
+        }
+        let Some(filesystem) = self.filesystem.as_ref() else {
+            return ImageCollection::default();
+        };
+        let nodes = match selection {
+            Some(ReferenceSelection::Nodes(ids)) => Some(ids.clone()),
+            _ => None,
+        };
+        let embeds = crate::assets::image_embeds(&file.path, &file.content)
+            .into_iter()
+            .filter(|embed| match (&nodes, &embed.node_id) {
+                (Some(selected), Some(node_id)) => selected.contains(node_id),
+                (Some(_), None) => false,
+                (None, _) => true,
+            })
+            .collect::<Vec<_>>();
+        if embeds.is_empty() {
+            return ImageCollection::default();
+        }
+        let assets = match filesystem.asset_paths().await {
+            Ok(assets) => assets,
+            Err(error) => {
+                warn!(error = %error, "image attachment inventory unavailable; returning no images");
+                return ImageCollection::default();
+            }
+        };
+        let mut collection = ImageCollection::default();
+        for embed in embeds {
+            let Some(target) =
+                crate::assets::resolve_attachment(&file.path, &embed.target, &assets)
+            else {
+                continue;
+            };
+            if !crate::images::is_image_path(&target) {
+                continue;
+            }
+            if self.store.asset_embedders_denied(auth, &target).await {
+                collection.denied += 1;
+                continue;
+            }
+            if collection.summaries.len() >= config.max_per_call {
+                collection.truncated = true;
+                collection.omitted += 1;
+                continue;
+            }
+            let asset = match filesystem
+                .read_bytes(&target, config.max_source_bytes)
+                .await
+            {
+                Ok(asset) => asset,
+                Err(error) => {
+                    warn!(error = %error, path_hash = %lookup_fingerprint("vault_file", &target), "embedded image could not be read");
+                    continue;
+                }
+            };
+            if !self
+                .asset_readable(auth, &asset.path, asset.created_at, asset.updated_at)
+                .await
+            {
+                collection.denied += 1;
+                continue;
+            }
+            let image = match crate::images::prepare_image(&target, asset.bytes.clone(), &config) {
+                Ok(image) => image,
+                Err(error) => {
+                    warn!(error = %error, path_hash = %lookup_fingerprint("vault_file", &target), "embedded image could not be prepared");
+                    continue;
+                }
+            };
+            collection.summaries.push(VaultImageSummary {
+                path: asset.path.clone(),
+                mime_type: image.mime_type.clone(),
+                revision: crate::images::image_revision(&asset.bytes),
+                width: image.width,
+                height: image.height,
+                size_bytes: image.size_bytes,
+                original_size_bytes: image.original_size_bytes,
+                downscaled: image.downscaled,
+                byte_cap_exceeded: image.byte_cap_exceeded,
+                animated_truncated: image.animated_truncated,
+            });
+            collection.blocks.push(ImageContentBlock {
+                mime_type: image.mime_type.clone(),
+                data: image.bytes.clone(),
+            });
+        }
+        collection
+    }
+
     async fn ensure_projected_write_within_limit(
         &self,
         filesystem: &FilesystemSource,
@@ -2554,6 +3005,7 @@ impl VaultBridgeService {
                 id: file_id.clone(),
                 revision: whole_file_revision(&file.content),
                 path: file.path.clone(),
+                uid: crate::store::uid_from_content(&file.path, &file.content),
                 file_type: crate::store::file_type_from_path(&file.path),
                 size_bytes: file.content.len(),
                 content_sha256,
@@ -2592,6 +3044,7 @@ impl VaultBridgeService {
                     id: file_id.clone(),
                     revision: whole_file_revision(&current.content),
                     path: current.path.clone(),
+                    uid: crate::store::uid_from_content(&current.path, &current.content),
                     file_type: crate::store::file_type_from_path(&current.path),
                     size_bytes: current.content.len(),
                     content_sha256: current_sha256,
@@ -2704,10 +3157,118 @@ fn log_vault_file_lookup_miss(
     );
 }
 
+/// A file id after reference resolution, with the selection the reference
+/// carried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedFileReference {
+    pub id: NoteId,
+    pub selection: Option<ReferenceSelection>,
+}
+
+/// The part of a resolved file a reference selected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReferenceSelection {
+    Lines(crate::reference::LineRange),
+    Nodes(Vec<String>),
+}
+
+/// Read options of one resolved vault file.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VaultFileReadOptions {
+    /// Return the whole file even when a selection was requested.
+    pub include_content: bool,
+    /// Return the images the file displays.
+    pub include_images: bool,
+}
+
+/// One resolved vault file read, with the image blocks a caller may attach.
+#[derive(Debug)]
+pub struct VaultFileReadResult {
+    pub read: crate::model::VaultFileRead,
+    pub image_blocks: Vec<ImageContentBlock>,
+}
+
+impl VaultFileReadResult {
+    pub fn lease(&self) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        self.read._body_lease.clone()
+    }
+}
+
+/// One image returned with a file read, ready to be encoded as an MCP image
+/// content block.
+#[derive(Clone)]
+pub struct ImageContentBlock {
+    pub mime_type: String,
+    pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for ImageContentBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageContentBlock")
+            .field("mime_type", &self.mime_type)
+            .field("bytes", &self.data.len())
+            .finish()
+    }
+}
+
+/// One image attachment read and prepared for a model. `image` carries the
+/// exact returned bytes; the remaining fields describe them.
+#[derive(Debug)]
+pub struct VaultAsset {
+    pub(crate) _body_lease: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    pub path: String,
+    pub mime_type: String,
+    pub revision: String,
+    pub size_bytes: usize,
+    pub original_size_bytes: usize,
+    pub width: u32,
+    pub height: u32,
+    pub original_width: u32,
+    pub original_height: u32,
+    pub downscaled: bool,
+    pub byte_cap_exceeded: bool,
+    pub animated_truncated: bool,
+    pub created_at: Option<chrono::DateTime<Utc>>,
+    pub updated_at: chrono::DateTime<Utc>,
+    pub image: crate::images::PreparedImage,
+}
+
+impl VaultAsset {
+    pub fn lease(&self) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        self._body_lease.clone()
+    }
+
+    pub fn summary(&self) -> crate::model::VaultImageSummary {
+        crate::model::VaultImageSummary {
+            path: self.path.clone(),
+            mime_type: self.mime_type.clone(),
+            revision: self.revision.clone(),
+            width: self.width,
+            height: self.height,
+            size_bytes: self.size_bytes,
+            original_size_bytes: self.original_size_bytes,
+            downscaled: self.downscaled,
+            byte_cap_exceeded: self.byte_cap_exceeded,
+            animated_truncated: self.animated_truncated,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ImageCollection {
+    summaries: Vec<crate::model::VaultImageSummary>,
+    blocks: Vec<ImageContentBlock>,
+    denied: usize,
+    omitted: usize,
+    truncated: bool,
+}
+
 #[derive(Debug, Error)]
 pub enum ServiceError {
     #[error("not found")]
     NotFound,
+    #[error("ambiguous reference; several readable files carry that uid")]
+    AmbiguousReference { candidates: Vec<String> },
     #[error("forbidden")]
     Forbidden,
     #[error("headless OBTS client is not paired")]
@@ -4727,5 +5288,904 @@ mod obts_tests {
         ));
         let unchanged = service.get_vault_file(&agent, &created.id).await.unwrap();
         assert_eq!(unchanged.content, moved);
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use chrono::Utc;
+    use tempfile::tempdir;
+
+    use super::{
+        ReferenceSelection, ResolvedFileReference, ServiceError, VaultBridgeService,
+        VaultFileReadOptions,
+    };
+    use crate::authorization::{AccessMatcher, AccessPolicy, AccessRule, AuthContext, ContextName};
+    use crate::filesystem::FilesystemSource;
+    use crate::model::SelectionResult;
+    use crate::new_note::UpdateNoteRequest;
+    use crate::store::{RecoveredVaultFileState, VaultStore};
+
+    const NOTE_UID: &str = "01JF8Z3T9K4Q7X2V6MB1NC5RTA";
+    const CANVAS_UID: &str = "01JF8Z3T9K4Q7X2V6MB1NC5RTB";
+
+    pub(super) struct Vault {
+        pub(super) root: tempfile::TempDir,
+        pub(super) source: Arc<FilesystemSource>,
+        pub(super) service: VaultBridgeService,
+        pub(super) store: VaultStore,
+    }
+
+    pub(super) fn admin() -> AuthContext {
+        AuthContext::new(ContextName::new("admin"), "test:admin".into())
+    }
+
+    pub(super) fn reader() -> AuthContext {
+        AuthContext::new(ContextName::new("reader"), "test:reader".into())
+    }
+
+    pub(super) async fn policy() -> BTreeMap<String, AccessPolicy> {
+        BTreeMap::from([
+            ("admin".to_string(), AccessPolicy::admin()),
+            (
+                "reader".to_string(),
+                AccessPolicy {
+                    read: vec![
+                        AccessRule::deny(AccessMatcher {
+                            tags_any: vec!["personal".into()],
+                            ..Default::default()
+                        }),
+                        AccessRule::deny(AccessMatcher {
+                            path_prefix: Some("Vault/Private/".into()),
+                            ..Default::default()
+                        }),
+                        AccessRule::allow(AccessMatcher::allow_all()),
+                    ],
+                    ..Default::default()
+                },
+            ),
+        ])
+    }
+
+    pub(super) async fn vault() -> Vault {
+        let store = VaultStore::new(10);
+        store.set_authorization_config(policy().await).await;
+        let root = tempdir().unwrap();
+        let source = Arc::new(FilesystemSource::new(root.path()).unwrap());
+        let service = VaultBridgeService::new_with_filesystem(store.clone(), source.clone(), None);
+        Vault {
+            root,
+            source,
+            service,
+            store,
+        }
+    }
+
+    impl Vault {
+        /// Creates a vault file and projects it, the way a synced vault is.
+        pub(super) async fn file(&self, path: &str, content: &str) {
+            let revision = self.source.create(path, content).await.unwrap();
+            self.store
+                .project_filesystem_file(RecoveredVaultFileState {
+                    path: path.into(),
+                    content: content.into(),
+                    file_type: crate::store::file_type_from_path(path),
+                    couchdb_rev: revision,
+                    created_at: Some(Utc::now()),
+                    updated_at: Utc::now(),
+                })
+                .await
+                .unwrap();
+        }
+
+        pub(super) fn image(&self, path: &str, bytes: &[u8]) {
+            let target = self.root.path().join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, bytes).unwrap();
+        }
+    }
+
+    pub(super) fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(width, height, |x, y| {
+            image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255])
+        }))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        bytes
+    }
+
+    pub(super) fn note_with_uid(uid: &str, body: &str) -> String {
+        format!("---\nuid: {uid}\n---\n\n{body}\n")
+    }
+
+    pub(super) fn canvas_with_uid(
+        uid: &str,
+        nodes: serde_json::Value,
+        edges: serde_json::Value,
+    ) -> String {
+        serde_json::json!({
+            "nodes": nodes,
+            "edges": edges,
+            "metadata": {"frontmatter": {"uid": uid}},
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn reference_bare_uid_resolves_markdown_and_canvas_files() {
+        let vault = vault().await;
+        vault
+            .file(
+                "Areas/Project/Plan.md",
+                &note_with_uid(NOTE_UID, "# Plan\n\nBody"),
+            )
+            .await;
+        vault
+            .file(
+                "Areas/Board.canvas",
+                &canvas_with_uid(CANVAS_UID, serde_json::json!([]), serde_json::json!([])),
+            )
+            .await;
+
+        let resolved = vault
+            .service
+            .resolve_file_reference(&admin(), NOTE_UID)
+            .await
+            .unwrap();
+        assert_eq!(resolved.id.as_str(), "Areas/Project/Plan.md");
+        assert!(resolved.selection.is_none());
+
+        let resolved = vault
+            .service
+            .resolve_file_reference(&admin(), &format!("obsidian://obts?uid={CANVAS_UID}"))
+            .await
+            .unwrap();
+        assert_eq!(resolved.id.as_str(), "Areas/Board.canvas");
+
+        let read = vault
+            .service
+            .read_vault_file(&admin(), resolved, VaultFileReadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(read.read.uid.as_deref(), Some(CANVAS_UID));
+        assert!(read.read.content.is_some());
+    }
+
+    #[tokio::test]
+    async fn reference_path_form_and_plain_paths_still_resolve() {
+        let vault = vault().await;
+        vault.file("Notes/Inbox/Body.md", "# Body\n").await;
+        for input in [
+            "Notes/Inbox/Body.md",
+            "obsidian://obts?path=Notes%2FInbox%2FBody.md",
+        ] {
+            let resolved = vault
+                .service
+                .resolve_file_reference(&admin(), input)
+                .await
+                .unwrap();
+            assert_eq!(resolved.id.as_str(), "Notes/Inbox/Body.md", "{input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reference_uid_resolves_only_through_readable_targets() {
+        let vault = vault().await;
+        vault
+            .file(
+                "Vault/Private/Secret.md",
+                &note_with_uid(NOTE_UID, "# Secret"),
+            )
+            .await;
+        assert!(matches!(
+            vault
+                .service
+                .resolve_file_reference(&reader(), NOTE_UID)
+                .await,
+            Err(ServiceError::NotFound)
+        ));
+        assert_eq!(
+            vault
+                .service
+                .resolve_file_reference(&admin(), NOTE_UID)
+                .await
+                .unwrap()
+                .id
+                .as_str(),
+            "Vault/Private/Secret.md"
+        );
+    }
+
+    #[tokio::test]
+    async fn reference_ambiguous_uid_lists_only_readable_candidates() {
+        let vault = vault().await;
+        vault
+            .file("Areas/Shared/Plan.md", &note_with_uid(NOTE_UID, "# Shared"))
+            .await;
+        vault
+            .file(
+                "Vault/Private/Copy.md",
+                &note_with_uid(NOTE_UID, "# Private"),
+            )
+            .await;
+
+        let error = vault
+            .service
+            .resolve_file_reference(&admin(), NOTE_UID)
+            .await
+            .unwrap_err();
+        let ServiceError::AmbiguousReference { candidates } = &error else {
+            panic!("{error}");
+        };
+        assert_eq!(
+            candidates,
+            &vec![
+                "Areas/Shared/Plan.md".to_string(),
+                "Vault/Private/Copy.md".to_string(),
+            ]
+        );
+        assert_eq!(
+            crate::error_metadata::service_error_status(&error),
+            axum::http::StatusCode::CONFLICT
+        );
+
+        // The same uid is unambiguous for the reader: only one target is
+        // readable, and the unreadable path is not disclosed.
+        let resolved = vault
+            .service
+            .resolve_file_reference(&reader(), NOTE_UID)
+            .await
+            .unwrap();
+        assert_eq!(resolved.id.as_str(), "Areas/Shared/Plan.md");
+    }
+
+    #[tokio::test]
+    async fn reference_line_selection_clamps_at_the_end_of_the_body() {
+        let vault = vault().await;
+        let body = "# Plan\n\nline two\nline three\nline four";
+        vault
+            .file("Areas/Project/Plan.md", &note_with_uid(NOTE_UID, body))
+            .await;
+
+        let resolved = vault
+            .service
+            .resolve_file_reference(
+                &admin(),
+                &format!("obsidian://obts?uid={NOTE_UID}&lines=2-99"),
+            )
+            .await
+            .unwrap();
+        // The reference keeps the requested range; clamping happens when it is
+        // applied to the file, and is reported rather than rejected.
+        assert_eq!(
+            resolved.selection,
+            Some(ReferenceSelection::Lines(crate::reference::LineRange {
+                start: 2,
+                end: 99
+            }))
+        );
+        let read = vault
+            .service
+            .read_vault_file(&admin(), resolved, VaultFileReadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            read.read.selection,
+            Some(SelectionResult::Lines {
+                start: 2,
+                end: 5,
+                text: "\nline two\nline three\nline four".to_string(),
+                truncated: true,
+            })
+        );
+        assert!(read.read.content.is_none(), "a selection omits content");
+        assert!(read.read.content_sha256.is_some());
+    }
+
+    #[tokio::test]
+    async fn reference_selection_returns_whole_content_with_include_content() {
+        let vault = vault().await;
+        let content = note_with_uid(NOTE_UID, "# Plan\n\nline two");
+        vault.file("Areas/Project/Plan.md", &content).await;
+        let resolved = vault
+            .service
+            .resolve_file_reference(&admin(), &format!("obsidian://obts?uid={NOTE_UID}&lines=1"))
+            .await
+            .unwrap();
+        let read = vault
+            .service
+            .read_vault_file(
+                &admin(),
+                resolved,
+                VaultFileReadOptions {
+                    include_content: true,
+                    include_images: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.read.content.as_deref(), Some(content.as_str()));
+        assert!(read.read.selection.is_some());
+    }
+
+    #[tokio::test]
+    async fn reference_node_selection_reports_selected_nodes_edges_and_missing_ids() {
+        let vault = vault().await;
+        let canvas = canvas_with_uid(
+            CANVAS_UID,
+            serde_json::json!([
+                {"id": "n1", "type": "text", "text": "A", "x": 0, "y": 0, "width": 10, "height": 10},
+                {"id": "n2", "type": "text", "text": "B", "x": 0, "y": 0, "width": 10, "height": 10},
+                {"id": "n3", "type": "text", "text": "C", "x": 0, "y": 0, "width": 10, "height": 10}
+            ]),
+            serde_json::json!([
+                {"id": "e1", "fromNode": "n1", "fromSide": "right", "toNode": "n2", "toSide": "left"},
+                {"id": "e2", "fromNode": "n1", "fromSide": "right", "toNode": "n3", "toSide": "left"}
+            ]),
+        );
+        vault.file("Areas/Board.canvas", &canvas).await;
+        let resolved = vault
+            .service
+            .resolve_file_reference(
+                &admin(),
+                &format!("obsidian://obts?uid={CANVAS_UID}&nodes=n1,n2,gone"),
+            )
+            .await
+            .unwrap();
+        let read = vault
+            .service
+            .read_vault_file(&admin(), resolved, VaultFileReadOptions::default())
+            .await
+            .unwrap();
+        let Some(SelectionResult::Nodes {
+            nodes,
+            edges,
+            missing_nodes,
+        }) = read.read.selection
+        else {
+            panic!("expected a node selection");
+        };
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(missing_nodes, vec!["gone".to_string()]);
+        assert!(read.read.content.is_none());
+    }
+
+    #[tokio::test]
+    async fn reference_selection_kind_must_match_the_file_type() {
+        let vault = vault().await;
+        vault
+            .file("Areas/Project/Plan.md", &note_with_uid(NOTE_UID, "# Plan"))
+            .await;
+        let resolved = vault
+            .service
+            .resolve_file_reference(
+                &admin(),
+                &format!("obsidian://obts?uid={NOTE_UID}&nodes=n1"),
+            )
+            .await
+            .unwrap();
+        let error = vault
+            .service
+            .read_vault_file(&admin(), resolved, VaultFileReadOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ServiceError::BadRequest(_)), "{error}");
+
+        vault
+            .file(
+                "Areas/Board.canvas",
+                &canvas_with_uid(CANVAS_UID, serde_json::json!([]), serde_json::json!([])),
+            )
+            .await;
+        let resolved = vault
+            .service
+            .resolve_file_reference(
+                &admin(),
+                &format!("obsidian://obts?uid={CANVAS_UID}&lines=1-2"),
+            )
+            .await
+            .unwrap();
+        let error = vault
+            .service
+            .read_vault_file(&admin(), resolved, VaultFileReadOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ServiceError::BadRequest(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn reference_with_a_selection_cannot_be_edited() {
+        let vault = vault().await;
+        vault
+            .file("Areas/Project/Plan.md", &note_with_uid(NOTE_UID, "# Plan"))
+            .await;
+        let error = vault
+            .service
+            .resolve_file_id(&admin(), &format!("obsidian://obts?uid={NOTE_UID}&lines=1"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ServiceError::BadRequest(_)), "{error}");
+        assert_eq!(
+            vault
+                .service
+                .resolve_file_id(&admin(), NOTE_UID)
+                .await
+                .unwrap()
+                .as_str(),
+            "Areas/Project/Plan.md"
+        );
+    }
+
+    #[tokio::test]
+    async fn reference_for_another_vault_is_refused() {
+        let vault = vault().await;
+        vault
+            .file("Areas/Project/Plan.md", &note_with_uid(NOTE_UID, "# Plan"))
+            .await;
+        let error = vault
+            .service
+            .resolve_file_reference(
+                &admin(),
+                &format!("obsidian://obts?uid={NOTE_UID}&vault=Somewhere%20Else"),
+            )
+            .await
+            .unwrap_err();
+        let ServiceError::BadRequest(message) = &error else {
+            panic!("{error}");
+        };
+        assert!(message.contains("belongs to vault"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn reference_malformed_link_is_a_bad_request() {
+        let vault = vault().await;
+        for input in [
+            "obsidian://other?uid=01JF8Z3T9K4Q7X2V6MB1NC5RTA",
+            "obsidian://obts",
+            "obsidian://obts?uid=01JF8Z3T9K4Q7X2V6MB1NC5RTA&path=Areas%2FPlan.md",
+        ] {
+            let error = vault
+                .service
+                .resolve_file_reference(&admin(), input)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ServiceError::BadRequest(_)),
+                "{input}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reference_edit_still_requires_the_whole_file_revision() {
+        let vault = vault().await;
+        let content = note_with_uid(NOTE_UID, "# Plan\n");
+        vault.file("Areas/Project/Plan.md", &content).await;
+        let file = vault
+            .service
+            .get_vault_file(
+                &admin(),
+                &crate::model::NoteId::new("Areas/Project/Plan.md"),
+            )
+            .await
+            .unwrap();
+        let id = vault
+            .service
+            .resolve_file_id(&admin(), NOTE_UID)
+            .await
+            .unwrap();
+        assert!(matches!(
+            vault
+                .service
+                .edit_vault_file(
+                    &admin(),
+                    &id,
+                    UpdateNoteRequest {
+                        content: Some(
+                            "---\nuid: 01JF8Z3T9K4Q7X2V6MB1NC5RTA\n---\n\nEdited\n".into()
+                        ),
+                        content_patch: None,
+                        tags: None,
+                        metadata: None,
+                        expected_revision: None,
+                    },
+                )
+                .await,
+            Err(ServiceError::Write(_))
+        ));
+        let edited = vault
+            .service
+            .edit_vault_file(
+                &admin(),
+                &id,
+                UpdateNoteRequest {
+                    content: Some("---\nuid: 01JF8Z3T9K4Q7X2V6MB1NC5RTA\n---\n\nEdited\n".into()),
+                    content_patch: None,
+                    tags: None,
+                    metadata: None,
+                    expected_revision: Some(file.revision.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited.id.as_str(), "Areas/Project/Plan.md");
+        let _ = ResolvedFileReference {
+            id,
+            selection: None,
+        };
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::reference_tests::{admin, note_with_uid, png, reader, vault};
+    use super::*;
+
+    #[tokio::test]
+    async fn image_direct_read_returns_bytes_metadata_and_revision() {
+        let vault = vault().await;
+        let bytes = png(24, 16);
+        vault.image("Attachments/Diagram.png", &bytes);
+
+        let resolved = vault
+            .service
+            .resolve_file_reference(&admin(), "Attachments/Diagram.png")
+            .await
+            .unwrap();
+        let asset = vault
+            .service
+            .get_vault_asset(&admin(), &resolved)
+            .await
+            .unwrap();
+        assert_eq!(asset.mime_type, "image/png");
+        assert_eq!((asset.width, asset.height), (24, 16));
+        assert!(!asset.downscaled);
+        assert_eq!(asset.size_bytes, bytes.len());
+        assert_eq!(asset.image.bytes, bytes);
+        assert_eq!(
+            asset.revision,
+            crate::images::image_revision(&bytes),
+            "an image revision must use the image domain"
+        );
+        assert_ne!(asset.revision, crate::store::whole_file_revision("x"));
+    }
+
+    #[tokio::test]
+    async fn image_svg_and_unknown_extensions_are_not_readable() {
+        let vault = vault().await;
+        vault.image("Attachments/diagram.svg", b"<svg/>");
+        for path in ["Attachments/diagram.svg", "Attachments/missing.png"] {
+            let resolved = vault
+                .service
+                .resolve_file_reference(&admin(), path)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    vault.service.get_vault_asset(&admin(), &resolved).await,
+                    Err(ServiceError::NotFound)
+                ),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn image_include_images_returns_canvas_images_in_document_order() {
+        let vault = vault().await;
+        vault.image("Attachments/First.png", &png(8, 8));
+        vault.image("Attachments/Second.png", &png(8, 8));
+        let canvas = serde_json::json!({
+            "nodes": [
+                {"id": "n1", "type": "file", "file": "Attachments/First.png", "x": 0, "y": 0, "width": 10, "height": 10},
+                {"id": "n2", "type": "text", "text": "A", "x": 0, "y": 0, "width": 10, "height": 10},
+                {"id": "n3", "type": "file", "file": "Attachments/Second.png", "x": 0, "y": 0, "width": 10, "height": 10},
+                {"id": "n4", "type": "file", "file": "Notes/Inbox/Other.md", "x": 0, "y": 0, "width": 10, "height": 10}
+            ],
+            "edges": []
+        })
+        .to_string();
+        vault.file("Areas/Board.canvas", &canvas).await;
+
+        let resolved = vault
+            .service
+            .resolve_file_reference(&admin(), "Areas/Board.canvas")
+            .await
+            .unwrap();
+        let read = vault
+            .service
+            .read_vault_file(
+                &admin(),
+                resolved,
+                VaultFileReadOptions {
+                    include_content: false,
+                    include_images: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(read.read.content.is_some(), "canvas content stays whole");
+        let paths = read
+            .read
+            .images
+            .iter()
+            .map(|image| image.path.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            vec!["Attachments/First.png", "Attachments/Second.png"]
+        );
+        assert_eq!(read.image_blocks.len(), 2);
+        assert_eq!(read.image_blocks[0].mime_type, "image/png");
+        assert_eq!(read.read.images_denied, 0);
+        assert!(!read.read.images_truncated);
+    }
+
+    #[tokio::test]
+    async fn image_include_images_returns_note_embeds() {
+        let vault = vault().await;
+        vault.image("Attachments/Embedded.png", &png(8, 8));
+        let content = note_with_uid(
+            "01JF8Z3T9K4Q7X2V6MB1NC5RTA",
+            "# Note\n\n![[Attachments/Embedded.png]]\n\n![](Attachments/Missing.png)\n",
+        );
+        vault.file("Areas/Project/Note.md", &content).await;
+        let resolved = vault
+            .service
+            .resolve_file_reference(&admin(), "Areas/Project/Note.md")
+            .await
+            .unwrap();
+        let read = vault
+            .service
+            .read_vault_file(
+                &admin(),
+                resolved,
+                VaultFileReadOptions {
+                    include_content: false,
+                    include_images: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.read.images.len(), 1);
+        assert_eq!(read.read.images[0].path, "Attachments/Embedded.png");
+        assert_eq!(read.image_blocks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn image_node_scoped_read_returns_only_selected_node_images() {
+        let vault = vault().await;
+        vault.image("Attachments/First.png", &png(8, 8));
+        vault.image("Attachments/Second.png", &png(8, 8));
+        let canvas = serde_json::json!({
+            "nodes": [
+                {"id": "n1", "type": "file", "file": "Attachments/First.png", "x": 0, "y": 0, "width": 10, "height": 10},
+                {"id": "n2", "type": "file", "file": "Attachments/Second.png", "x": 0, "y": 0, "width": 10, "height": 10}
+            ],
+            "edges": []
+        })
+        .to_string();
+        vault.file("Areas/Board.canvas", &canvas).await;
+        let resolved = vault
+            .service
+            .resolve_file_reference(
+                &admin(),
+                "obsidian://obts?path=Areas%2FBoard.canvas&nodes=n2",
+            )
+            .await
+            .unwrap();
+        let read = vault
+            .service
+            .read_vault_file(
+                &admin(),
+                resolved,
+                VaultFileReadOptions {
+                    include_content: false,
+                    include_images: true,
+                },
+            )
+            .await
+            .unwrap();
+        let Some(crate::model::SelectionResult::Nodes { nodes, .. }) = read.read.selection else {
+            panic!("expected a node selection");
+        };
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(read.read.images.len(), 1);
+        assert_eq!(read.read.images[0].path, "Attachments/Second.png");
+        assert!(read.read.content.is_none());
+    }
+
+    #[tokio::test]
+    async fn image_cap_truncates_and_counts_the_omitted_images() {
+        let vault = vault().await;
+        for name in ["A", "B", "C"] {
+            vault.image(&format!("Attachments/{name}.png"), &png(8, 8));
+        }
+        let content = note_with_uid(
+            "01JF8Z3T9K4Q7X2V6MB1NC5RTA",
+            "# Note\n\n![[Attachments/A.png]]\n\n![[Attachments/B.png]]\n\n![[Attachments/C.png]]\n",
+        );
+        vault.file("Areas/Project/Note.md", &content).await;
+        vault
+            .store
+            .set_image_settings(crate::config::ImageConfig {
+                max_per_call: 2,
+                ..crate::config::ImageConfig::default()
+            })
+            .await;
+        let resolved = vault
+            .service
+            .resolve_file_reference(&admin(), "Areas/Project/Note.md")
+            .await
+            .unwrap();
+        let read = vault
+            .service
+            .read_vault_file(
+                &admin(),
+                resolved,
+                VaultFileReadOptions {
+                    include_content: false,
+                    include_images: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.read.images.len(), 2);
+        assert!(read.read.images_truncated);
+        assert_eq!(read.read.images_omitted, 1);
+        assert_eq!(read.image_blocks.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn image_embedded_by_an_unreadable_note_is_not_found() {
+        let vault = vault().await;
+        vault.image("Shared/Photo.png", &png(8, 8));
+        vault
+            .file(
+                "Vault/Private/Diary.md",
+                "---\ntags:\n  - personal\n---\n\n# Diary\n\n![[Shared/Photo.png]]\n",
+            )
+            .await;
+
+        let resolved = vault
+            .service
+            .resolve_file_reference(&reader(), "Shared/Photo.png")
+            .await
+            .unwrap();
+        assert!(matches!(
+            vault.service.get_vault_asset(&reader(), &resolved).await,
+            Err(ServiceError::NotFound)
+        ));
+        // The same image stays readable for a context that may read the note.
+        assert!(
+            vault
+                .service
+                .get_vault_asset(&admin(), &resolved)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn image_embedded_by_an_unreadable_canvas_is_not_found() {
+        let vault = vault().await;
+        vault.image("Shared/Diagram.png", &png(8, 8));
+        let canvas = serde_json::json!({
+            "nodes": [{"id": "n1", "type": "file", "file": "Shared/Diagram.png", "x": 0, "y": 0, "width": 10, "height": 10}],
+            "edges": [],
+            "metadata": {"frontmatter": {"tags": ["personal"]}}
+        })
+        .to_string();
+        vault.file("Vault/Board.canvas", &canvas).await;
+        let resolved = vault
+            .service
+            .resolve_file_reference(&reader(), "Shared/Diagram.png")
+            .await
+            .unwrap();
+        assert!(matches!(
+            vault.service.get_vault_asset(&reader(), &resolved).await,
+            Err(ServiceError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn image_path_policy_applies_and_denied_images_are_counted() {
+        let vault = vault().await;
+        vault.image("Vault/Private/Secret.png", &png(8, 8));
+        vault.image("Shared/Photo.png", &png(8, 8));
+        let content = note_with_uid(
+            "01JF8Z3T9K4Q7X2V6MB1NC5RTA",
+            "# Note\n\n![[Vault/Private/Secret.png]]\n\n![[Shared/Photo.png]]\n",
+        );
+        vault.file("Areas/Project/Note.md", &content).await;
+
+        let resolved = vault
+            .service
+            .resolve_file_reference(&reader(), "Vault/Private/Secret.png")
+            .await
+            .unwrap();
+        assert!(matches!(
+            vault.service.get_vault_asset(&reader(), &resolved).await,
+            Err(ServiceError::NotFound)
+        ));
+
+        let resolved = vault
+            .service
+            .resolve_file_reference(&reader(), "Areas/Project/Note.md")
+            .await
+            .unwrap();
+        let read = vault
+            .service
+            .read_vault_file(
+                &reader(),
+                resolved,
+                VaultFileReadOptions {
+                    include_content: false,
+                    include_images: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.read.images.len(), 1);
+        assert_eq!(read.read.images[0].path, "Shared/Photo.png");
+        assert_eq!(read.read.images_denied, 1);
+    }
+
+    #[tokio::test]
+    async fn image_reads_are_disabled_when_the_feature_is_off() {
+        let vault = vault().await;
+        vault.image("Attachments/Diagram.png", &png(8, 8));
+        vault
+            .store
+            .set_image_settings(crate::config::ImageConfig {
+                enabled: false,
+                ..crate::config::ImageConfig::default()
+            })
+            .await;
+        let resolved = vault
+            .service
+            .resolve_file_reference(&admin(), "Attachments/Diagram.png")
+            .await
+            .unwrap();
+        assert!(matches!(
+            vault.service.get_vault_asset(&admin(), &resolved).await,
+            Err(ServiceError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn image_large_attachment_is_downscaled_in_the_response() {
+        let vault = vault().await;
+        vault.image("Attachments/Large.png", &png(1200, 600));
+        vault
+            .store
+            .set_image_settings(crate::config::ImageConfig {
+                max_long_side: 300,
+                ..crate::config::ImageConfig::default()
+            })
+            .await;
+        let resolved = vault
+            .service
+            .resolve_file_reference(&admin(), "Attachments/Large.png")
+            .await
+            .unwrap();
+        let asset = vault
+            .service
+            .get_vault_asset(&admin(), &resolved)
+            .await
+            .unwrap();
+        assert!(asset.downscaled);
+        assert_eq!((asset.width, asset.height), (300, 150));
+        assert_eq!((asset.original_width, asset.original_height), (1200, 600));
+        assert!(asset.size_bytes < asset.original_size_bytes);
+        assert_eq!(asset.summary().width, 300);
     }
 }

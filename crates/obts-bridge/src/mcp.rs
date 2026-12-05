@@ -10,6 +10,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine;
 use core::convert::Infallible;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -26,12 +27,11 @@ use crate::authorization::{AccessMatcher, AccessPolicy, AccessRule, AuthContext,
 use crate::base_query::QueryBaseRequest;
 use crate::config::McpTokenConfig;
 use crate::error_metadata::{ErrorCategory, ErrorMetadata, service_error_metadata};
-use crate::model::NoteId;
 use crate::new_note::{NewNoteRequest, UpdateNoteRequest, WriteError};
 use crate::runtime_config::{AuthConfigSnapshot, RuntimeAuthConfig};
 use crate::service::{
-    CreateVaultFolderRequest, MoveVaultFileRequest, MoveVaultFolderRequest, RenameVaultFileRequest,
-    RenameVaultFolderRequest, ServiceError, VaultBridgeService,
+    CreateVaultFolderRequest, ImageContentBlock, MoveVaultFileRequest, MoveVaultFolderRequest,
+    RenameVaultFileRequest, RenameVaultFolderRequest, ServiceError, VaultBridgeService,
 };
 use crate::store::{
     MAX_GRAPH_TRAVERSAL_DEPTH, MAX_NOTE_LIST_LIMIT, NeighborDirection, NoteTimeFilter,
@@ -765,9 +765,14 @@ async fn read_resource_contents(
                 ));
             }
 
+            let resolved = state
+                .service
+                .resolve_file_id(auth, file_id)
+                .await
+                .map_err(|error| service_error_metadata(&error, Some("resources/read")))?;
             let response = state
                 .service
-                .get_vault_file(auth, &NoteId::new(file_id))
+                .get_vault_file(auth, &resolved)
                 .await
                 .map_err(|error| service_error_metadata(&error, Some("resources/read")))?;
             let response = serde_json::to_value(response).map_err(|error| {
@@ -1017,13 +1022,73 @@ async fn execute_tool_call(
             to_tool_value(state.service.operational_status().await)
         }
         "get_vault_file" => {
-            let id = required_string(arguments, "id")?;
-            let file = state
+            let request = deserialize_arguments::<GetVaultFileArguments>(tool_name, arguments)?;
+            let resolved = state
                 .service
-                .get_vault_file(auth, &NoteId::new(id))
+                .resolve_file_reference(auth, &request.id)
                 .await
                 .map_err(McpError::Service)?;
-            ToolValue::file(file)
+            if crate::images::is_image_path(resolved.id.as_str()) {
+                if request.include_images || request.include_content {
+                    return Err(McpError::InvalidArguments {
+                        tool: tool_name.to_string(),
+                        message:
+                            "include_images and include_content do not apply to an image attachment"
+                                .to_string(),
+                    });
+                }
+                let asset = state
+                    .service
+                    .get_vault_asset(auth, &resolved)
+                    .await
+                    .map_err(McpError::Service)?;
+                let summary = asset.summary();
+                let value = json!({
+                    "id": asset.path,
+                    "path": asset.path,
+                    "file_type": "image",
+                    "mime_type": asset.mime_type,
+                    "revision": asset.revision,
+                    "size_bytes": asset.size_bytes,
+                    "original_size_bytes": asset.original_size_bytes,
+                    "width": asset.width,
+                    "height": asset.height,
+                    "original_width": asset.original_width,
+                    "original_height": asset.original_height,
+                    "downscaled": asset.downscaled,
+                    "byte_cap_exceeded": asset.byte_cap_exceeded,
+                    "animated_truncated": asset.animated_truncated,
+                    "created_at": asset.created_at,
+                    "updated_at": asset.updated_at,
+                    "image": summary,
+                });
+                Ok(ToolValue {
+                    value,
+                    lease: asset.lease(),
+                    images: vec![ImageContentBlock {
+                        mime_type: asset.image.mime_type.clone(),
+                        data: asset.image.bytes.clone(),
+                    }],
+                })
+            } else {
+                let read = state
+                    .service
+                    .read_vault_file(
+                        auth,
+                        resolved,
+                        crate::service::VaultFileReadOptions {
+                            include_content: request.include_content,
+                            include_images: request.include_images,
+                        },
+                    )
+                    .await
+                    .map_err(McpError::Service)?;
+                let lease = read.lease();
+                let mut response = to_tool_value(read.read)?;
+                response.lease = lease;
+                response.images = read.image_blocks;
+                Ok(response)
+            }
         }
         "query_notes" => {
             let request = deserialize_arguments::<QueryNotesRequest>(tool_name, arguments)?;
@@ -1060,6 +1125,11 @@ async fn execute_tool_call(
         }
         "get_neighbors" => {
             let id = required_string(arguments, "id")?;
+            let note_id = state
+                .service
+                .resolve_file_id(auth, &id)
+                .await
+                .map_err(McpError::Service)?;
             let depth = optional_usize(arguments, "depth")?;
             validate_optional_usize_range(tool_name, "depth", depth, 1, MAX_GRAPH_TRAVERSAL_DEPTH)?;
             let depth = depth.unwrap_or(1);
@@ -1076,7 +1146,7 @@ async fn execute_tool_call(
                 .unwrap_or_default();
             let response = state
                 .service
-                .neighbors(auth, &NoteId::new(id), depth, direction)
+                .neighbors(auth, &note_id, depth, direction)
                 .await
                 .map_err(McpError::Service)?;
             to_tool_value(response)
@@ -1101,7 +1171,12 @@ async fn execute_tool_call(
             to_tool_value(response)
         }
         "edit_vault_file" => {
-            let note_id = required_string(arguments, "id")?;
+            let id = required_string(arguments, "id")?;
+            let note_id = state
+                .service
+                .resolve_file_id(auth, &id)
+                .await
+                .map_err(McpError::Service)?;
             let mut update_body = arguments.clone();
             if let Some(map) = update_body.as_object_mut() {
                 map.remove("id");
@@ -1109,7 +1184,7 @@ async fn execute_tool_call(
             let request = deserialize_arguments::<UpdateNoteRequest>(tool_name, &update_body)?;
             let response = state
                 .service
-                .edit_vault_file(auth, &NoteId::new(note_id), request)
+                .edit_vault_file(auth, &note_id, request)
                 .await
                 .map_err(McpError::Service)?;
             to_tool_value(response)
@@ -1214,18 +1289,23 @@ where
     })
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetVaultFileArguments {
+    id: String,
+    #[serde(default)]
+    include_images: bool,
+    #[serde(default)]
+    include_content: bool,
+}
+
 struct ToolValue {
     value: Value,
     lease: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    images: Vec<ImageContentBlock>,
 }
 
 impl ToolValue {
-    fn file(file: crate::model::VaultFile) -> Result<Self, McpError> {
-        let lease = file._body_lease.clone();
-        let mut response = to_tool_value(file)?;
-        response.lease = lease;
-        Ok(response)
-    }
     fn notes(notes: crate::store::RecentNotesResponse) -> Result<Self, McpError> {
         let lease = notes._body_lease.clone();
         let mut response = to_tool_value(notes)?;
@@ -1239,9 +1319,23 @@ impl ToolValue {
         arguments: &Value,
         freshness: &'static str,
     ) -> Result<Response, McpError> {
-        let Self { value, lease } = self;
+        let Self {
+            value,
+            lease,
+            images,
+        } = self;
         let (value, report) = sanitize_tool_response(tool, arguments, value)?;
-        let mut response = tool_success_response(id, value, report, freshness);
+        let blocks = images
+            .into_iter()
+            .map(|image| {
+                json!({
+                    "type": "image",
+                    "data": base64::engine::general_purpose::STANDARD.encode(&image.data),
+                    "mimeType": image.mime_type,
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut response = tool_success_response(id, value, report, freshness, blocks);
         if let Some(lease) = lease {
             response.extensions_mut().insert(lease);
         }
@@ -1254,7 +1348,11 @@ where
     T: Serialize,
 {
     serde_json::to_value(value)
-        .map(|value| ToolValue { value, lease: None })
+        .map(|value| ToolValue {
+            value,
+            lease: None,
+            images: Vec::new(),
+        })
         .map_err(McpError::Serialization)
 }
 
@@ -1342,16 +1440,19 @@ fn tool_success_response(
     response: Value,
     sanitization_report: Option<SanitizationReport>,
     freshness: &'static str,
+    images: Vec<Value>,
 ) -> Response {
     let pretty = serde_json::to_string_pretty(&response).unwrap_or_else(|_| "{}".to_string());
+    let mut content = vec![json!({
+        "type": "text",
+        "text": pretty
+    })];
+    // Image blocks follow the text block: clients that only read text see the
+    // metadata JSON, vision-capable clients get the bytes after it.
+    content.extend(images);
 
     let mut payload = json!({
-        "content": [
-            {
-                "type": "text",
-                "text": pretty
-            }
-        ],
+        "content": content,
         "structuredContent": response,
         "isError": false,
         "_meta": {"sync_status": freshness}
@@ -2020,6 +2121,7 @@ impl IntoResponse for McpError {
             | McpError::InvalidArguments { .. }
             | McpError::UnknownTool(_) => StatusCode::BAD_REQUEST,
             McpError::Service(ServiceError::NotFound) => StatusCode::NOT_FOUND,
+            McpError::Service(ServiceError::AmbiguousReference { .. }) => StatusCode::CONFLICT,
             McpError::Service(ServiceError::Forbidden) => StatusCode::FORBIDDEN,
             McpError::Service(ServiceError::HeadlessNotPaired | ServiceError::IndexCatchingUp) => {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -2826,9 +2928,10 @@ mod body_ownership_tests {
     async fn leased_file(slots: &Arc<tokio::sync::Semaphore>) -> crate::model::VaultFile {
         crate::model::VaultFile {
             _body_lease: Some(Arc::new(slots.clone().acquire_owned().await.unwrap())),
-            id: NoteId::new("Lease.md"),
+            id: crate::model::NoteId::new("Lease.md"),
             revision: "v1:sha256:test".into(),
             path: "Lease.md".into(),
+            uid: None,
             file_type: crate::new_note::NewNoteFileType::Md,
             content: "# leased body".into(),
             content_sha256: "synthetic".into(),
@@ -2837,11 +2940,19 @@ mod body_ownership_tests {
             updated_at: chrono::Utc::now(),
         }
     }
+    /// The tool value a `get_vault_file` read produces, so this test covers the
+    /// same conversion the tool dispatch uses.
+    fn owned_read(file: crate::model::VaultFile) -> ToolValue {
+        let read = crate::model::VaultFileRead::from_file(file);
+        let lease = read._body_lease.clone();
+        let mut response = to_tool_value(read).unwrap();
+        response.lease = lease;
+        response
+    }
     #[tokio::test]
     async fn mcp_file_lease_survives_conversion_sanitization_and_final_response() {
         let slots = Arc::new(tokio::sync::Semaphore::new(1));
-        let file = leased_file(&slots).await;
-        let response = ToolValue::file(file).unwrap();
+        let response = owned_read(leased_file(&slots).await);
         assert_eq!(slots.available_permits(), 0);
         assert!(response.value.get("_body_lease").is_none());
         let response = response
@@ -2850,17 +2961,58 @@ mod body_ownership_tests {
         assert_eq!(slots.available_permits(), 0);
         drop(response);
         assert_eq!(slots.available_permits(), 1);
-        let response = ToolValue::file(leased_file(&slots).await).unwrap();
+        let response = owned_read(leased_file(&slots).await);
         assert!(
             response
                 .finish(None, "get_vault_file", &json!({"raw":"invalid"}), "current")
                 .is_err()
         );
         assert_eq!(slots.available_permits(), 1);
-        let response = ToolValue::file(leased_file(&slots).await).unwrap();
+        let response = owned_read(leased_file(&slots).await);
         drop(response);
         assert_eq!(slots.available_permits(), 1);
     }
+    #[tokio::test]
+    async fn mcp_image_blocks_follow_the_text_block_and_stay_out_of_structured_content() {
+        use http_body_util::BodyExt;
+        let response = ToolValue {
+            value: json!({
+                "id": "Attachments/Diagram.png",
+                "file_type": "image",
+                "mime_type": "image/png",
+                "size_bytes": 3
+            }),
+            lease: None,
+            images: vec![ImageContentBlock {
+                mime_type: "image/png".to_string(),
+                data: vec![1, 2, 3],
+            }],
+        }
+        .finish(
+            None,
+            "get_vault_file",
+            &json!({"id": "Attachments/Diagram.png"}),
+            "current",
+        )
+        .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        let content = payload["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert!(content[0]["text"].as_str().unwrap().contains("image/png"));
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/png");
+        assert_eq!(content[1]["data"], "AQID");
+        assert_eq!(payload["result"]["structuredContent"]["file_type"], "image");
+        assert!(
+            payload["result"]["structuredContent"]
+                .get("content")
+                .is_none(),
+            "structured content carries metadata, never base64"
+        );
+    }
+
     #[tokio::test]
     async fn mcp_query_notes_operation_lease_survives_json_conversion() {
         let slots = Arc::new(tokio::sync::Semaphore::new(1));

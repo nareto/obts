@@ -121,6 +121,14 @@ audit:
   enabled: true
   retention_days: 90
 
+images:
+  enabled: true
+  max_long_side: 1568
+  max_bytes: 1572864
+  max_source_bytes: 33554432
+  max_per_call: 12
+  types: [png, jpg, jpeg, gif, webp]
+
 writes:
   # Maximum number of items one apply_vault_changes call may carry.
   max_batch_items: 200

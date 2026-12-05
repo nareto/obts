@@ -2,6 +2,7 @@
 
 pub mod api;
 mod api_docs;
+pub mod assets;
 pub mod authorization;
 pub mod base_query;
 pub mod batch;
@@ -15,6 +16,7 @@ mod error_metadata;
 pub mod filesystem;
 pub mod graph;
 pub mod headless;
+pub mod images;
 pub mod links;
 pub mod livesync;
 pub mod markdown;
@@ -22,6 +24,7 @@ pub mod mcp;
 pub mod model;
 pub mod new_note;
 pub mod persistence;
+pub mod reference;
 pub mod relocation;
 pub mod root_ignore;
 pub mod runtime_config;

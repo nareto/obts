@@ -330,12 +330,15 @@ impl NewNoteRequest {
             .transpose()
     }
 
-    /// Records creation metadata (timestamp, policy-added tags, owner) in the
-    /// new file: Markdown frontmatter or canvas `metadata.frontmatter`. Bases
-    /// files carry no policy metadata.
+    /// Records creation metadata (timestamp, stable uid, policy-added tags,
+    /// owner) in the new file: Markdown frontmatter or canvas
+    /// `metadata.frontmatter`. A caller-supplied uid is kept, because a
+    /// template may carry one. Bases files carry neither uid nor policy
+    /// metadata.
     pub fn apply_create_metadata(
         &mut self,
         created_at: DateTime<Utc>,
+        uid: &str,
         add_tags: &[String],
         owner_principal: Option<&str>,
     ) -> Result<(), WriteError> {
@@ -346,6 +349,7 @@ impl NewNoteRequest {
                 self.content = crate::canvas::apply_canvas_create_metadata(
                     &self.content,
                     frontmatter_timestamp(created_at),
+                    uid,
                     add_tags,
                     owner_principal,
                 )
@@ -371,6 +375,13 @@ impl NewNoteRequest {
             "created".to_string(),
             Value::String(frontmatter_timestamp(created_at)),
         );
+        let has_uid = map
+            .get("uid")
+            .and_then(Value::as_str)
+            .is_some_and(|existing| !existing.trim().is_empty());
+        if !has_uid {
+            map.insert("uid".to_string(), Value::String(uid.to_string()));
+        }
 
         if !add_tags.is_empty() {
             add_tags_to_frontmatter(&mut frontmatter, add_tags);
@@ -898,7 +909,8 @@ mod tests {
         for now in timestamp_fixtures() {
             let mut note = request("Test");
             note.content = "---\ncreated: old\ncustom: retained\n---\n\nBody".to_string();
-            note.apply_create_metadata(now, &[], None).unwrap();
+            note.apply_create_metadata(now, "01JF8Z3T9K4Q7X2V6MB1NC5RTA", &[], None)
+                .unwrap();
 
             let (frontmatter, body) = parse_frontmatter(&note.content);
             assert_eq!(

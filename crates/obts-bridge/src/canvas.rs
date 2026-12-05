@@ -140,6 +140,21 @@ pub fn canvas_policy_metadata(content: &str) -> CanvasPolicyMetadata {
         .unwrap_or_default()
 }
 
+/// The canvas's stable `uid`, stored where the rest of its frontmatter lives:
+/// `metadata.frontmatter.uid`. Read leniently so a structurally imperfect but
+/// parseable canvas still reports the uid it carries.
+pub fn canvas_uid(content: &str) -> Option<String> {
+    let document: Value = serde_json::from_str(content).ok()?;
+    document
+        .get(METADATA_KEY)?
+        .get(FRONTMATTER_KEY)?
+        .get("uid")?
+        .as_str()
+        .map(str::trim)
+        .filter(|uid| !uid.is_empty())
+        .map(str::to_string)
+}
+
 fn policy_metadata_of(document: &Value) -> CanvasPolicyMetadata {
     let Some(frontmatter) = document
         .get(METADATA_KEY)
@@ -157,21 +172,29 @@ fn policy_metadata_of(document: &Value) -> CanvasPolicyMetadata {
 }
 
 /// Validates new canvas content and records creation metadata in
-/// `metadata.frontmatter`: the creation timestamp, policy-added tags and the
-/// owning principal. The document is re-serialized in Obsidian's canvas layout
-/// with object keys sorted.
+/// `metadata.frontmatter`: the creation timestamp, the stable uid, policy-added
+/// tags and the owning principal. A caller-supplied uid is kept. The document
+/// is re-serialized in Obsidian's canvas layout with object keys sorted.
 pub fn apply_canvas_create_metadata(
     content: &str,
     created: String,
+    uid: &str,
     add_tags: &[String],
     owner_principal: Option<&str>,
 ) -> Result<String, String> {
     let mut document = parse_valid_canvas(content)?;
     let frontmatter = frontmatter_mut(&mut document);
-    frontmatter
+    let frontmatter_object = frontmatter
         .as_object_mut()
-        .expect("canvas frontmatter is an object")
-        .insert("created".to_string(), Value::String(created));
+        .expect("canvas frontmatter is an object");
+    frontmatter_object.insert("created".to_string(), Value::String(created));
+    let has_uid = frontmatter_object
+        .get("uid")
+        .and_then(Value::as_str)
+        .is_some_and(|existing| !existing.trim().is_empty());
+    if !has_uid {
+        frontmatter_object.insert("uid".to_string(), Value::String(uid.to_string()));
+    }
     if !add_tags.is_empty() {
         let mut tags = extract_frontmatter_tags(frontmatter);
         for tag in add_tags {
@@ -486,6 +509,7 @@ mod tests {
         let created = apply_canvas_create_metadata(
             &content,
             "2026-01-02T03:04:05+00:00".to_string(),
+            "01JF8Z3T9K4Q7X2V6MB1NC5RTA",
             &["ai-created".to_string()],
             Some("mcp_token:example_agent"),
         )
@@ -503,11 +527,49 @@ mod tests {
             json!("2026-01-02T03:04:05+00:00")
         );
         assert_eq!(
+            document["metadata"]["frontmatter"]["uid"],
+            json!("01JF8Z3T9K4Q7X2V6MB1NC5RTA")
+        );
+        assert_eq!(
+            canvas_uid(&created).as_deref(),
+            Some("01JF8Z3T9K4Q7X2V6MB1NC5RTA")
+        );
+        assert_eq!(
             canvas_policy_metadata(&created),
             CanvasPolicyMetadata {
                 tags: vec!["ai-created".to_string(), "map".to_string()],
                 owner: Some("mcp_token:example_agent".to_string()),
             }
+        );
+    }
+
+    #[test]
+    fn create_metadata_keeps_a_caller_supplied_uid() {
+        let content = canvas(json!({
+            "metadata": {"frontmatter": {"uid": "01JF8Z3T9K4Q7X2V6MB1NC5RTA"}}
+        }));
+        let created = apply_canvas_create_metadata(
+            &content,
+            "2026-01-02T03:04:05+00:00".to_string(),
+            "01K000000000000000000000AA",
+            &[],
+            None,
+        )
+        .expect("valid canvas");
+        assert_eq!(
+            canvas_uid(&created).as_deref(),
+            Some("01JF8Z3T9K4Q7X2V6MB1NC5RTA")
+        );
+        assert!(!created.contains("01K000000000000000000000AA"));
+    }
+
+    #[test]
+    fn uid_of_content_without_frontmatter_or_with_an_empty_uid_is_absent() {
+        assert_eq!(canvas_uid(&canvas(json!({}))), None);
+        assert_eq!(canvas_uid("not json"), None);
+        assert_eq!(
+            canvas_uid(&canvas(json!({"metadata": {"frontmatter": {"uid": "  "}}}))),
+            None
         );
     }
 

@@ -15,6 +15,17 @@ use serde_json::Value;
 static WIKILINK_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]").expect("valid wikilink regex"));
 
+/// `![[target]]` or `![[target|alias]]`, capturing the target before any
+/// alias, heading or block reference.
+static WIKI_EMBED_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"!\[\[([^\]|#\n]+)").expect("valid wikilink embed regex"));
+
+/// `![](target)` or `![alt](target "title")`, capturing the destination with
+/// its optional `<...>` form.
+static MARKDOWN_EMBED_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"!\[[^\]\n]*\]\(\s*(<[^>\n]+>|[^)\s]+)").expect("valid markdown embed regex")
+});
+
 static TAG_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?m)(?:^|\s)#([A-Za-z0-9_\-/]+)").expect("valid tag regex"));
 static FRONTMATTER_RE: Lazy<Regex> = Lazy::new(|| {
@@ -134,6 +145,83 @@ pub fn extract_wikilinks(content: &str, context_window: usize) -> Vec<ExtractedL
             })
         })
         .collect()
+}
+
+/// Image attachment targets a Markdown body displays, in document order and
+/// without duplicates: `![[image.png]]`, `![alt](image.png)` and an image
+/// wikilink such as `[[image.png]]` (Obsidian renders a link to a media file
+/// as the media itself). Targets inside code are ignored, targets that name
+/// another note or a remote resource are skipped, and every target keeps the
+/// spelling the note used so the caller can resolve it Obsidian-style.
+pub fn extract_image_embeds(content: &str) -> Vec<String> {
+    let code_ranges = find_code_ranges(content);
+    let mut matches: Vec<(usize, String)> = Vec::new();
+    let mut consider = |full: regex::Match<'_>, target: regex::Match<'_>| {
+        if code_ranges
+            .iter()
+            .any(|range| range.contains(&full.start()))
+        {
+            return;
+        }
+        if let Some(target) = keep_embed_target(target.as_str()) {
+            matches.push((full.start(), target));
+        }
+    };
+
+    for captures in WIKI_EMBED_RE.captures_iter(content) {
+        if let (Some(full), Some(target)) = (captures.get(0), captures.get(1)) {
+            consider(full, target);
+        }
+    }
+    for captures in MARKDOWN_EMBED_RE.captures_iter(content) {
+        if let (Some(full), Some(target)) = (captures.get(0), captures.get(1)) {
+            consider(full, target);
+        }
+    }
+    for captures in WIKILINK_RE.captures_iter(content) {
+        let (Some(full), Some(target)) = (captures.get(0), captures.get(1)) else {
+            continue;
+        };
+        if full.as_str().starts_with('!') || !crate::images::is_image_path(target.as_str().trim()) {
+            continue;
+        }
+        consider(full, target);
+    }
+
+    matches.sort_by_key(|(offset, _)| *offset);
+    let mut targets: Vec<String> = Vec::new();
+    for (_, target) in matches {
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    targets
+}
+
+/// Keeps a target that may name an image attachment. A target with a known
+/// text extension names a note, and a URL or data URI is not a vault file.
+fn keep_embed_target(raw: &str) -> Option<String> {
+    let mut target = raw.trim();
+    if let Some(stripped) = target
+        .strip_prefix('<')
+        .and_then(|inner| inner.strip_suffix('>'))
+    {
+        target = stripped.trim();
+    }
+    if target.is_empty()
+        || target.contains("://")
+        || target.starts_with("data:")
+        || target.starts_with('#')
+    {
+        return None;
+    }
+    if let Some((_, extension)) = target.rsplit_once('.')
+        && crate::new_note::NewNoteFileType::from_path(target)
+            .is_some_and(|file_type| extension.eq_ignore_ascii_case(file_type.extension()))
+    {
+        return None;
+    }
+    Some(target.to_string())
 }
 
 pub fn extract_context_window(content: &str, start: usize, end: usize, window: usize) -> String {
@@ -857,7 +945,8 @@ pub fn breadcrumb_prefix(note_path: &str, note_title: &str, heading_path: &[Head
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_frontmatter_tags, only_tags_changed, parse_frontmatter, set_frontmatter_tags,
+        extract_frontmatter_tags, extract_image_embeds, only_tags_changed, parse_frontmatter,
+        set_frontmatter_tags,
     };
 
     #[test]
@@ -923,5 +1012,61 @@ mod tests {
         assert!(only_tags_changed(before, tags_only));
         assert!(!only_tags_changed(before, timestamp_moved));
         assert!(!only_tags_changed(before, body_changed));
+    }
+
+    #[test]
+    fn embeds_wikilinks_and_markdown_images_are_collected_in_document_order() {
+        let body = concat!(
+            "![Alt text](Attachments/Diagram.png)\n\n",
+            "![[Attachments/Plan.jpg|thumb]]\n\n",
+            "[[Attachments/Photo.webp]]\n\n",
+            "![[Notes/Inbox/Other.md]]\n\n",
+            "[a normal link](Attachments/Ignored.png)\n\n",
+            "![remote](https://example.com/x.png)\n",
+        );
+        assert_eq!(
+            extract_image_embeds(body),
+            vec![
+                "Attachments/Diagram.png".to_string(),
+                "Attachments/Plan.jpg".to_string(),
+                "Attachments/Photo.webp".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn code_fences_and_duplicates_are_not_collected_twice() {
+        let body = concat!(
+            "```\n![fenced](Attachments/Fenced.png)\n![[Attachments/Fenced.png]]\n```\n\n",
+            "`![inline](Attachments/Inline.png)`\n\n",
+            "![[Attachments/Once.png]]\n\n![again](Attachments/Once.png)\n",
+        );
+        assert_eq!(
+            extract_image_embeds(body),
+            vec!["Attachments/Once.png".to_string()]
+        );
+    }
+
+    #[test]
+    fn titles_angles_and_block_references_are_stripped_to_the_target() {
+        let body = concat!(
+            "![a](<Attachments/Spaced name.png> \"A title\")\n\n",
+            "![[Attachments/Headed.png#Section]]\n\n",
+            "![](Attachments/Bare.png)\n",
+        );
+        assert_eq!(
+            extract_image_embeds(body),
+            vec![
+                "Attachments/Spaced name.png".to_string(),
+                "Attachments/Headed.png".to_string(),
+                "Attachments/Bare.png".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_body_without_embeds_collects_nothing() {
+        assert!(extract_image_embeds("").is_empty());
+        assert!(extract_image_embeds("# Notes\n\n[[Notes/Other]]\n").is_empty());
     }
 }

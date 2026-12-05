@@ -162,11 +162,21 @@ impl VaultStore {
             if self.forced_projection_failure.read().await.is_some() { return Err(sqlx::Error::Protocol("injected projection failure".into())); }
             let policy = (write.note.is_none()).then(|| raw_file_policy_note(&write.path, &write.content, write.created_at, write.updated_at));
             let (policy_tags, policy_owner) = policy.map(|policy| (policy.tags, policy.owner)).unwrap_or_default();
-            writer.row("INSERT INTO vault_files(path,content,couchdb_rev,created_at,updated_at,indexed_at,projection_complete,projected_row_count,policy_tags,policy_owner) VALUES($1,'',$2,$3,$4,$4,FALSE,0,$5,$6) ON CONFLICT(path) DO UPDATE SET content='',couchdb_rev=$2,created_at=$3,updated_at=$4,indexed_at=$4,projection_complete=FALSE,projected_row_count=0,policy_tags=$5,policy_owner=$6",
-                Parameters::default().bind(&write.path)?.bind(&revision)?.bind(write.created_at)?.bind(write.updated_at)?.bind(policy_tags)?.bind(policy_owner)?).await?;
+            // Non-Markdown files keep their uid in this column because their body is not
+            // retained; Markdown uid stays in the notes frontmatter.
+            let uid = (write.note.is_none()).then(|| uid_from_content(&write.path, &write.content)).flatten();
+            let attachment_targets = crate::assets::attachment_index_targets(&write.path, &write.content);
+            writer.row("INSERT INTO vault_files(path,content,couchdb_rev,created_at,updated_at,indexed_at,projection_complete,projected_row_count,policy_tags,policy_owner,uid) VALUES($1,'',$2,$3,$4,$4,FALSE,0,$5,$6,$7) ON CONFLICT(path) DO UPDATE SET content='',couchdb_rev=$2,created_at=$3,updated_at=$4,indexed_at=$4,projection_complete=FALSE,projected_row_count=0,policy_tags=$5,policy_owner=$6,uid=$7",
+                Parameters::default().bind(&write.path)?.bind(&revision)?.bind(write.created_at)?.bind(write.updated_at)?.bind(policy_tags)?.bind(policy_owner)?.bind(uid)?).await?;
             writer.flush().await?;
             // Invalidating the file commits before any independently committed derived rows.
             let mut expected = 1i64;
+            writer.row("DELETE FROM note_attachments WHERE source_id=$1", Parameters::default().bind(&write.path)?).await?;
+            for target in &attachment_targets {
+                writer.row("INSERT INTO note_attachments(source_id,target) VALUES($1,$2) ON CONFLICT(source_id,target) DO NOTHING",
+                    Parameters::default().bind(&write.path)?.bind(target)?).await?;
+            }
+            expected += attachment_targets.len() as i64;
             if let Some(mut input) = write.note.take() {
                 input.couchdb_rev = revision.clone();
                 let prepared = prepare_note_upsert(input, write.updated_at);
@@ -222,7 +232,7 @@ impl VaultStore {
                 expected += 2 + tags.len() as i64 + targets.len() as i64 + block_count as i64;
             }
             writer.flush().await?;
-            let affected = writer.row("UPDATE vault_files SET projection_complete=TRUE,projected_row_count=$3 WHERE path=$1 AND couchdb_rev=$2 AND $3=1+(SELECT count(*)*2 FROM notes WHERE id=$1 AND couchdb_rev=$2 AND lexical_title IS NOT NULL AND lexical_plaintext IS NOT NULL)+(SELECT count(*) FROM tags WHERE note_id=$1)+(SELECT count(*) FROM links WHERE source_id=$1)+(SELECT count(*) FROM blocks WHERE note_id=$1)",
+            let affected = writer.row("UPDATE vault_files SET projection_complete=TRUE,projected_row_count=$3 WHERE path=$1 AND couchdb_rev=$2 AND $3=1+(SELECT count(*)*2 FROM notes WHERE id=$1 AND couchdb_rev=$2 AND lexical_title IS NOT NULL AND lexical_plaintext IS NOT NULL)+(SELECT count(*) FROM tags WHERE note_id=$1)+(SELECT count(*) FROM links WHERE source_id=$1)+(SELECT count(*) FROM blocks WHERE note_id=$1)+(SELECT count(*) FROM note_attachments WHERE source_id=$1)",
                 Parameters::default().bind(&write.path)?.bind(&revision)?.bind(expected)?).await?;
             if affected != 1 { return Err(sqlx::Error::Protocol("incomplete projection row manifest".into())); }
             writer.flush().await?;

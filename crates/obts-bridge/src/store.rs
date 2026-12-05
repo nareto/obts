@@ -471,6 +471,10 @@ pub struct NewNoteResponse {
     pub id: NoteId,
     pub title: String,
     pub title_truncated: bool,
+    /// Stable uid of the created file, when the format carries one. A
+    /// caller-supplied uid is kept; a Bases file has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub revision: String,
     pub status: &'static str,
     pub file_type: NewNoteFileType,
@@ -716,6 +720,7 @@ struct StoreSettings {
     block_chunk_overlap_sentences: usize,
     block_embedding_enabled: bool,
     max_embedding_failures: usize,
+    images: crate::config::ImageConfig,
 }
 
 impl StoreSettings {
@@ -740,6 +745,7 @@ impl StoreSettings {
             block_chunk_overlap_sentences: 1,
             block_embedding_enabled: true,
             max_embedding_failures: 3,
+            images: crate::config::ImageConfig::default(),
         }
     }
 }
@@ -1316,6 +1322,15 @@ impl VaultStore {
         guard.block_chunk_bytes = config.block_chunk_bytes();
         guard.block_chunk_overlap_sentences = config.block_chunk_overlap_sentences;
         guard.block_embedding_enabled = config.block_embedding_enabled;
+    }
+
+    pub async fn set_image_settings(&self, images: crate::config::ImageConfig) {
+        self.settings.write().await.images = images;
+    }
+
+    /// Bounds for image attachment reads and responses.
+    pub async fn image_settings(&self) -> crate::config::ImageConfig {
+        self.settings.read().await.images.clone()
     }
 
     pub async fn set_new_note_path_settings(&self, settings: NewNotePathSettings) {
@@ -2594,6 +2609,110 @@ impl VaultStore {
         note_readable_for_policy_from_inner(&guard, &config, auth, note_id, Utc::now())
     }
 
+    /// Whether an image attachment may be read by this context. Images have no
+    /// frontmatter or tags, so a `tags_all` read rule never matches one while a
+    /// path rule does.
+    pub async fn asset_readable_for_policy(
+        &self,
+        auth: &AuthContext,
+        path: &str,
+        created_at: Option<DateTime<Utc>>,
+        updated_at: DateTime<Utc>,
+    ) -> bool {
+        let config = self.authorization_config().await;
+        policy_allows(
+            &config,
+            auth,
+            "read",
+            &asset_policy_note(path, created_at, updated_at),
+            Utc::now(),
+        )
+    }
+
+    /// Readable files that carry `uid`, for reference resolution.
+    ///
+    /// Markdown uids live in `frontmatter`; canvas uids live in
+    /// `metadata.frontmatter`, so they are read from the retained content.
+    /// Duplicate uids are all returned: the caller reports the ambiguity.
+    pub async fn uid_targets_for_policy(&self, auth: &AuthContext, uid: &str) -> Vec<NoteId> {
+        if self.uses_sql_backend() {
+            return self.sql_uid_targets_for_policy(auth, uid).await;
+        }
+        self.prepare_cached_read("uid reference lookup").await;
+        let guard = self.inner.read().await;
+        let config = self.authorization_config().await;
+        let now = Utc::now();
+        let uid = uid.trim();
+        let mut targets = guard
+            .notes
+            .values()
+            .filter(|note| {
+                note.frontmatter
+                    .get("uid")
+                    .and_then(Value::as_str)
+                    .is_some_and(|candidate| candidate.trim() == uid)
+            })
+            .filter(|note| {
+                note_readable_for_policy_from_inner(&guard, &config, auth, &note.id, now)
+            })
+            .map(|note| note.id.clone())
+            .collect::<Vec<_>>();
+        targets.extend(
+            guard
+                .vault_files
+                .iter()
+                .filter(|(_, file)| {
+                    crate::canvas::canvas_uid(&file.content).as_deref() == Some(uid)
+                })
+                .filter(|(path, _)| {
+                    vault_file_readable_for_policy_from_inner(&guard, &config, auth, path, now)
+                })
+                .map(|(path, _)| NoteId::new(path.clone())),
+        );
+        targets.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        targets.dedup();
+        targets
+    }
+
+    /// Whether any file this context cannot read embeds or links `path`.
+    ///
+    /// An image is unreadable when a note or canvas the caller cannot read
+    /// references it, even if the image's own path is allowed: attachments
+    /// often live in a shared folder. Candidate comparison is deliberately
+    /// over-approximate (full path, parent path and bare file name, all
+    /// case-insensitive) because a bare-name embed target may name several
+    /// files, so this can only deny more, never less.
+    pub async fn asset_embedders_denied(&self, auth: &AuthContext, path: &str) -> bool {
+        let candidates = asset_target_candidates(path);
+        if self.uses_sql_backend() {
+            return self.sql_asset_embedders_denied(auth, &candidates).await;
+        }
+        self.prepare_cached_read("asset embedder lookup").await;
+        let guard = self.inner.read().await;
+        let config = self.authorization_config().await;
+        let now = Utc::now();
+        for note in guard.notes.values() {
+            if !embeds_candidate(note.id.as_str(), &note.content, &candidates) {
+                continue;
+            }
+            if !note_readable_for_policy_from_inner(&guard, &config, auth, &note.id, now) {
+                return true;
+            }
+        }
+        for (path, file) in &guard.vault_files {
+            if file_type_from_path(path) != NewNoteFileType::Canvas {
+                continue;
+            }
+            if !embeds_candidate(path, &file.content, &candidates) {
+                continue;
+            }
+            if !vault_file_readable_for_policy_from_inner(&guard, &config, auth, path, now) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub async fn readable_note_ids_for_policy(
         &self,
         auth: &AuthContext,
@@ -2962,7 +3081,8 @@ impl VaultStore {
         };
 
         let owner_principal = decision.set_owner.then_some(auth.principal.as_str());
-        request.apply_create_metadata(now, &decision.add_tags, owner_principal)?;
+        let uid = new_uid();
+        request.apply_create_metadata(now, &uid, &decision.add_tags, owner_principal)?;
         self.validate_create_template_content(auth, &request)
             .await?;
 
@@ -3042,6 +3162,7 @@ impl VaultStore {
             id: NoteId::new(write.path.clone()),
             title: created_file_title(&write.path, write.file_type),
             title_truncated,
+            uid: uid_from_content(&write.path, &write.content),
             revision: whole_file_revision(&write.content),
             status: "created",
             file_type: write.file_type,
@@ -3778,7 +3899,8 @@ impl VaultStore {
         };
 
         let owner_principal = decision.set_owner.then_some(auth.principal.as_str());
-        request.apply_create_metadata(now, &decision.add_tags, owner_principal)?;
+        let uid = new_uid();
+        request.apply_create_metadata(now, &uid, &decision.add_tags, owner_principal)?;
         self.validate_create_template_content(auth, &request)
             .await?;
 
@@ -3806,6 +3928,7 @@ impl VaultStore {
             id: NoteId::new(write.path.clone()),
             title: created_file_title(&write.path, write.file_type),
             title_truncated,
+            uid: uid_from_content(&write.path, &write.content),
             revision: whole_file_revision(&write.content),
             status: "created",
             file_type: write.file_type,
@@ -5448,6 +5571,7 @@ fn get_vault_file_from_inner(guard: &StoreInner, path: &str) -> Option<VaultFile
         id: NoteId::new(path),
         revision: whole_file_revision(&file.content),
         path: path.to_string(),
+        uid: uid_from_content(path, &file.content),
         file_type: file_type_from_path(path),
         content: file.content.clone(),
         content_sha256: hex::encode(Sha256::digest(file.content.as_bytes())),
@@ -5455,6 +5579,24 @@ fn get_vault_file_from_inner(guard: &StoreInner, path: &str) -> Option<VaultFile
         updated_at: file.updated_at,
         size_bytes: file.content.len(),
     })
+}
+
+/// The `uid` a vault file carries: Markdown frontmatter `uid` or canvas
+/// `metadata.frontmatter.uid`. Bases files carry none.
+pub(crate) fn uid_from_content(path: &str, content: &str) -> Option<String> {
+    match file_type_from_path(path) {
+        NewNoteFileType::Md => {
+            let (frontmatter, _) = crate::markdown::parse_frontmatter(content);
+            frontmatter
+                .get("uid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|uid| !uid.is_empty())
+                .map(str::to_string)
+        }
+        NewNoteFileType::Canvas => crate::canvas::canvas_uid(content),
+        NewNoteFileType::Base => None,
+    }
 }
 
 fn vault_file_readable_for_policy_from_inner(
@@ -5476,6 +5618,59 @@ fn vault_file_readable_for_policy_from_inner(
         raw_file_policy_note(path, &file.content, file.created_at, file.updated_at)
     };
     policy_allows(config, auth, "read", &policy_note, now)
+}
+
+/// Maximum derived attachment rows consulted for one image. Above this the
+/// answer is a denial: an unbounded fan-in cannot be reasoned about safely.
+pub(crate) const MAX_ASSET_EMBEDDER_ROWS: usize = 2_000;
+
+/// Spellings an attachment target may use for `path`, all lowercased: the full
+/// path, the path below its parent folder and the bare file name.
+pub(crate) fn asset_target_candidates(path: &str) -> Vec<String> {
+    let path = path.trim().trim_start_matches('/');
+    let mut candidates = Vec::new();
+    let mut push = |candidate: String| {
+        let candidate = candidate.to_lowercase();
+        if !candidate.is_empty() && !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+    push(path.to_string());
+    if let Some((_, below_parent)) = path.split_once('/') {
+        push(below_parent.to_string());
+    }
+    if let Some((_, basename)) = path.rsplit_once('/') {
+        push(basename.to_string());
+    } else {
+        push(path.to_string());
+    }
+    candidates
+}
+
+fn embeds_candidate(path: &str, content: &str, candidates: &[String]) -> bool {
+    crate::assets::attachment_index_targets(path, content)
+        .iter()
+        .any(|target| {
+            let target = target.to_lowercase();
+            candidates.iter().any(|candidate| candidate == &target)
+        })
+}
+
+/// Authorization view of an image attachment: a path and its timestamps, with
+/// no tags and no owner, because images carry no policy metadata.
+pub(crate) fn asset_policy_note(
+    path: &str,
+    created_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
+) -> PolicyNote {
+    PolicyNote {
+        path: path.to_string(),
+        title: title_from_note_id(path),
+        tags: Vec::new(),
+        created_at,
+        updated_at,
+        owner: None,
+    }
 }
 
 /// Authorization view of a non-Markdown vault file. Canvas files carry tags and
@@ -6596,6 +6791,11 @@ fn require_matching_revision(
         return Err(WriteError::RevisionMismatch);
     }
     Ok(())
+}
+
+/// A fresh stable uid for a file the bridge creates.
+pub(crate) fn new_uid() -> String {
+    ulid::Ulid::new().to_string()
 }
 
 pub(crate) fn whole_file_revision(raw_content: &str) -> String {

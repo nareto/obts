@@ -369,7 +369,7 @@ fn validate_archive_path(path: &str) -> Result<(), MarkdownExportError> {
     }
 }
 
-fn if_none_match_matches(values: &[String], current_etag: &str) -> bool {
+pub(crate) fn if_none_match_matches(values: &[String], current_etag: &str) -> bool {
     values.iter().any(|value| {
         value.split(',').any(|candidate| {
             let candidate = candidate.trim();

@@ -412,6 +412,7 @@ impl IntoResponse for ApiError {
 fn service_error_legacy_error(error: &ServiceError) -> String {
     match error {
         ServiceError::NotFound => "not found".to_string(),
+        ServiceError::AmbiguousReference { .. } => "ambiguous reference".to_string(),
         ServiceError::Forbidden => "forbidden".to_string(),
         ServiceError::HeadlessNotPaired => "headless OBTS client is not paired".to_string(),
         ServiceError::IndexCatchingUp => "vault index is catching up".to_string(),
@@ -500,6 +501,15 @@ struct GetNoteLookupRequest {
     id: Option<String>,
     #[serde(default)]
     title: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VaultFileReadParams {
+    #[serde(default)]
+    include_images: bool,
+    #[serde(default)]
+    include_content: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -624,7 +634,11 @@ async fn get_note(
     Path(id): Path<String>,
 ) -> Result<Json<crate::model::Note>, ApiError> {
     let auth = auth_from_headers(&state, &headers).await?;
-    let note_id = NoteId::new(id);
+    let note_id = state
+        .service
+        .resolve_file_id(&auth, &id)
+        .await
+        .map_err(map_service_error)?;
     let note = state
         .service
         .get_note(&auth, &note_id)
@@ -654,7 +668,12 @@ async fn get_note_lookup(
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
-        state.service.get_note(&auth, &NoteId::new(id)).await
+        let note_id = state
+            .service
+            .resolve_file_id(&auth, id)
+            .await
+            .map_err(map_service_error)?;
+        state.service.get_note(&auth, &note_id).await
     } else if let Some(title) = request
         .title
         .as_deref()
@@ -794,7 +813,11 @@ async fn get_neighbors(
 ) -> Result<Json<crate::store::NeighborsResponse>, ApiError> {
     let auth = auth_from_headers(&state, &headers).await?;
     let params = decode_query(query)?;
-    let note_id = NoteId::new(id);
+    let note_id = state
+        .service
+        .resolve_file_id(&auth, &id)
+        .await
+        .map_err(map_service_error)?;
     let depth = params
         .depth
         .unwrap_or(1)
@@ -827,7 +850,11 @@ async fn get_backlinks(
     Path(id): Path<String>,
 ) -> Result<Json<crate::store::BacklinksResponse>, ApiError> {
     let auth = auth_from_headers(&state, &headers).await?;
-    let note_id = NoteId::new(id);
+    let note_id = state
+        .service
+        .resolve_file_id(&auth, &id)
+        .await
+        .map_err(map_service_error)?;
     let response = state
         .service
         .backlinks(&auth, &note_id)
@@ -855,8 +882,19 @@ async fn assemble_context_endpoint(
     payload: Result<Json<AssembleContextRequest>, JsonRejection>,
 ) -> Result<Json<crate::context::AssembleContextResponse>, ApiError> {
     let auth = auth_from_headers(&state, &headers).await?;
-    let request = decode_json(payload)?;
+    let mut request = decode_json(payload)?;
     let request_log = serde_json::to_value(&request).unwrap_or_else(|_| json!({}));
+    let mut seeds = Vec::with_capacity(request.seeds.len());
+    for seed in std::mem::take(&mut request.seeds) {
+        seeds.push(
+            state
+                .service
+                .resolve_file_id(&auth, seed.as_str())
+                .await
+                .map_err(map_service_error)?,
+        );
+    }
+    request.seeds = seeds;
     let response = state
         .service
         .assemble_context(&auth, request)
@@ -953,7 +991,11 @@ async fn update_note(
 ) -> Result<Response, ApiError> {
     let auth = auth_from_headers(&state, &headers).await?;
     let request = decode_json(payload)?;
-    let note_id = NoteId::new(id);
+    let note_id = state
+        .service
+        .resolve_file_id(&auth, &id)
+        .await
+        .map_err(map_service_error)?;
     let response = state
         .service
         .update_note(&auth, &note_id, request)
@@ -1096,23 +1138,92 @@ async fn get_vault_file_endpoint(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<crate::model::VaultFile>, ApiError> {
+    query: Result<Query<VaultFileReadParams>, QueryRejection>,
+) -> Result<Response, ApiError> {
     let auth = auth_from_headers(&state, &headers).await?;
-    let file_id = NoteId::new(id);
-    let file = state
+    let params = decode_query(query)?;
+    let resolved = state
         .service
-        .get_vault_file(&auth, &file_id)
+        .resolve_file_reference(&auth, &id)
+        .await
+        .map_err(map_service_error)?;
+    if crate::images::is_image_path(resolved.id.as_str()) {
+        if params.include_images || params.include_content {
+            return Err(ApiError::BadRequest(
+                "include_images and include_content do not apply to an image attachment"
+                    .to_string(),
+            ));
+        }
+        let asset = state
+            .service
+            .get_vault_asset(&auth, &resolved)
+            .await
+            .map_err(map_service_error)?;
+        log_access(
+            &state,
+            &auth,
+            "/api/v1/vault-files/{id}",
+            &json!({"id": resolved.id, "file_type": "image"}),
+            std::slice::from_ref(&resolved.id),
+        )
+        .await;
+        let etag = asset.revision.clone();
+        let if_none_match = headers
+            .get_all(IF_NONE_MATCH)
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(ToOwned::to_owned))
+            .collect::<Vec<_>>();
+        let mut response = if crate::vault_export::if_none_match_matches(&if_none_match, &etag) {
+            StatusCode::NOT_MODIFIED.into_response()
+        } else {
+            let mut response = Response::new(axum::body::Body::from(asset.image.bytes.clone()));
+            response.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_str(&asset.mime_type)
+                    .map_err(|_| ApiError::Internal("invalid image content type".to_string()))?,
+            );
+            response.headers_mut().insert(
+                CONTENT_LENGTH,
+                HeaderValue::from_str(&asset.size_bytes.to_string())
+                    .map_err(|_| ApiError::Internal("could not encode image size".to_string()))?,
+            );
+            response
+        };
+        response.headers_mut().insert(
+            ETAG,
+            HeaderValue::from_str(&etag)
+                .map_err(|_| ApiError::Internal("could not encode image ETag".to_string()))?,
+        );
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+        return Ok(response);
+    }
+    let read = state
+        .service
+        .read_vault_file(
+            &auth,
+            resolved,
+            crate::service::VaultFileReadOptions {
+                include_content: params.include_content,
+                include_images: params.include_images,
+            },
+        )
         .await
         .map_err(map_service_error)?;
     log_access(
         &state,
         &auth,
         "/api/v1/vault-files/{id}",
-        &json!({"id": file_id}),
-        std::slice::from_ref(&file.id),
+        &json!({
+            "id": read.read.id,
+            "include_images": params.include_images,
+            "include_content": params.include_content,
+        }),
+        std::slice::from_ref(&read.read.id),
     )
     .await;
-    Ok(Json(file))
+    Ok(Json(read.read).into_response())
 }
 
 async fn edit_vault_file_endpoint(
@@ -1123,7 +1234,11 @@ async fn edit_vault_file_endpoint(
 ) -> Result<Response, ApiError> {
     let auth = auth_from_headers(&state, &headers).await?;
     let request = decode_json(payload)?;
-    let file_id = NoteId::new(id);
+    let file_id = state
+        .service
+        .resolve_file_id(&auth, &id)
+        .await
+        .map_err(map_service_error)?;
     let response = state
         .service
         .edit_vault_file(&auth, &file_id, request)
@@ -2414,5 +2529,255 @@ mod tests {
         assert_eq!(commit_from_image_tag("sha-abc123"), Some("abc123"));
         assert_eq!(commit_from_image_tag("prod"), None);
         assert_eq!(commit_from_image_tag("sha-"), None);
+    }
+}
+
+#[cfg(test)]
+mod reference_api_tests {
+    use std::collections::BTreeMap;
+
+    use axum::body::Body;
+    use axum::http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use serde_json::Value;
+    use tempfile::{TempDir, tempdir};
+    use tower::ServiceExt;
+
+    use super::{ApiTokenState, AppState};
+    use crate::authorization::{AccessMatcher, AccessPolicy, AccessRule};
+    use crate::config::AppConfig;
+    use crate::filesystem::FilesystemSource;
+    use crate::runtime_config::RuntimeConfigState;
+    use crate::service::VaultBridgeService;
+    use crate::store::{RecoveredVaultFileState, VaultStore};
+
+    const NOTE_UID: &str = "01JF8Z3T9K4Q7X2V6MB1NC5RTA";
+
+    struct Fixture {
+        app: axum::Router,
+        _root: TempDir,
+    }
+
+    async fn fixture() -> Fixture {
+        let config = AppConfig::default();
+        let runtime_config = RuntimeConfigState::for_tests(&config);
+        let store = VaultStore::new_with_auth_config(10, runtime_config.auth_config());
+        store
+            .set_authorization_config(BTreeMap::from([
+                ("admin".to_string(), AccessPolicy::admin()),
+                (
+                    "reader".to_string(),
+                    AccessPolicy {
+                        read: vec![
+                            AccessRule::deny(AccessMatcher {
+                                tags_any: vec!["personal".into()],
+                                ..Default::default()
+                            }),
+                            AccessRule::allow(AccessMatcher::allow_all()),
+                        ],
+                        ..Default::default()
+                    },
+                ),
+            ]))
+            .await;
+        let root = tempdir().expect("source root");
+        let source =
+            std::sync::Arc::new(FilesystemSource::new(root.path()).expect("filesystem source"));
+        for (path, content) in [
+            (
+                "Areas/Project/Plan.md",
+                format!("---\nuid: {NOTE_UID}\n---\n\n# Plan\n\n![[Attachments/Diagram.png]]\n")
+                    .as_str(),
+            ),
+            ("Attachments/placed.png", ""),
+        ] {
+            if path.ends_with(".png") {
+                continue;
+            }
+            let revision = source.create(path, content).await.expect("create");
+            store
+                .project_filesystem_file(RecoveredVaultFileState {
+                    path: path.into(),
+                    content: content.into(),
+                    file_type: crate::store::file_type_from_path(path),
+                    couchdb_rev: revision,
+                    created_at: Some(chrono::Utc::now()),
+                    updated_at: chrono::Utc::now(),
+                })
+                .await
+                .expect("project");
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([10, 20, 30, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode png");
+        let image_target = root.path().join("Attachments/Diagram.png");
+        std::fs::create_dir_all(image_target.parent().unwrap()).unwrap();
+        std::fs::write(&image_target, &png).unwrap();
+
+        let state = AppState {
+            service: VaultBridgeService::new_with_filesystem(store, source, None),
+            api_tokens: ApiTokenState::for_tests([("admin", "admin-token", "admin")]),
+            mcp: None,
+            runtime_config,
+        };
+        Fixture {
+            app: super::app_router(state),
+            _root: root,
+        }
+    }
+
+    async fn get(
+        app: &axum::Router,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, Vec<(String, String)>, Vec<u8>) {
+        let mut request = Request::builder()
+            .uri(uri)
+            .header("x-api-key", "admin-token");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .expect("response");
+        let status = response.status();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    value.to_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes()
+            .to_vec();
+        (status, headers, body)
+    }
+
+    fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[tokio::test]
+    async fn image_endpoint_returns_bytes_with_content_type_and_etag() {
+        let fixture = fixture().await;
+        let (status, headers, body) = get(
+            &fixture.app,
+            "/api/v1/vault-files/Attachments/Diagram.png",
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header(&headers, CONTENT_TYPE.as_str()), Some("image/png"));
+        assert_eq!(
+            header(&headers, "content-length").map(str::to_string),
+            Some(body.len().to_string())
+        );
+        let etag = header(&headers, ETAG.as_str()).expect("etag").to_string();
+        assert!(etag.starts_with("v1:sha256:"), "{etag}");
+        assert!(!body.is_empty());
+
+        let (status, _, _) = get(
+            &fixture.app,
+            "/api/v1/vault-files/Attachments/Diagram.png",
+            &[(IF_NONE_MATCH.as_str(), etag.as_str())],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+    }
+
+    #[tokio::test]
+    async fn image_endpoint_rejects_read_options_and_unknown_images() {
+        let fixture = fixture().await;
+        let (status, _, _) = get(
+            &fixture.app,
+            "/api/v1/vault-files/Attachments/Diagram.png?include_images=true",
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _, _) = get(
+            &fixture.app,
+            "/api/v1/vault-files/Attachments/Missing.png",
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn vault_file_endpoint_accepts_a_uid_reference_and_reports_uid() {
+        let fixture = fixture().await;
+        let (status, _, body) = get(
+            &fixture.app,
+            &format!(
+                "/api/v1/vault-files/{}",
+                urlencoding::encode(&format!("obsidian://obts?uid={NOTE_UID}"))
+            ),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(body["path"], "Areas/Project/Plan.md");
+        assert_eq!(body["uid"], NOTE_UID);
+        assert!(body["content"].as_str().unwrap().contains("# Plan"));
+        assert!(body.get("selection").is_none());
+    }
+
+    #[tokio::test]
+    async fn vault_file_endpoint_returns_a_selection_and_includes_images() {
+        let fixture = fixture().await;
+        let (status, _, body) = get(
+            &fixture.app,
+            &format!(
+                "/api/v1/vault-files/{}?include_images=true",
+                urlencoding::encode(&format!("obsidian://obts?uid={NOTE_UID}&lines=1-2"))
+            ),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(body["selection"]["kind"], "lines");
+        assert_eq!(body["selection"]["start"], 1);
+        assert_eq!(body["selection"]["end"], 2);
+        assert!(body.get("content").is_none(), "{body}");
+        assert_eq!(body["images"][0]["path"], "Attachments/Diagram.png");
+        assert_eq!(body["images"][0]["mime_type"], "image/png");
+    }
+
+    #[tokio::test]
+    async fn note_reads_through_a_reference_reject_a_selection() {
+        let fixture = fixture().await;
+        let (status, _, _) = get(
+            &fixture.app,
+            &format!(
+                "/api/v1/notes/{}",
+                urlencoding::encode(&format!("obsidian://obts?uid={NOTE_UID}&lines=1"))
+            ),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

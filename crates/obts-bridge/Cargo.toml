@@ -38,7 +38,9 @@ aes-gcm = "0.10"
 base64 = "0.22"
 hkdf = "0.12"
 ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 libc = "0.2"
+ulid = "1"
 unicode-normalization = "0.1"
 pbkdf2 = { version = "0.12", features = ["hmac"] }
 urlencoding = "2"

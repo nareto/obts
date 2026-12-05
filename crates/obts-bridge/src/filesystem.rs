@@ -79,6 +79,17 @@ pub struct FilesystemFile {
     pub updated_at: DateTime<Utc>,
 }
 
+/// An image attachment read exactly from the visible headless vault.
+#[derive(Clone, Debug)]
+pub struct AssetFile {
+    pub path: String,
+    pub bytes: Vec<u8>,
+    pub size_bytes: u64,
+    pub(crate) lease: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileIdentity {
     len: u64,
@@ -1166,9 +1177,100 @@ impl FilesystemSource {
         Ok(normalized)
     }
 
+    /// Validates that `path` names an image attachment the bridge serves and
+    /// returns its normalized form.
+    pub fn ensure_asset_path(&self, path: &str) -> Result<String, FilesystemError> {
+        let normalized = normalize_relative_path(path)?;
+        if !is_asset_path(&normalized) || is_excluded_path(&normalized) {
+            return Err(FilesystemError::UnsupportedPath(normalized));
+        }
+        Ok(normalized)
+    }
+
+    /// Reads an image attachment's exact bytes, bounded by `limit`. The bytes
+    /// are not UTF-8 decoded and the file is verified unchanged across the
+    /// read, like a text read.
+    pub async fn read_bytes(&self, path: &str, limit: u64) -> Result<AssetFile, FilesystemError> {
+        let lease = self.acquire_body_lease().await?;
+        let target = self.safe_asset_target(path)?;
+        let path = normalize_relative_path(path)?;
+        tokio::task::spawn_blocking(move || {
+            let before = fs::metadata(&target).map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    FilesystemError::NotFound
+                } else {
+                    FilesystemError::Io(error)
+                }
+            })?;
+            if before.len() > limit {
+                return Err(FilesystemError::AssetLimitExceeded { limit });
+            }
+            let mut bytes = Vec::new();
+            fs::File::open(&target)
+                .map_err(|error| {
+                    if error.kind() == io::ErrorKind::NotFound {
+                        FilesystemError::NotFound
+                    } else {
+                        FilesystemError::Io(error)
+                    }
+                })?
+                .take(limit.saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > limit {
+                return Err(FilesystemError::AssetLimitExceeded { limit });
+            }
+            let after = fs::metadata(&target)?;
+            if before.len() != after.len()
+                || before.modified().ok() != after.modified().ok()
+                || after.len() != bytes.len() as u64
+            {
+                return Err(FilesystemError::ProjectionChanged);
+            }
+            Ok(AssetFile {
+                lease,
+                path,
+                bytes,
+                size_bytes: after.len(),
+                created_at: system_time(after.created().ok()),
+                updated_at: system_time(after.modified().ok()).unwrap_or_else(Utc::now),
+            })
+        })
+        .await
+        .map_err(|error| FilesystemError::Task(error.to_string()))?
+    }
+
+    /// Every image attachment path in the vault, sorted, excluding hard-excluded
+    /// and root-ignored paths. Used to resolve embed targets the way Obsidian
+    /// does; assets are never part of the text projection.
+    pub async fn asset_paths(&self) -> Result<Vec<String>, FilesystemError> {
+        let root = self.root.clone();
+        let policy = Arc::new(RootIgnorePolicy::read(self.root())?);
+        tokio::task::spawn_blocking(move || {
+            let mut paths = Vec::new();
+            walk_asset_paths(root.as_path(), root.as_path(), &policy, &mut paths)?;
+            paths.sort();
+            paths.dedup();
+            Ok(paths)
+        })
+        .await
+        .map_err(|error| FilesystemError::Task(error.to_string()))?
+    }
+
     fn safe_target(&self, relative: &str) -> Result<PathBuf, FilesystemError> {
+        self.safe_target_matching(relative, is_supported_path)
+    }
+
+    fn safe_asset_target(&self, relative: &str) -> Result<PathBuf, FilesystemError> {
+        self.safe_target_matching(relative, is_asset_path)
+    }
+
+    fn safe_target_matching(
+        &self,
+        relative: &str,
+        accepted: fn(&str) -> bool,
+    ) -> Result<PathBuf, FilesystemError> {
         let normalized = normalize_relative_path(relative)?;
-        if !is_supported_path(&normalized) || is_excluded_path(&normalized) {
+        if !accepted(&normalized) || is_excluded_path(&normalized) {
             return Err(FilesystemError::UnsupportedPath(normalized));
         }
         let target = self.root.join(&normalized);
@@ -2247,6 +2349,40 @@ fn is_supported_path(path: &str) -> bool {
         .any(|file_type| path.ends_with(&format!(".{}", file_type.extension())))
 }
 
+fn is_asset_path(path: &str) -> bool {
+    crate::images::is_image_path(path)
+}
+
+fn walk_asset_paths(
+    root: &Path,
+    directory: &Path,
+    policy: &RootIgnorePolicy,
+    paths: &mut Vec<String>,
+) -> Result<(), FilesystemError> {
+    let mut entries = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let relative = path_to_slashes(
+            path.strip_prefix(root)
+                .map_err(|_| FilesystemError::PathEscape)?,
+        )?;
+        if is_excluded_path(&relative) || policy.ignores(&relative, file_type.is_dir())? {
+            continue;
+        }
+        if file_type.is_dir() {
+            walk_asset_paths(root, &path, policy, paths)?;
+        } else if file_type.is_file() && is_asset_path(&relative) {
+            paths.push(relative);
+        }
+    }
+    Ok(())
+}
+
 fn is_excluded_path(path: &str) -> bool {
     path == ".obts"
         || path.starts_with(".obts/")
@@ -2301,6 +2437,8 @@ pub enum FilesystemError {
     ProjectionChanged,
     #[error("supported vault text exceeds the configured runtime limit of {limit} bytes")]
     ProjectionLimitExceeded { limit: u64 },
+    #[error("image attachment exceeds the configured limit of {limit} bytes")]
+    AssetLimitExceeded { limit: u64 },
     #[error("projection persistence is pending")]
     ProjectionPending,
     #[error("visible vault snapshot does not match the projected commit")]
@@ -2322,6 +2460,7 @@ impl FilesystemError {
             Self::InvalidDelta(_) => "invalid_delta",
             Self::ProjectionChanged => "projection_changed",
             Self::ProjectionLimitExceeded { .. } => "projection_limit_exceeded",
+            Self::AssetLimitExceeded { .. } => "asset_limit_exceeded",
             Self::ProjectionPending => "projection_pending",
             Self::CommitSnapshotMismatch => "commit_snapshot_mismatch",
             Self::CommitContentMismatch { .. } => "commit_content_mismatch",
