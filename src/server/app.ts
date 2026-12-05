@@ -91,7 +91,9 @@ import { type Admission, VaultLifecycleCoordinator } from './vaultLifecycleCoord
 import { OperationalLog, type OperationalFields, RequestLogContext, pushLogFields, safeErrorFields, safeReportedPluginVersion, silentOperationalLog } from './operationalLog.js';
 import {
   commitPreparedNameRepair,
+  commitPreparedRevert,
   commitRecoveredDirectoryState,
+  isSensitiveHistoryPath,
   recoveredDirectoryEventPayload,
   SyncService
 } from './syncService.js';
@@ -1986,6 +1988,118 @@ export async function createObtsServer(
     };
   });
 
+  app.get('/api/v1/vaults/:vaultId/history/commits', async (request) => {
+    const session = await authenticateSession(request);
+    const { vaultId } = pathParams(request);
+    const query = request.query as { cursor?: string; limit?: string; batch?: string };
+    const db = await store.snapshot();
+    const vault = ownedVaultOrThrow(db, session.user.user_id, vaultId);
+    requireHistoryAvailable(vault.status);
+    return await sync.listCommits({
+      vaultId: vault.vault_id,
+      before: readCommitListCursor(query.cursor),
+      limit: readCommitListLimit(query.limit),
+      batch: readBatchTrailerId(query.batch)
+    });
+  });
+
+  app.get('/api/v1/vaults/:vaultId/history/commits/:sha', async (request) => {
+    const session = await authenticateSession(request);
+    const { vaultId, sha } = vaultCommitPathParams(request);
+    const db = await store.snapshot();
+    const vault = ownedVaultOrThrow(db, session.user.user_id, vaultId);
+    requireHistoryAvailable(vault.status);
+    return await sync.getCommitDetail(vault.vault_id, sha);
+  });
+
+  app.get('/api/v1/vaults/:vaultId/history/commits/:sha/revert', async (request) => {
+    const session = await authenticateSession(request);
+    const { vaultId, sha } = vaultCommitPathParams(request);
+    const db = await store.snapshot();
+    const vault = ownedVaultOrThrow(db, session.user.user_id, vaultId);
+    requireHistoryAvailable(vault.status);
+    return await sync.getRevertReviewPackage(vault.vault_id, sha, { revealSensitive: false });
+  });
+
+  app.post('/api/v1/vaults/:vaultId/history/commits/:sha/revert/reveal', async (request) => {
+    const session = await authenticateSession(request);
+    auth.requireCsrf(session.session, request.headers['x-obts-csrf']);
+    auth.requireRecentAuth(session.session);
+    const { vaultId, sha } = vaultCommitPathParams(request);
+    const db = await store.snapshot();
+    const vault = ownedVaultOrThrow(db, session.user.user_id, vaultId);
+    requireHistoryAvailable(vault.status);
+    const review = await sync.getRevertReviewPackage(vault.vault_id, sha, { revealSensitive: true });
+    await store.mutate((mutableDb) => {
+      mutableDb.audit_log.push({
+        audit_id: newId('aud'),
+        actor_user_id: session.user.user_id,
+        actor_device_id: null,
+        vault_id: vault.vault_id,
+        action: 'revert_plugin_content_revealed',
+        resource_class: 'vault',
+        resource_id: sha,
+        created_at: nowIso()
+      });
+    });
+    return review;
+  });
+
+  app.post('/api/v1/vaults/:vaultId/history/commits/:sha/revert/preview', async (request) => {
+    const session = await authenticateSession(request);
+    auth.requireCsrf(session.session, request.headers['x-obts-csrf']);
+    const { vaultId, sha } = vaultCommitPathParams(request);
+    const db = await store.snapshot();
+    const vault = ownedVaultOrThrow(db, session.user.user_id, vaultId);
+    requireHistoryAvailable(vault.status);
+    const body = requestBody(request);
+    const resolutionKind = readConflictResolutionKind(body);
+    const manualFiles = readManualResolutionFiles(body);
+    const manualFilePlan = readManualFilePlan(body);
+    const perFile = readPerFileResolution(body);
+    requestLog.annotate(request, { resolution: resolutionKind });
+    return await sync.previewRevert({
+      vaultId: vault.vault_id,
+      sha,
+      expectedMain: readCommitId(body, 'expected_main'),
+      resolutionKind,
+      revealSensitive: readRevealSensitive(body),
+      ...(manualFiles === undefined ? {} : { manualFiles }),
+      ...(manualFilePlan === undefined ? {} : { manualFilePlan }),
+      ...(perFile === undefined ? {} : { perFile })
+    });
+  });
+
+  app.post('/api/v1/vaults/:vaultId/history/commits/:sha/revert/apply', async (request) => {
+    const session = await authenticateSession(request);
+    auth.requireCsrf(session.session, request.headers['x-obts-csrf']);
+    const { vaultId, sha } = vaultCommitPathParams(request);
+    const db = await store.snapshot();
+    const vault = ownedVaultOrThrow(db, session.user.user_id, vaultId);
+    requireHistoryAvailable(vault.status);
+    const body = requestBody(request);
+    const resolutionKind = readConflictResolutionKind(body);
+    const manualFiles = readManualResolutionFiles(body);
+    const manualFilePlan = readManualFilePlan(body);
+    const perFile = readPerFileResolution(body);
+    requestLog.annotate(request, { resolution: resolutionKind });
+    const result = await sync.applyRevert({
+      actorUserId: session.user.user_id,
+      vaultId: vault.vault_id,
+      sha,
+      expectedMain: readCommitId(body, 'expected_main'),
+      expectedTree: readCommitId(body, 'expected_tree'),
+      reviewFingerprint: readRevertFingerprint(body),
+      resolutionKind,
+      revealSensitive: readRevealSensitive(body),
+      ...(manualFiles === undefined ? {} : { manualFiles }),
+      ...(manualFilePlan === undefined ? {} : { manualFilePlan }),
+      ...(perFile === undefined ? {} : { perFile })
+    });
+    requestLog.annotate(request, { vault_id: vault.vault_id, resolution: resolutionKind });
+    return result;
+  });
+
   app.get('/api/v1/vaults/:vaultId/diagnostics/export', async (request) => {
     const session = await authenticateSession(request);
     const { vaultId } = pathParams(request);
@@ -2381,6 +2495,8 @@ function activityLabel(eventType: string): string {
       return 'Conflict resolved';
     case 'note_restored':
       return 'Note restored';
+    case 'commit_reverted':
+      return 'Commit reverted';
     case 'vault_maintenance_started':
       return 'Maintenance started';
     case 'vault_maintenance_finished':
@@ -2454,7 +2570,7 @@ function requireHistoryAvailable(status: 'active' | 'blocked_integrity' | 'delet
 }
 
 function isCommunityPluginFile(path: string): boolean {
-  return path.startsWith('.obsidian/plugins/');
+  return isSensitiveHistoryPath(path);
 }
 
 function redactedPathId(path: string): string {
@@ -2599,7 +2715,7 @@ async function classifyHistoryOperation(
   subject: string,
   body: string
 ): Promise<{
-  operationType: 'create' | 'update' | 'delete' | 'rename' | 'restore' | 'merge' | 'conflict_resolution';
+  operationType: 'create' | 'update' | 'delete' | 'rename' | 'restore' | 'merge' | 'conflict_resolution' | 'revert';
   path: string;
   previousPath: string | null;
 } | null> {
@@ -2628,6 +2744,9 @@ async function classifyHistoryOperation(
   const pathChange = changes.find((entry) => entry.path === path);
   if (!pathChange) {
     return null;
+  }
+  if (/^revert_of=[0-9a-f]{40}$/mu.test(body)) {
+    return { operationType: 'revert', path, previousPath: null };
   }
   if (body.includes('conflict_id=') || subject.includes('resolve conflict')) {
     return { operationType: 'conflict_resolution', path, previousPath: null };
@@ -2663,16 +2782,19 @@ function historyProvenance(body: string): {
   user_id?: string;
   conflict_id?: string;
   merge_sequence?: number;
+  revert_of?: string;
 } {
   const deviceId = /^device_id=(.+)$/mu.exec(body)?.[1];
   const userId = /^user_id=(.+)$/mu.exec(body)?.[1];
   const conflictId = /^conflict_id=(.+)$/mu.exec(body)?.[1];
   const mergeSequence = /^merge_sequence=(\d+)$/mu.exec(body)?.[1];
+  const revertOf = /^revert_of=([0-9a-f]{40})$/mu.exec(body)?.[1];
   return {
     ...(deviceId ? { device_id: deviceId } : {}),
     ...(userId ? { user_id: userId } : {}),
     ...(conflictId ? { conflict_id: conflictId } : {}),
-    ...(mergeSequence ? { merge_sequence: Number.parseInt(mergeSequence, 10) } : {})
+    ...(mergeSequence ? { merge_sequence: Number.parseInt(mergeSequence, 10) } : {}),
+    ...(revertOf ? { revert_of: revertOf } : {})
   };
 }
 
@@ -3289,6 +3411,7 @@ function isSyncLifecycleLockingRoute(method: string, path: string): boolean {
     /^\/api\/v1\/vaults\/[^/]+\/history\/restore$/u.test(path) ||
     /^\/api\/v1\/vaults\/[^/]+\/maintenance\/git-gc\/start$/u.test(path) ||
     /^\/api\/v1\/vaults\/[^/]+\/conflicts\/[^/]+\/(?:refresh|preview|resolve)$/u.test(path) ||
+    /^\/api\/v1\/vaults\/[^/]+\/history\/commits\/[0-9a-f]{40}\/revert\/(?:preview|apply)$/u.test(path) ||
     /^\/api\/v1\/vaults\/[^/]+\/sync\/push-transfers\/[^/]+\/finalize$/u.test(path)
   )) return true;
   return method === 'GET' && /^\/api\/v1\/vaults\/[^/]+\/sync\/push-transfers\/[^/]+$/u.test(path);
@@ -3324,6 +3447,59 @@ function vaultConflictPathParams(request: FastifyRequest): { vaultId: string; co
     throw new ValidationError('invalid_request', 'Missing vault or conflict ID.');
   }
   return { vaultId: params.vaultId, conflictId: params.conflictId };
+}
+
+function vaultCommitPathParams(request: FastifyRequest): { vaultId: string; sha: string } {
+  const params = request.params as { vaultId?: string; sha?: string };
+  if (!params.vaultId || !params.sha) {
+    throw new ValidationError('invalid_request', 'Missing vault or commit ID.');
+  }
+  if (!/^[0-9a-f]{40}$/u.test(params.sha)) {
+    throw new ValidationError('invalid_request', 'Invalid commit ID: sha.', { field: 'sha' });
+  }
+  return { vaultId: params.vaultId, sha: params.sha };
+}
+
+/** Continuation of the commit list: the last commit of the previous page, strictly below it. */
+function readCommitListCursor(value: string | undefined): string | null {
+  if (value === undefined || value === '') return null;
+  if (!/^[0-9a-f]{40}$/u.test(value)) {
+    throw new ValidationError('invalid_request', 'Commit list cursor must be a full commit ID.', { field: 'cursor' });
+  }
+  return value;
+}
+
+function readCommitListLimit(value: string | undefined): number {
+  if (value === undefined || value === '') return 25;
+  if (!/^\d{1,3}$/u.test(value)) {
+    throw new ValidationError('invalid_request', 'Commit list limit must be an integer from 1 to 50.', { field: 'limit' });
+  }
+  const limit = Number.parseInt(value, 10);
+  if (limit < 1 || limit > 50) {
+    throw new ValidationError('invalid_request', 'Commit list limit must be an integer from 1 to 50.', { field: 'limit' });
+  }
+  return limit;
+}
+
+/** `Obts-Batch` trailer id from the `?batch=` deep link; an opaque bounded token. */
+function readBatchTrailerId(value: string | undefined): string | null {
+  if (value === undefined || value === '') return null;
+  if (!/^[A-Za-z0-9_.:-]{1,80}$/u.test(value)) {
+    throw new ValidationError('invalid_request', 'Batch reference must be a bounded identifier.', { field: 'batch' });
+  }
+  return value;
+}
+
+function readRevealSensitive(body: Record<string, unknown>): boolean {
+  return readOptionalBoolean(body, 'reveal_sensitive') === true;
+}
+
+function readRevertFingerprint(body: Record<string, unknown>): string {
+  const value = readBoundedString(body, 'review_fingerprint', 64);
+  if (!/^[0-9a-f]{64}$/u.test(value)) {
+    throw new ValidationError('invalid_request', 'Invalid review fingerprint.', { field: 'review_fingerprint' });
+  }
+  return value;
 }
 
 function readOptionalCommitId(record: Record<string, unknown>, field: string): string | undefined {
@@ -4368,7 +4544,8 @@ function recoverableTargetRefs(operation: SyncOperationRow): Array<[string, stri
   if (
     (operation.operation_type === 'server_merge' ||
       operation.operation_type === 'conflict_resolve' ||
-      operation.operation_type === 'note_restore') &&
+      operation.operation_type === 'note_restore' ||
+      operation.operation_type === 'commit_revert') &&
     typeof operation.target_commit === 'string' &&
     /^[0-9a-f]{40}$/u.test(operation.target_commit) &&
     !refs.has('refs/heads/main')
@@ -4465,6 +4642,23 @@ async function rollForwardPreparedOperation(store: MetadataStore, git: GitServic
       return;
     }
   }
+  if (pending?.operation_type === 'commit_revert') {
+    const manifest = pending.prepared_manifest ?? {};
+    const targetMain = stringValue(manifest.target_main);
+    const previousMain = stringValue(manifest.previous_main);
+    const revertedSha = stringValue(manifest.revert_of);
+    try {
+      if (!targetMain || !previousMain || !revertedSha || typeof manifest.target_tree !== 'string' ||
+          await git.treeHash(pending.vault_id, targetMain) !== manifest.target_tree ||
+          !(await git.commitExists(pending.vault_id, revertedSha)) ||
+          !(await git.isAncestor(pending.vault_id, revertedSha, targetMain))) {
+        throw new Error('prepared revert target does not match its decision');
+      }
+    } catch {
+      await blockVaultIntegrity(store, pending, 'prepared revert cannot be verified', log);
+      return;
+    }
+  }
   if (pending?.operation_type === 'vault_settings') {
     const manifest = pending.prepared_manifest ?? {};
     const expectedOid = manifest.target_root_ignore_oid;
@@ -4494,6 +4688,21 @@ async function rollForwardPreparedOperation(store: MetadataStore, git: GitServic
         return;
       }
       operation.result = { reason: 'name_repair_reconciliation_failed' };
+      operation.updated_at = nowIso();
+      const vault = db.vaults.find((candidate) => candidate.vault_id === operation.vault_id);
+      if (vault) {
+        if (vault.status !== 'blocked_integrity') blockedVaultId = vault.vault_id;
+        vault.status = 'blocked_integrity';
+        vault.updated_at = nowIso();
+      }
+      return;
+    }
+    if (operation.operation_type === 'commit_revert') {
+      if (commitPreparedRevert(store, db, operationId)) {
+        operation.result = { ...(operation.result ?? {}), reconciled_after_startup: true };
+        return;
+      }
+      operation.result = { reason: 'commit_revert_reconciliation_failed' };
       operation.updated_at = nowIso();
       const vault = db.vaults.find((candidate) => candidate.vault_id === operation.vault_id);
       if (vault) {

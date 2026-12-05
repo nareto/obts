@@ -28,8 +28,8 @@ export const BACKGROUND_TASKS = [
 type BackgroundTask = typeof BACKGROUND_TASKS[number];
 export const LOG_EVENTS = [
   'http_request', 'server_listening', 'startup_phase', 'vault_integrity_blocked', 'vault_integrity_block_contended',
-  'push_integrated', 'conflict_created', 'conflict_resolved', 'background_task_failed', 'git_maintenance',
-  'diagnostic_admitted', 'log_lines_dropped'
+  'push_integrated', 'conflict_created', 'conflict_resolved', 'commit_reverted', 'background_task_failed',
+  'git_maintenance', 'diagnostic_admitted', 'log_lines_dropped'
 ] as const;
 type LogEvent = typeof LOG_EVENTS[number];
 
@@ -157,6 +157,12 @@ export const LOG_ROUTES = [
   '/api/v1/vaults/:vaultId/history/version',
   '/api/v1/vaults/:vaultId/diagnostics/export',
   '/api/v1/vaults/:vaultId/history/restore',
+  '/api/v1/vaults/:vaultId/history/commits',
+  '/api/v1/vaults/:vaultId/history/commits/:sha',
+  '/api/v1/vaults/:vaultId/history/commits/:sha/revert',
+  '/api/v1/vaults/:vaultId/history/commits/:sha/revert/reveal',
+  '/api/v1/vaults/:vaultId/history/commits/:sha/revert/preview',
+  '/api/v1/vaults/:vaultId/history/commits/:sha/revert/apply',
   '/api/v1/vaults/:vaultId/maintenance/git-gc/start',
   '/api/v1/vaults/:vaultId/events',
   '/', '/dashboard', '/dashboard/*', '/connect/:connectionId', '/assets/*'

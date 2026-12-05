@@ -1548,6 +1548,43 @@ export class GitService {
     return asText(stdout).trim().split(/\s+/u).filter(Boolean)[0] ?? null;
   }
 
+  /**
+   * One page of canonical first-parent history, newest first. `before` continues a page strictly below that
+   * commit so the dashboard can page the commit list without loading the whole log.
+   */
+  async firstParentPage(vaultId: string, options: { before?: string | null; limit: number }): Promise<GitHistoryCommit[]> {
+    const repo = this.repoPath(vaultId);
+    const format = '%H%x1f%P%x1f%T%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%b%x1e';
+    const { stdout } = await this.exec(
+      repo,
+      [
+        'log',
+        '--first-parent',
+        `--max-count=${options.limit}`,
+        ...(options.before ? ['--skip=1'] : []),
+        `--format=${format}`,
+        options.before ?? 'refs/heads/main'
+      ],
+      undefined,
+      undefined,
+      { maxBuffer: 64 * 1024 * 1024 }
+    );
+    return parseHistoryOutput(asText(stdout), null);
+  }
+
+  /** One commit's identity, subject and trailers; null when the object is not a commit in this vault. */
+  async commitDetails(vaultId: string, commit: string): Promise<GitHistoryCommit | null> {
+    const repo = this.repoPath(vaultId);
+    const format = '%H%x1f%P%x1f%T%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%b%x1e';
+    try {
+      const { stdout } = await this.exec(repo, ['show', '-s', `--format=${format}`, commit]);
+      return parseHistoryOutput(asText(stdout), null)[0] ?? null;
+    } catch (error) {
+      if (error instanceof GitDurabilityError) throw error;
+      return null;
+    }
+  }
+
   async createMainCommitFromTree(input: {
     vaultId: string;
     tree: string;
@@ -1599,6 +1636,46 @@ export class GitService {
         ],
         undefined,
         serverGitEnv('obts-history')
+      ).then((result) => result.stdout)
+    ).trim();
+  }
+
+  /**
+   * The forward commit that reverts an earlier one. The reverted commit becomes the second parent, exactly as
+   * restore and resolution pin their source commit, so the reverted tree stays reachable and reverting a
+   * revert stays an ordinary revert.
+   */
+  async createRevertMergeCommitObject(input: {
+    vaultId: string;
+    tree: string;
+    expectedMain: string;
+    revertedCommit: string;
+    subject: string;
+    resolutionKind: string;
+    userId?: string;
+  }): Promise<string> {
+    const repo = this.repoPath(input.vaultId);
+    return asText(
+      await this.exec(
+        repo,
+        [
+          'commit-tree',
+          input.tree,
+          '-p',
+          input.expectedMain,
+          '-p',
+          input.revertedCommit,
+          '-m',
+          [
+            input.subject,
+            '',
+            `revert_of=${input.revertedCommit}`,
+            `revert_kind=${input.resolutionKind}`,
+            ...(input.userId ? [`user_id=${input.userId}`] : [])
+          ].join('\n')
+        ],
+        undefined,
+        serverGitEnv('obts-revert')
       ).then((result) => result.stdout)
     ).trim();
   }

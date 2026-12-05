@@ -8,7 +8,26 @@ import { createRootIgnorePolicy, RootIgnorePolicyError } from '../shared/rootIgn
 import { findUnportablePaths, NAME_RESTRICTION_RULE_VERSION } from '../shared/namePortability.cjs';
 import { NameRepairError, planNameRepair, rewriteCanvasLinks, rewriteMarkdownLinks, VaultLinkIndex } from './nameRepair.js';
 import { validateMetadataConflictRules, type MetadataConflictRule } from './frontmatterTimestampMerge.js';
+import { commitOrigin, commitOriginEvent, findBatchCommit, type CommitOriginEvent } from './commitProvenance.js';
+import {
+  EMPTY_TREE_OID,
+  REVERT_CHOICES,
+  revertChoiceRejection,
+  revertConflictRecord,
+  revertDirectoryIntents,
+  revertDirectoryOutcomes,
+  revertReviewFingerprint,
+  shortSha,
+  type RevertTarget
+} from './revertCandidate.js';
 import type {
+  CommitChange,
+  CommitDetailResponse,
+  CommitDirectoryOutcome,
+  CommitListResponse,
+  CommitOrigin,
+  CommitRevertPackage,
+  CommitSummary,
   ConflictPreviewFile,
   ConflictRecord,
   ConflictResolutionKind,
@@ -29,10 +48,12 @@ import type {
   PerFileResolutionEntry,
   PushResult,
   RenamePair as ConflictRenamePair,
-  ResolveConflictResponse
+  ResolveConflictResponse,
+  RevertApplyResponse,
+  RevertPreviewResponse
 } from '../shared/types.js';
 import { AuthError, type AuthenticatedDevice } from './authService.js';
-import { GitCommandError, GitDurabilityError, GitMalformedPackError, GitMergeOwnershipError, GitService, sha256Hex, type GitDiffEntry, type GitMergeRename, type GitObjectReader, type MergeTreeResult } from './gitService.js';
+import { GitCommandError, GitDurabilityError, GitMalformedPackError, GitMergeOwnershipError, GitService, sha256Hex, type GitDiffEntry, type GitHistoryCommit, type GitMergeRename, type GitObjectReader, type MergeTreeResult } from './gitService.js';
 import { parseRenamePairs } from '../shared/validators.js';
 import { hasDurableDeletionRecord } from './metadataStore.js';
 import type { VaultLifecycleCoordinator } from './vaultLifecycleCoordinator.js';
@@ -58,6 +79,8 @@ function policyConflictPaths(error: PathPolicyViolation | InstanceType<typeof Ro
 const SIMILAR_RENAME_THRESHOLD = 0.72;
 const SIMILAR_RENAME_MAX_BYTES = 256 * 1024;
 const MAX_INTERACTIVE_REVIEW_BYTES = 512 * 1024;
+/** How far the `?batch=` deep link looks back for a commit carrying an `Obts-Batch` trailer. */
+const BATCH_TRAILER_SEARCH_LIMIT = 300;
 const REVIEW_TEXT_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 type RenameConfidence = 'git' | 'exact_blob' | 'similar_content' | 'explicit';
@@ -180,6 +203,67 @@ export function commitPreparedNameRepair(store: MetadataStore, db: MetadataDb, o
   });
   operation.status = 'committed';
   operation.result = { target_main: targetMain, event_seq: event.event_seq };
+  operation.updated_at = nowIso();
+  return true;
+}
+
+/**
+ * Community plugin bodies are sensitive: history and commit review keep them redacted until the owner
+ * explicitly reveals them with recent authentication.
+ */
+export function isSensitiveHistoryPath(path: string): boolean {
+  return path.startsWith('.obsidian/plugins/');
+}
+
+/**
+ * Commits one prepared `commit_revert` operation inside a metadata mutation. Shared by the live apply path
+ * and startup roll-forward; returns false when the prepared decision no longer matches metadata.
+ */
+export function commitPreparedRevert(store: MetadataStore, db: MetadataDb, operationId: string): boolean {
+  const operation = requireOperation(db, operationId);
+  const vault = db.vaults.find((candidate) => candidate.vault_id === operation.vault_id);
+  const manifest = operation.prepared_manifest ?? {};
+  const revertedSha = typeof manifest.revert_of === 'string' ? manifest.revert_of : null;
+  const previousMain = typeof manifest.previous_main === 'string' ? manifest.previous_main : null;
+  const targetMain = typeof manifest.target_main === 'string' ? manifest.target_main : null;
+  const actorUserId = typeof manifest.actor_user_id === 'string' ? manifest.actor_user_id : null;
+  const revertKind = typeof manifest.revert_kind === 'string' ? manifest.revert_kind : null;
+  const rawIntents = manifest.directory_intents;
+  const intents = Array.isArray(rawIntents) && rawIntents.every((intent): intent is DirectoryIntent =>
+    Boolean(intent) && typeof intent === 'object' && (intent.op === 'create' || intent.op === 'delete') && typeof intent.path === 'string')
+    ? rawIntents.map((intent) => ({ op: intent.op, path: intent.path })) : null;
+  if (!vault || operation.operation_type !== 'commit_revert' || operation.status !== 'prepared' ||
+      !revertedSha || !previousMain || !targetMain || !actorUserId || !revertKind || !intents ||
+      vault.current_main !== previousMain ||
+      operation.expected_refs['refs/heads/main'] !== previousMain ||
+      operation.target_refs['refs/heads/main'] !== targetMain || operation.target_commit !== targetMain) {
+    return false;
+  }
+  vault.current_main = targetMain;
+  vault.updated_at = nowIso();
+  const event = store.appendEvent(db, {
+    event_type: 'main_advanced', vault_id: operation.vault_id, resource_ids: {},
+    commit_cursors: { previous_main: previousMain, main: targetMain, reverted_commit: revertedSha },
+    payload: { decision: 'reverted', revert_of: revertedSha, revert_kind: revertKind, directory_intents: intents }
+  });
+  applyDirectoryIntents(db, operation.vault_id, intents, event.event_seq);
+  store.appendEvent(db, {
+    event_type: 'commit_reverted', vault_id: operation.vault_id, resource_ids: {},
+    commit_cursors: { previous_main: previousMain, main: targetMain, reverted_commit: revertedSha },
+    payload: { revert_of: revertedSha, revert_kind: revertKind }
+  });
+  db.audit_log.push({
+    audit_id: newId('aud'), actor_user_id: actorUserId, actor_device_id: null, vault_id: operation.vault_id,
+    action: 'commit_reverted', resource_class: 'vault', resource_id: revertedSha, created_at: nowIso()
+  });
+  operation.status = 'committed';
+  operation.result = {
+    decision: 'reverted',
+    revert_of: revertedSha,
+    revert_kind: revertKind,
+    revert_commit: targetMain,
+    event_seq: event.event_seq
+  };
   operation.updated_at = nowIso();
   return true;
 }
@@ -1109,45 +1193,7 @@ export class SyncService {
     }
     const device = requireDevice(db, conflict.device_id);
     const pathConflicts = await this.conflictReviewPaths(conflict);
-    const files: ConflictReviewFile[] = [];
-    for (const path of conflict.affected_paths) {
-      const [baseBlob, serverBlob, deviceBlob] = await Promise.all([
-        this.readOptionalBlob(vaultId, conflict.base_commit, path),
-        this.readOptionalBlob(vaultId, conflict.current_main, path),
-        this.readOptionalBlob(vaultId, conflict.device_commit, path)
-      ]);
-      if (baseBlob === null && serverBlob === null && deviceBlob === null) continue;
-      const baseContent = decodeReviewText(baseBlob);
-      const serverContent = decodeReviewText(serverBlob);
-      const deviceContent = decodeReviewText(deviceBlob);
-      const blobs = [baseBlob, serverBlob, deviceBlob];
-      const contentKind: ConflictReviewFile['content_kind'] = !blobs.every(
-        (blob, index) => blob === null || [baseContent, serverContent, deviceContent][index] !== null
-      )
-        ? 'binary'
-        : blobs.some((blob) => blob !== null && blob.byteLength > MAX_INTERACTIVE_REVIEW_BYTES)
-          ? 'large_text'
-          : 'text';
-      files.push({
-        path,
-        content_kind: contentKind,
-        base_content: contentKind === 'text' ? baseContent : null,
-        server_content: contentKind === 'text' ? serverContent : null,
-        device_content: contentKind === 'text' ? deviceContent : null,
-        base_bytes: baseBlob?.byteLength ?? null,
-        server_bytes: serverBlob?.byteLength ?? null,
-        device_bytes: deviceBlob?.byteLength ?? null,
-        base_sha256: baseBlob === null ? null : sha256Hex(baseBlob),
-        server_sha256: serverBlob === null ? null : sha256Hex(serverBlob),
-        device_sha256: deviceBlob === null ? null : sha256Hex(deviceBlob),
-        source_diff: contentKind === 'text'
-          ? buildSourceDiff(serverContent, deviceContent)
-          : contentKind === 'large_text'
-            ? 'Text preview unavailable because this conflict exceeds the interactive review limit.'
-            : 'Binary preview unavailable.',
-        rendered_markdown_diff: contentKind === 'text' && path.endsWith('.md') ? buildMarkdownReview(serverContent, deviceContent) : null
-      });
-    }
+    const files = await this.buildReviewFiles(conflict, () => false);
     const directoryConflicts = buildDirectoryConflictViews(conflict.directory_context);
     return {
       conflict,
@@ -1162,6 +1208,62 @@ export class SyncService {
         ? ['keep_server', 'use_device']
         : ['keep_server', 'use_device', 'keep_both_files', 'insert_both_blocks', 'manual', 'per_file']
     };
+  }
+
+  /**
+   * One review entry per affected path. `isRedacted` marks sensitive plugin bodies: their content is withheld and
+   * the review offers only whole-file outcomes for them.
+   */
+  private async buildReviewFiles(
+    conflict: DeepReadonly<ConflictRecord>,
+    isRedacted: (path: string) => boolean
+  ): Promise<ConflictReviewFile[]> {
+    const files: ConflictReviewFile[] = [];
+    for (const path of conflict.affected_paths) {
+      const [baseBlob, serverBlob, deviceBlob] = await Promise.all([
+        this.readOptionalBlob(conflict.vault_id, conflict.base_commit, path),
+        this.readOptionalBlob(conflict.vault_id, conflict.current_main, path),
+        this.readOptionalBlob(conflict.vault_id, conflict.device_commit, path)
+      ]);
+      if (baseBlob === null && serverBlob === null && deviceBlob === null) continue;
+      const redacted = isRedacted(path);
+      const baseContent = redacted ? null : decodeReviewText(baseBlob);
+      const serverContent = redacted ? null : decodeReviewText(serverBlob);
+      const deviceContent = redacted ? null : decodeReviewText(deviceBlob);
+      const blobs = [baseBlob, serverBlob, deviceBlob];
+      const contentKind: ConflictReviewFile['content_kind'] = !blobs.every(
+        (blob, index) => blob === null || [baseContent, serverContent, deviceContent][index] !== null
+      )
+        ? 'binary'
+        : blobs.some((blob) => blob !== null && blob.byteLength > MAX_INTERACTIVE_REVIEW_BYTES)
+          ? 'large_text'
+          : 'text';
+      files.push({
+        path,
+        content_kind: contentKind,
+        ...(redacted ? { content_redacted: true } : {}),
+        base_content: contentKind === 'text' ? baseContent : null,
+        server_content: contentKind === 'text' ? serverContent : null,
+        device_content: contentKind === 'text' ? deviceContent : null,
+        base_bytes: baseBlob?.byteLength ?? null,
+        server_bytes: serverBlob?.byteLength ?? null,
+        device_bytes: deviceBlob?.byteLength ?? null,
+        base_sha256: baseBlob === null ? null : sha256Hex(baseBlob),
+        server_sha256: serverBlob === null ? null : sha256Hex(serverBlob),
+        device_sha256: deviceBlob === null ? null : sha256Hex(deviceBlob),
+        source_diff: redacted
+          ? 'Sensitive plugin content stays hidden until you reveal it.'
+          : contentKind === 'text'
+            ? buildSourceDiff(serverContent, deviceContent)
+            : contentKind === 'large_text'
+              ? 'Text preview unavailable because this conflict exceeds the interactive review limit.'
+              : 'Binary preview unavailable.',
+        rendered_markdown_diff: redacted || contentKind !== 'text' || !path.endsWith('.md')
+          ? null
+          : buildMarkdownReview(serverContent, deviceContent)
+      });
+    }
+    return files;
   }
 
   async refreshConflictReviewPackage(input: {
@@ -1760,6 +1862,555 @@ export class SyncService {
         idempotent: false
       };
     }, true);
+  }
+
+  // ---- Commit-level revert (OBTS-SYNC-REVERT-001) ----
+
+  /** Newest-first canonical commit page; `batch` instead searches recent history for an `Obts-Batch` trailer. */
+  async listCommits(input: { vaultId: string; before: string | null; limit: number; batch: string | null }): Promise<CommitListResponse> {
+    const db = await this.store.snapshot();
+    const vault = requireVault(db, input.vaultId);
+    const context = this.commitOriginContext(db, input.vaultId);
+    if (input.batch !== null) {
+      const scanned = await this.git.firstParentPage(input.vaultId, { before: null, limit: BATCH_TRAILER_SEARCH_LIMIT });
+      const match = findBatchCommit(scanned, input.batch);
+      const commits: CommitSummary[] = [];
+      if (match) commits.push(await this.commitSummary(input.vaultId, match, context));
+      return {
+        current_main: vault.current_main,
+        commits,
+        next_cursor: null,
+        batch: {
+          batch: input.batch,
+          found: match !== null,
+          scanned: scanned.length,
+          exhausted: scanned.length < BATCH_TRAILER_SEARCH_LIMIT
+        }
+      };
+    }
+    const page = await this.git.firstParentPage(input.vaultId, { before: input.before, limit: input.limit });
+    const commits: CommitSummary[] = [];
+    for (const commit of page) commits.push(await this.commitSummary(input.vaultId, commit, context));
+    const last = page[page.length - 1]?.commit ?? null;
+    return {
+      current_main: vault.current_main,
+      commits,
+      next_cursor: page.length === input.limit ? last : null,
+      batch: null
+    };
+  }
+
+  async getCommitDetail(vaultId: string, sha: string): Promise<CommitDetailResponse> {
+    const db = await this.store.snapshot();
+    const vault = requireVault(db, vaultId);
+    const target = await this.revertTarget(vaultId, sha, vault.current_main);
+    const context = this.commitOriginContext(db, vaultId);
+    const detail = await this.git.commitDetails(vaultId, target.sha);
+    const directories = this.revertDirectoryOutcomesFor(db, vaultId, sha);
+    return {
+      sha: target.sha,
+      short_sha: shortSha(target.sha),
+      tree: detail?.tree ?? '',
+      first_parent: target.first_parent,
+      committed_at: target.committed_at,
+      author_name: detail?.authorName ?? '',
+      subject: target.subject,
+      origin: this.commitOriginFor(target.sha, detail, context),
+      current_main: vault.current_main,
+      changed_file_count: target.changed_file_count,
+      changes: await this.commitChanges(vaultId, target),
+      directory_outcomes: directories.outcomes,
+      directory_outcomes_available: directories.available,
+      revert: target.changed_file_count > 0
+        ? { supported: true, reason: null }
+        : { supported: false, reason: 'no_changes' }
+    };
+  }
+
+  /** What the revert workbench binds to: the commit's changed paths against current main's pre-commit bytes. */
+  async getRevertReviewPackage(
+    vaultId: string,
+    sha: string,
+    options: { revealSensitive: boolean }
+  ): Promise<CommitRevertPackage> {
+    const db = await this.store.snapshot();
+    const vault = requireVault(db, vaultId);
+    const target = await this.revertTarget(vaultId, sha, vault.current_main);
+    const record = revertConflictRecord(target, vault.current_main);
+    const redact = !options.revealSensitive;
+    const files = await this.buildReviewFiles(record, (path) => redact && isSensitiveHistoryPath(path));
+    const directories = this.revertDirectoryOutcomesFor(db, vaultId, sha);
+    const beforeLabel = target.first_parent === null ? 'Before the first commit' : `Before ${shortSha(target.sha)}`;
+    return {
+      mode: 'revert',
+      conflict: record,
+      stale: false,
+      expected_main: vault.current_main,
+      current_main: vault.current_main,
+      device_name: beforeLabel,
+      path_conflicts: await this.conflictReviewPaths(record),
+      files,
+      directory_conflicts: [],
+      choices: [...REVERT_CHOICES],
+      revert: {
+        sha: target.sha,
+        short_sha: shortSha(target.sha),
+        subject: target.subject,
+        committed_at: target.committed_at,
+        first_parent: target.first_parent,
+        changed_file_count: target.changed_file_count,
+        root_commit: target.first_parent === null
+      },
+      sides: {
+        current: { label: 'Current main', sha: vault.current_main },
+        before: { label: beforeLabel, sha: target.first_parent }
+      },
+      directory_outcomes: directories.outcomes,
+      directory_outcomes_available: directories.available,
+      sensitive_content_redacted: files.some((file) => file.content_redacted === true)
+    };
+  }
+
+  async previewRevert(input: {
+    vaultId: string;
+    sha: string;
+    expectedMain: string;
+    resolutionKind: ConflictResolutionKind;
+    manualFiles?: Record<string, string | null>;
+    manualFilePlan?: ManualFilePlanEntry[];
+    perFile?: PerFileResolutionEntry[];
+    revealSensitive: boolean;
+  }): Promise<RevertPreviewResponse> {
+    return await this.withVaultLock(input.vaultId, async () => {
+      const db = await this.store.snapshot();
+      const vault = requireVault(db, input.vaultId);
+      this.requireRevertAvailable(vault.status);
+      const target = await this.revertTarget(input.vaultId, input.sha, vault.current_main);
+      const record = await this.revertReviewedRecord(input.vaultId, target, input.expectedMain, vault.current_main);
+      this.validateRevertRequest(record, input);
+      const directories = this.revertDirectoryOutcomesFor(db, input.vaultId, input.sha);
+      const candidate = await this.buildRevertCandidate(record, vault.current_main, input);
+      await this.validateRevertTree(input.vaultId, candidate.appliedTree);
+      const reviewedTree = candidate.reviewed.tree;
+      const [reviewedBaseTree, currentTree] = await Promise.all([
+        this.git.treeHash(input.vaultId, input.expectedMain),
+        this.git.treeHash(input.vaultId, vault.current_main)
+      ]);
+      if (reviewedTree === reviewedBaseTree) {
+        throw new AuthError(409, 'revert_not_needed', 'These decisions would leave the vault unchanged.');
+      }
+      return {
+        sha: target.sha,
+        expected_main: input.expectedMain,
+        current_main: vault.current_main,
+        tree: reviewedTree,
+        review_fingerprint: revertReviewFingerprint({
+          sha: target.sha,
+          expected_main: input.expectedMain,
+          tree: reviewedTree,
+          directory_outcomes: directories.outcomes
+        }),
+        changes_main: reviewedTree !== currentTree,
+        files: await this.describeResolutionPreview(record, input.resolutionKind, candidate.reviewed),
+        directory_outcomes: directories.outcomes.map((outcome) => ({ ...outcome, outcome: 'revert' as const }))
+      };
+    });
+  }
+
+  async applyRevert(input: {
+    actorUserId: string;
+    vaultId: string;
+    sha: string;
+    expectedMain: string;
+    expectedTree: string;
+    reviewFingerprint: string;
+    resolutionKind: ConflictResolutionKind;
+    manualFiles?: Record<string, string | null>;
+    manualFilePlan?: ManualFilePlanEntry[];
+    perFile?: PerFileResolutionEntry[];
+    revealSensitive: boolean;
+  }): Promise<RevertApplyResponse> {
+    return await this.withVaultLock(input.vaultId, async () => {
+      const snapshot = await this.store.snapshot();
+      const vault = requireVault(snapshot, input.vaultId);
+      this.requireRevertAvailable(vault.status);
+      const applied = snapshot.sync_operations.find((operation) =>
+        operation.vault_id === input.vaultId &&
+        operation.operation_type === 'commit_revert' &&
+        operation.status === 'committed' &&
+        operation.prepared_manifest?.revert_of === input.sha &&
+        operation.target_commit === vault.current_main
+      );
+      if (applied) {
+        return {
+          status: 'reverted',
+          reverted_sha: input.sha,
+          revert_commit: vault.current_main,
+          previous_main: typeof applied.prepared_manifest?.previous_main === 'string'
+            ? applied.prepared_manifest.previous_main
+            : vault.current_main,
+          main: vault.current_main,
+          event_seq: this.latestEventSeq(input.vaultId, snapshot),
+          idempotent: true
+        };
+      }
+      const target = await this.revertTarget(input.vaultId, input.sha, vault.current_main);
+      const head = input.sha === vault.current_main ? null : await this.git.commitDetails(input.vaultId, vault.current_main);
+      if (head && new RegExp(`^revert_of=${input.sha}$`, 'mu').test(head.body)) {
+        return {
+          status: 'reverted',
+          reverted_sha: input.sha,
+          revert_commit: vault.current_main,
+          previous_main: head.parentCommit ?? vault.current_main,
+          main: vault.current_main,
+          event_seq: this.latestEventSeq(input.vaultId, snapshot),
+          idempotent: true
+        };
+      }
+      const record = await this.revertReviewedRecord(input.vaultId, target, input.expectedMain, vault.current_main);
+      this.validateRevertRequest(record, input);
+      const directories = this.revertDirectoryOutcomesFor(snapshot, input.vaultId, input.sha);
+      const candidate = await this.buildRevertCandidate(record, vault.current_main, input);
+      if (candidate.reviewed.tree !== input.expectedTree) {
+        throw new AuthError(409, 'stale_revert_preview', 'The reviewed revert result changed; review the result again.');
+      }
+      const fingerprint = revertReviewFingerprint({
+        sha: target.sha,
+        expected_main: input.expectedMain,
+        tree: candidate.reviewed.tree,
+        directory_outcomes: directories.outcomes
+      });
+      if (fingerprint !== input.reviewFingerprint) {
+        throw new AuthError(409, 'stale_revert_preview', 'The reviewed revert result changed; review the result again.');
+      }
+      const tree = candidate.appliedTree;
+      if (tree === await this.git.treeHash(input.vaultId, vault.current_main)) {
+        throw new AuthError(409, 'revert_not_needed', 'These decisions would leave the vault unchanged.');
+      }
+      await this.validateRevertTree(input.vaultId, tree);
+      await this.requireRevertRootIgnoreAdmission(input.vaultId, tree, vault.current_main);
+      const intents = revertDirectoryIntents(directories.outcomes);
+
+      const preparation = await this.store.mutate((db) => {
+        const mutableVault = requireVault(db, input.vaultId);
+        this.requireRevertAvailable(mutableVault.status);
+        if (mutableVault.current_main !== vault.current_main) {
+          throw new AuthError(409, 'stale_revert_review', 'Vault main changed; reload the commit and review again.');
+        }
+        const operation = this.store.startOperation(db, {
+          vault_id: input.vaultId,
+          device_id: null,
+          operation_type: 'commit_revert',
+          expected_refs: { 'refs/heads/main': mutableVault.current_main },
+          target_refs: { 'refs/heads/main': null },
+          target_commit: null
+        });
+        operation.status = 'prepared';
+        operation.prepared_manifest = {
+          revert_of: target.sha,
+          revert_kind: input.resolutionKind,
+          previous_main: mutableVault.current_main,
+          reviewed_main: input.expectedMain,
+          target_tree: tree,
+          actor_user_id: input.actorUserId,
+          directory_intents: intents,
+          directory_outcomes: directories.outcomes
+        };
+        operation.updated_at = nowIso();
+        return { operationId: operation.operation_id, previousMain: mutableVault.current_main };
+      });
+
+      let revertCommit: string;
+      try {
+        revertCommit = await this.git.createRevertMergeCommitObject({
+          vaultId: input.vaultId,
+          tree,
+          expectedMain: preparation.previousMain,
+          revertedCommit: target.sha,
+          subject: `Revert ${shortSha(target.sha)}: ${target.subject}`,
+          resolutionKind: input.resolutionKind,
+          userId: input.actorUserId
+        });
+        await this.prepareRevertRefUpdate(preparation.operationId, revertCommit);
+        await this.git.updateRef(input.vaultId, 'refs/heads/main', revertCommit, preparation.previousMain);
+      } catch (error) {
+        await this.abortOperation(preparation.operationId, 'revert_git_error');
+        throw error;
+      }
+
+      const eventSeq = await this.store.mutate((db) => {
+        const operation = requireOperation(db, preparation.operationId);
+        operation.target_refs = { 'refs/heads/main': revertCommit };
+        operation.target_commit = revertCommit;
+        operation.prepared_manifest = { ...(operation.prepared_manifest ?? {}), target_main: revertCommit };
+        if (!commitPreparedRevert(this.store, db, preparation.operationId)) {
+          throw new AuthError(409, 'stale_revert_review', 'The vault changed while applying this revert; reload the commit and review again.');
+        }
+        return typeof operation.result?.event_seq === 'number' ? operation.result.event_seq : this.latestEventSeq(input.vaultId, db);
+      });
+
+      this.log.emit('info', 'commit_reverted', {
+        vault_id: input.vaultId, resolution: input.resolutionKind, user_id: input.actorUserId
+      });
+      this.scheduleGitMaintenance(input.vaultId);
+      return {
+        status: 'reverted',
+        reverted_sha: target.sha,
+        revert_commit: revertCommit,
+        previous_main: preparation.previousMain,
+        main: revertCommit,
+        event_seq: eventSeq,
+        idempotent: false
+      };
+    }, true);
+  }
+
+  private requireRevertAvailable(status: 'active' | 'blocked_integrity' | 'deleting'): void {
+    if (status === 'blocked_integrity') {
+      throw new AuthError(409, 'blocked_integrity', 'Vault persistent state failed integrity checks.');
+    }
+    if (status === 'deleting') {
+      throw new AuthError(409, 'vault_deleting', 'Vault deletion is in progress.');
+    }
+  }
+
+  /** Resolves the commit being reverted, requiring it to exist and be part of the current canonical history. */
+  private async revertTarget(vaultId: string, sha: string, currentMain: string): Promise<RevertTarget> {
+    if (!/^[0-9a-f]{40}$/u.test(sha)) {
+      throw new AuthError(404, 'not_found', 'Resource not found.');
+    }
+    const detail = await this.git.commitDetails(vaultId, sha);
+    if (!detail) {
+      throw new AuthError(404, 'not_found', 'Resource not found.');
+    }
+    if (sha !== currentMain && !(await this.git.isAncestor(vaultId, sha, currentMain))) {
+      throw new AuthError(404, 'not_found', 'Resource not found.');
+    }
+    const firstParent = detail.parentCommit;
+    const beforeTree = firstParent ?? EMPTY_TREE_OID;
+    const changed = await this.git.changedPaths(vaultId, beforeTree, sha);
+    const affectedPaths = [...new Set(
+      changed.flatMap((entry) => (entry.oldPath ? [entry.oldPath, entry.path] : [entry.path]))
+    )].sort();
+    return {
+      vault_id: vaultId,
+      sha,
+      first_parent: firstParent,
+      before_tree: beforeTree,
+      subject: detail.subject,
+      committed_at: detail.authorDate,
+      changed_file_count: changed.length,
+      affected_paths: affectedPaths
+    };
+  }
+
+  /**
+   * The review record for the main the client reviewed. A main advance that touches nothing reviewed keeps the
+   * review current (ADR 0022); anything else is stale and must be reloaded.
+   */
+  private async revertReviewedRecord(
+    vaultId: string,
+    target: RevertTarget,
+    expectedMain: string,
+    currentMain: string
+  ): Promise<ConflictRecord> {
+    if (target.changed_file_count === 0) {
+      throw new AuthError(409, 'revert_not_needed', 'This commit changed no paths, so there is nothing to revert.');
+    }
+    if (
+      !(await this.git.commitExists(vaultId, expectedMain)) ||
+      (expectedMain !== currentMain && !(await this.git.isAncestor(vaultId, expectedMain, currentMain)))
+    ) {
+      throw new AuthError(409, 'stale_revert_review', 'The reviewed main is no longer in this vault history; reload the commit and review again.');
+    }
+    const record = revertConflictRecord(target, expectedMain);
+    if (await this.reviewedMainAdvanceOverlaps(record, currentMain)) {
+      throw new AuthError(409, 'stale_revert_review', 'Main advanced over this commit; reload the commit and review again.');
+    }
+    return record;
+  }
+
+  private validateRevertRequest(
+    record: ConflictRecord,
+    input: {
+      resolutionKind: ConflictResolutionKind;
+      manualFiles?: Record<string, string | null> | undefined;
+      perFile?: PerFileResolutionEntry[] | undefined;
+      revealSensitive: boolean;
+    }
+  ): void {
+    const rejection = revertChoiceRejection(input.resolutionKind);
+    if (rejection) throw new AuthError(400, 'invalid_revert', rejection);
+    for (const entry of input.perFile ?? []) {
+      const entryRejection = revertChoiceRejection(entry.choice);
+      if (entryRejection) throw new AuthError(400, 'invalid_revert', entryRejection);
+    }
+    if (input.revealSensitive) return;
+    const sensitive = record.affected_paths.filter(isSensitiveHistoryPath);
+    if (sensitive.length === 0) return;
+    const decidedByContent = input.resolutionKind === 'manual'
+      ? record.affected_paths
+      : (input.perFile ?? []).filter((entry) => entry.choice === 'manual').flatMap((entry) => entry.paths);
+    if (sensitive.some((path) => decidedByContent.includes(path))) {
+      throw new AuthError(400, 'invalid_revert', 'Sensitive plugin content stays redacted; reveal it before choosing lines or editing content.');
+    }
+  }
+
+  private async buildRevertCandidate(
+    record: ConflictRecord,
+    effectiveMain: string,
+    request: ResolutionRequest
+  ): Promise<{ reviewed: ResolutionArtifacts; appliedTree: string }> {
+    try {
+      return await this.buildResolutionCandidate(record, effectiveMain, request);
+    } catch (error) {
+      if (error instanceof AuthError && error.code === 'invalid_resolution') {
+        throw new AuthError(400, 'invalid_revert', error.message);
+      }
+      if (error instanceof AuthError && error.code === 'stale_conflict_review') {
+        throw new AuthError(409, 'stale_revert_review', 'Main advanced over this commit; reload the commit and review again.');
+      }
+      throw error;
+    }
+  }
+
+  private async validateRevertTree(vaultId: string, tree: string): Promise<void> {
+    try {
+      await this.git.validateTreeRootIgnorePolicy(vaultId, tree, this.maxUploadBytes);
+    } catch (error) {
+      if (error instanceof PathPolicyViolation || error instanceof RootIgnorePolicyError) {
+        const rejectedPath = policyConflictPaths(error)[0];
+        throw new AuthError(409, 'revert_excluded_path', 'The reverted result would include a path the root policy excludes.',
+          rejectedPath === undefined ? undefined : { path: rejectedPath });
+      }
+      throw error;
+    }
+  }
+
+  private async requireRevertRootIgnoreAdmission(vaultId: string, tree: string, currentMain: string): Promise<void> {
+    const [targetPolicy, currentPolicy] = await Promise.all([
+      this.git.readRootIgnoreBlob(vaultId, tree),
+      this.git.readRootIgnoreBlob(vaultId, currentMain)
+    ]);
+    if (targetPolicy.oid === currentPolicy.oid) return;
+    const db = await this.store.snapshot();
+    const incompatible = db.devices.find(
+      (device) => device.vault_id === vaultId && device.status !== 'revoked' && device.path_capabilities?.root_ignore !== true
+    );
+    if (incompatible) {
+      throw new AuthError(409, 'root_ignore_capability_required', 'Update every paired device before changing root .gitignore.');
+    }
+  }
+
+  private async prepareRevertRefUpdate(operationId: string, revertCommit: string): Promise<void> {
+    await this.store.mutate((db) => {
+      const operation = requireOperation(db, operationId);
+      if (operation.status !== 'prepared') {
+        throw new Error(`Operation cannot prepare revert ref update from status ${operation.status}.`);
+      }
+      operation.target_refs = { 'refs/heads/main': revertCommit };
+      operation.target_commit = revertCommit;
+      operation.prepared_manifest = {
+        ...(operation.prepared_manifest ?? {}),
+        target_main: revertCommit,
+        target_refs: { 'refs/heads/main': revertCommit },
+        target_commit: revertCommit
+      };
+      operation.updated_at = nowIso();
+    });
+  }
+
+  /** Inverted directory intents of the commit's retained `main_advanced` event; unavailable once it is pruned. */
+  private revertDirectoryOutcomesFor(
+    db: Pick<DeepReadonly<MetadataDb>, 'events'>,
+    vaultId: string,
+    sha: string
+  ): { outcomes: CommitDirectoryOutcome[]; available: boolean } {
+    const event = db.events.find(
+      (candidate) => candidate.vault_id === vaultId &&
+        candidate.event_type === 'main_advanced' &&
+        candidate.commit_cursors.main === sha
+    );
+    if (!event) return { outcomes: [], available: false };
+    const raw = event.payload.directory_intents;
+    const intents = Array.isArray(raw)
+      ? raw.filter((intent): intent is DirectoryIntent =>
+          Boolean(intent) && typeof intent === 'object' &&
+          (intent.op === 'create' || intent.op === 'delete') && typeof intent.path === 'string')
+        .map((intent) => ({ op: intent.op, path: intent.path }))
+      : [];
+    return { outcomes: revertDirectoryOutcomes(intents), available: true };
+  }
+
+  private async commitChanges(vaultId: string, target: RevertTarget): Promise<CommitChange[]> {
+    const changed = await this.git.changedPaths(vaultId, target.before_tree, target.sha);
+    return changed.map((entry) => {
+      const status = entry.status.startsWith('A')
+        ? 'added' as const
+        : entry.status.startsWith('D')
+          ? 'deleted' as const
+          : entry.status.startsWith('R') || entry.status.startsWith('C')
+            ? 'renamed' as const
+            : 'modified' as const;
+      return { status, path: entry.path, old_path: entry.oldPath ?? null };
+    }).sort((left, right) => left.path.localeCompare(right.path));
+  }
+
+  private commitOriginContext(
+    db: DeepReadonly<MetadataDb>,
+    vaultId: string
+  ): { events: Map<string, CommitOriginEvent>; devices: Map<string, { device_id: string; device_name: string }> } {
+    const events = new Map<string, CommitOriginEvent>();
+    for (const event of db.events) {
+      if (event.vault_id !== vaultId || event.event_type !== 'main_advanced') continue;
+      const main = event.commit_cursors.main;
+      if (typeof main === 'string' && !events.has(main)) {
+        events.set(main, commitOriginEvent(event.payload, event.resource_ids.device_id ?? null));
+      }
+    }
+    const devices = new Map(
+      db.devices
+        .filter((device) => device.vault_id === vaultId)
+        .map((device) => [device.device_id, { device_id: device.device_id, device_name: device.device_name }] as const)
+    );
+    return { events, devices };
+  }
+
+  private commitOriginFor(
+    sha: string,
+    detail: GitHistoryCommit | null,
+    context: { events: Map<string, CommitOriginEvent>; devices: Map<string, { device_id: string; device_name: string }> }
+  ): CommitOrigin {
+    const event = context.events.get(sha) ?? null;
+    const trailerDeviceId = detail ? /^device_id=(.+)$/mu.exec(detail.body)?.[1] ?? null : null;
+    const deviceId = event?.device_id ?? trailerDeviceId;
+    const device = deviceId ? context.devices.get(deviceId) ?? null : null;
+    return commitOrigin({
+      subject: detail?.subject ?? '',
+      body: detail?.body ?? '',
+      author_name: detail?.authorName ?? '',
+      device,
+      event
+    });
+  }
+
+  private async commitSummary(
+    vaultId: string,
+    commit: GitHistoryCommit,
+    context: { events: Map<string, CommitOriginEvent>; devices: Map<string, { device_id: string; device_name: string }> }
+  ): Promise<CommitSummary> {
+    const changed = await this.git.changedPaths(vaultId, commit.parentCommit ?? EMPTY_TREE_OID, commit.commit);
+    return {
+      sha: commit.commit,
+      short_sha: shortSha(commit.commit),
+      tree: commit.tree,
+      first_parent: commit.parentCommit,
+      committed_at: commit.authorDate,
+      author_name: commit.authorName,
+      subject: commit.subject,
+      changed_file_count: changed.length,
+      origin: this.commitOriginFor(commit.commit, commit, context)
+    };
   }
 
   private async finishExistingDeviceCommit(
