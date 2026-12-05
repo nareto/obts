@@ -3582,6 +3582,36 @@ async fn postgres_include_images_returns_canvas_images_and_node_scoping() {
 
 #[tokio::test]
 #[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_quoted_uid_resolves_like_a_read_reports_it() {
+    let f = Fixture::new().await;
+    let uid = "01JF8Z3T9K4Q7X2V6MB1NC5RTD";
+    std::fs::create_dir_all(f.root.path().join("Areas/Project")).unwrap();
+    std::fs::write(
+        f.root.path().join("Areas/Project/Quoted.md"),
+        format!("---\nuid: \" {uid} \"\n---\n\n# Quoted\n"),
+    )
+    .unwrap();
+    f.project().await;
+
+    let file = f
+        .service
+        .get_note(
+            &admin(),
+            &crate::model::NoteId::new("Areas/Project/Quoted.md"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(file.uid.as_deref(), Some(uid), "reads trim the uid");
+    let resolved = f
+        .service
+        .resolve_file_reference(&admin(), uid)
+        .await
+        .expect("a uid lookup trims the same way");
+    assert_eq!(resolved.id.as_str(), "Areas/Project/Quoted.md");
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
 async fn postgres_list_and_graph_reads_report_uid() {
     let f = Fixture::new().await;
     let source_uid = "01JF8Z3T9K4Q7X2V6MB1NC5RTA";
