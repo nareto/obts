@@ -157,6 +157,12 @@ describe('OpenAPI Phase 3 contract', () => {
       '/vaults/{vault_id}/history/query',
       '/vaults/{vault_id}/history/version',
       '/vaults/{vault_id}/history/restore',
+      '/vaults/{vault_id}/history/commits',
+      '/vaults/{vault_id}/history/commits/{sha}',
+      '/vaults/{vault_id}/history/commits/{sha}/revert',
+      '/vaults/{vault_id}/history/commits/{sha}/revert/reveal',
+      '/vaults/{vault_id}/history/commits/{sha}/revert/preview',
+      '/vaults/{vault_id}/history/commits/{sha}/revert/apply',
       '/vaults/{vault_id}/diagnostics/export',
       '/vaults/{vault_id}/maintenance/git-gc/start',
       '/vaults/{vault_id}/events'
@@ -450,5 +456,54 @@ describe('OpenAPI Phase 3 contract', () => {
     expect(document.components.schemas.MaintenanceRow.properties.last_checked_at.oneOf).toEqual(
       expect.arrayContaining([{ type: 'null' }])
     );
+  });
+
+  it('declares the commit revert surface, its schemas and its new event and history kinds', async () => {
+    const document = parse(await readFile(join(process.cwd(), 'openapi', 'openapi.yaml'), 'utf8')) as {
+      paths: Record<string, Record<string, { responses?: Record<string, unknown>; requestBody?: unknown }>>;
+      components: { schemas: Record<string, any> };
+    };
+    for (const path of [
+      '/vaults/{vault_id}/history/commits',
+      '/vaults/{vault_id}/history/commits/{sha}',
+      '/vaults/{vault_id}/history/commits/{sha}/revert',
+      '/vaults/{vault_id}/history/commits/{sha}/revert/reveal',
+      '/vaults/{vault_id}/history/commits/{sha}/revert/preview',
+      '/vaults/{vault_id}/history/commits/{sha}/revert/apply'
+    ]) {
+      expect(document.paths[path]).toBeDefined();
+    }
+    expect(document.paths['/vaults/{vault_id}/history/commits']?.get?.responses).toHaveProperty('200');
+    expect(document.paths['/vaults/{vault_id}/history/commits/{sha}/revert/preview']?.post?.responses).toHaveProperty('409');
+    expect(document.paths['/vaults/{vault_id}/history/commits/{sha}/revert/apply']?.post?.responses).toHaveProperty('409');
+    expect(document.paths['/vaults/{vault_id}/history/commits/{sha}/revert/reveal']?.post?.responses).toHaveProperty('403');
+
+    const schemas = document.components.schemas;
+    for (const name of [
+      'CommitOrigin',
+      'CommitSummary',
+      'CommitListResponse',
+      'CommitDetailResponse',
+      'CommitChange',
+      'CommitDirectoryOutcome',
+      'CommitRevertPackage',
+      'RevertPreviewRequest',
+      'RevertApplyRequest',
+      'RevertPreviewResponse',
+      'RevertApplyResponse'
+    ]) {
+      expect(schemas[name], name).toBeDefined();
+    }
+    expect(schemas.CommitOrigin!.properties.kind.enum).toEqual(
+      expect.arrayContaining(['device', 'merge', 'conflict_resolution', 'restore', 'revert', 'name_repair', 'sync_settings', 'unknown'])
+    );
+    expect(schemas.CommitOrigin!.properties).toHaveProperty('trailer_origin');
+    expect(schemas.CommitOrigin!.properties).toHaveProperty('batch');
+    expect(schemas.NoteHistoryVersion!.properties.operation_type.enum).toContain('revert');
+    expect(schemas.NoteHistoryVersion!.properties).toHaveProperty('revert_of');
+    expect(schemas.EventEnvelope!.properties.event_type.enum).toContain('commit_reverted');
+    expect(schemas.ConflictReviewFile!.properties).toHaveProperty('content_redacted');
+    expect(schemas.RevertApplyRequest!.allOf).toHaveLength(2);
+    expect(schemas.RevertApplyRequest!.allOf[1].required).toEqual(['expected_tree', 'review_fingerprint']);
   });
 });
