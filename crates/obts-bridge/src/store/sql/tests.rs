@@ -3582,6 +3582,108 @@ async fn postgres_include_images_returns_canvas_images_and_node_scoping() {
 
 #[tokio::test]
 #[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_list_and_graph_reads_report_uid() {
+    let f = Fixture::new().await;
+    let source_uid = "01JF8Z3T9K4Q7X2V6MB1NC5RTA";
+    let target_uid = "01JF8Z3T9K4Q7X2V6MB1NC5RTB";
+    std::fs::create_dir_all(f.root.path().join("Areas")).unwrap();
+    std::fs::write(
+        f.root.path().join("Areas/Source.md"),
+        format!("---\nuid: {source_uid}\n---\n\n# Source\n\n[[Areas/Target.md]]\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        f.root.path().join("Areas/Target.md"),
+        format!("---\nuid: {target_uid}\n---\n\n# Target\n"),
+    )
+    .unwrap();
+    f.project().await;
+
+    let listed = f
+        .service
+        .query_notes(
+            &admin(),
+            QueryNotesRequest {
+                sort_by: Some(NoteSortField::Title),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let uids = listed
+        .notes
+        .iter()
+        .map(|note| (note.id.as_str().to_string(), note.uid.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        uids,
+        vec![
+            ("Areas/Source.md".to_string(), Some(source_uid.to_string())),
+            ("Areas/Target.md".to_string(), Some(target_uid.to_string())),
+        ]
+    );
+
+    let neighbors = f
+        .service
+        .neighbors(
+            &admin(),
+            &crate::model::NoteId::new("Areas/Source.md"),
+            1,
+            NeighborDirection::Outgoing,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        neighbors
+            .nodes
+            .iter()
+            .map(|node| node.uid.as_deref())
+            .collect::<Vec<_>>(),
+        vec![Some(target_uid)]
+    );
+
+    let backlinks = f
+        .service
+        .backlinks(&admin(), &crate::model::NoteId::new("Areas/Target.md"))
+        .await
+        .unwrap();
+    assert_eq!(
+        backlinks
+            .backlinks
+            .iter()
+            .map(|entry| entry.uid.as_deref())
+            .collect::<Vec<_>>(),
+        vec![Some(source_uid)]
+    );
+
+    let base = f
+        .service
+        .query_base(
+            &admin(),
+            crate::base_query::QueryBaseRequest {
+                base_query: "views:\n  - type: table\n    order: [file.name]\n".to_string(),
+                view: None,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+    let rows = base
+        .rows
+        .iter()
+        .map(|row| (row.note_id.as_str().to_string(), row.uid.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        vec![
+            ("Areas/Source.md".to_string(), Some(source_uid.to_string())),
+            ("Areas/Target.md".to_string(), Some(target_uid.to_string())),
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
 async fn postgres_created_files_receive_a_uid_that_reads_return() {
     let f = Fixture::new().await;
     f.project().await;

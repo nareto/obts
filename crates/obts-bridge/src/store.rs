@@ -182,6 +182,7 @@ struct PreparedNoteUpsert {
 #[derive(Debug, Clone)]
 pub struct UnscopedRecentNoteSummary {
     pub id: NoteId,
+    pub uid: Option<String>,
     pub title: String,
     pub heading_title: Option<String>,
     pub summary: String,
@@ -200,6 +201,10 @@ pub struct UnscopedRecentNoteSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct RecentNoteSummary {
     pub id: NoteId,
+    /// Stable reference from `uid` frontmatter, so a listed note can be named
+    /// by uid on the next read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heading_title: Option<String>,
@@ -319,6 +324,7 @@ pub enum NeighborDirection {
 #[derive(Debug, Clone)]
 pub struct UnscopedNeighborNode {
     pub id: NoteId,
+    pub uid: Option<String>,
     pub title: String,
     pub depth: usize,
     pub link_context: String,
@@ -329,6 +335,8 @@ pub struct UnscopedNeighborNode {
 #[derive(Debug, Clone, Serialize)]
 pub struct NeighborNode {
     pub id: NoteId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub title: String,
     pub depth: usize,
     pub link_context: String,
@@ -353,6 +361,7 @@ pub struct NeighborsResponse {
 #[derive(Debug, Clone)]
 pub struct UnscopedBacklinkEntry {
     pub id: NoteId,
+    pub uid: Option<String>,
     pub title: String,
     pub context: String,
 }
@@ -360,6 +369,8 @@ pub struct UnscopedBacklinkEntry {
 #[derive(Debug, Clone, Serialize)]
 pub struct BacklinkEntry {
     pub id: NoteId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub title: String,
     pub context: String,
 }
@@ -393,6 +404,7 @@ impl UnscopedRecentNoteSummary {
     pub fn into_summary(self) -> RecentNoteSummary {
         RecentNoteSummary {
             id: self.id,
+            uid: self.uid,
             title: self.title,
             heading_title: self.heading_title,
             summary: self.summary,
@@ -425,6 +437,7 @@ impl UnscopedNeighborNode {
     pub fn into_node(self) -> NeighborNode {
         NeighborNode {
             id: self.id,
+            uid: self.uid,
             title: self.title,
             depth: self.depth,
             link_context: self.link_context,
@@ -454,6 +467,7 @@ impl UnscopedBacklinkEntry {
     pub fn into_entry(self) -> BacklinkEntry {
         BacklinkEntry {
             id: self.id,
+            uid: self.uid,
             title: self.title,
             context: self.context,
         }
@@ -2523,6 +2537,7 @@ impl VaultStore {
             })
             .map(|note| BaseQueryCandidate {
                 id: note.id.clone(),
+                uid: frontmatter_uid(&note.frontmatter),
                 path: note.path.clone(),
                 title: note.title.clone(),
                 frontmatter: note.frontmatter.clone(),
@@ -5581,6 +5596,16 @@ fn get_vault_file_from_inner(guard: &StoreInner, path: &str) -> Option<VaultFile
     })
 }
 
+/// The stable `uid` a note's frontmatter carries, trimmed as reads report it.
+pub(crate) fn frontmatter_uid(frontmatter: &Value) -> Option<String> {
+    frontmatter
+        .get("uid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|uid| !uid.is_empty())
+        .map(str::to_string)
+}
+
 /// The `uid` a vault file carries: Markdown frontmatter `uid` or canvas
 /// `metadata.frontmatter.uid`. Bases files carry none.
 pub(crate) fn uid_from_content(path: &str, content: &str) -> Option<String> {
@@ -6171,6 +6196,7 @@ fn get_note_from_inner(
 fn build_recent_note_summary(guard: &StoreInner, note: &StoredNote) -> UnscopedRecentNoteSummary {
     UnscopedRecentNoteSummary {
         id: note.id.clone(),
+        uid: frontmatter_uid(&note.frontmatter),
         title: title_from_note_id(note.id.as_str()),
         heading_title: note.heading_title.clone(),
         summary: note.summary.clone(),
@@ -6386,6 +6412,7 @@ fn neighbors_from_inner(
         .filter_map(|(id, node_depth)| {
             let (parent, node_direction) = parents.get(id)?;
             let note = guard.notes.get(id);
+            let uid = note.and_then(|note| frontmatter_uid(&note.frontmatter));
             let title = title_from_note_id(id.as_str());
             let is_hub = note.is_some_and(|n| is_hub_note(guard, n));
             let context = match node_direction {
@@ -6399,6 +6426,7 @@ fn neighbors_from_inner(
             Some((
                 id.clone(),
                 *node_depth,
+                uid,
                 title,
                 context,
                 is_hub,
@@ -6410,17 +6438,20 @@ fn neighbors_from_inner(
 
     let nodes = node_specs
         .into_iter()
-        .map(|(id, node_depth, title, context, is_hub, node_direction)| {
-            UnscopedNeighborNode {
-                id,
-                title,
-                depth: node_depth,
-                link_context: context,
-                is_hub,
-                direction: node_direction,
-            }
-            .into_node()
-        })
+        .map(
+            |(id, node_depth, uid, title, context, is_hub, node_direction)| {
+                UnscopedNeighborNode {
+                    id,
+                    uid,
+                    title,
+                    depth: node_depth,
+                    link_context: context,
+                    is_hub,
+                    direction: node_direction,
+                }
+                .into_node()
+            },
+        )
         .collect::<Vec<_>>();
 
     let mut edges = guard
@@ -6468,6 +6499,10 @@ fn backlinks_from_inner(
             UnscopedBacklinkEntry {
                 title: title_from_note_id(source_id.as_str()),
                 context: link_context_between(guard, &source_id, target).unwrap_or_default(),
+                uid: guard
+                    .notes
+                    .get(&source_id)
+                    .and_then(|note| frontmatter_uid(&note.frontmatter)),
                 id: source_id,
             }
             .into_entry()
@@ -8994,5 +9029,150 @@ views:
             &policy_note("Notes/Note.md"),
             now
         ));
+    }
+}
+
+#[cfg(test)]
+mod list_uid_tests {
+    use std::collections::BTreeMap;
+
+    use chrono::Utc;
+    use serde_json::json;
+
+    use super::{LinkInput, NoteInput, QueryBaseRequest, QueryNotesRequest, VaultStore};
+    use crate::authorization::{AccessPolicy, AuthContext, ContextName};
+    use crate::model::NoteId;
+
+    const SOURCE_UID: &str = "01JF8Z3T9K4Q7X2V6MB1NC5RTA";
+    const TARGET_UID: &str = "01JF8Z3T9K4Q7X2V6MB1NC5RTB";
+
+    async fn store() -> VaultStore {
+        let store = VaultStore::new(10);
+        store
+            .set_authorization_config(BTreeMap::from([(
+                "admin".to_string(),
+                AccessPolicy::admin(),
+            )]))
+            .await;
+        for (path, uid, links) in [
+            ("Areas/Source.md", SOURCE_UID, vec!["Areas/Target.md"]),
+            ("Areas/Target.md", TARGET_UID, vec![]),
+        ] {
+            store
+                .upsert_note(NoteInput {
+                    id: NoteId::new(path),
+                    title: path
+                        .trim_end_matches(".md")
+                        .rsplit('/')
+                        .next()
+                        .unwrap()
+                        .into(),
+                    content: "# Body\n".into(),
+                    frontmatter: json!({"uid": uid}),
+                    tags: Vec::new(),
+                    couchdb_rev: "rev-1".into(),
+                    created_at: Some(Utc::now()),
+                    updated_at: Utc::now(),
+                    embedding: None,
+                    links: links
+                        .into_iter()
+                        .enumerate()
+                        .map(|(position, target)| LinkInput {
+                            target_id: NoteId::new(target),
+                            context_text: String::new(),
+                            position,
+                        })
+                        .collect(),
+                })
+                .await;
+        }
+        store
+    }
+
+    fn admin() -> AuthContext {
+        AuthContext::new(ContextName::new("admin"), "test:admin".into())
+    }
+
+    #[tokio::test]
+    async fn list_and_graph_reads_report_the_uid_of_each_note() {
+        let store = store().await;
+        let auth = admin();
+
+        let listed = store
+            .query_notes_for_policy(
+                &auth,
+                QueryNotesRequest {
+                    sort_by: Some(super::NoteSortField::Title),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let uids = listed
+            .notes
+            .iter()
+            .map(|note| (note.id.as_str().to_string(), note.uid.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            uids,
+            vec![
+                ("Areas/Source.md".to_string(), Some(SOURCE_UID.to_string())),
+                ("Areas/Target.md".to_string(), Some(TARGET_UID.to_string())),
+            ]
+        );
+
+        let neighbors = store
+            .neighbors_for_policy(
+                &auth,
+                &NoteId::new("Areas/Source.md"),
+                1,
+                super::NeighborDirection::Outgoing,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            neighbors
+                .nodes
+                .iter()
+                .map(|node| node.uid.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some(TARGET_UID)]
+        );
+
+        let backlinks = store
+            .backlinks_for_policy(&auth, &NoteId::new("Areas/Target.md"))
+            .await
+            .unwrap();
+        assert_eq!(
+            backlinks
+                .backlinks
+                .iter()
+                .map(|entry| entry.uid.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some(SOURCE_UID)]
+        );
+
+        let base = store
+            .query_base_for_policy(
+                &auth,
+                QueryBaseRequest {
+                    base_query: "views:\n  - type: table\n    order: [file.name]\n".to_string(),
+                    view: None,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        let rows = base
+            .rows
+            .iter()
+            .map(|row| (row.note_id.as_str().to_string(), row.uid.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            vec![
+                ("Areas/Source.md".to_string(), Some(SOURCE_UID.to_string())),
+                ("Areas/Target.md".to_string(), Some(TARGET_UID.to_string())),
+            ]
+        );
     }
 }

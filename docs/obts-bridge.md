@@ -148,7 +148,7 @@ Containers do not automatically inherit the host timezone. Configure the runtime
 
 ## References and uids
 
-Every note and canvas the Bridge creates gets a stable ULID `uid` (Markdown `uid` frontmatter, canvas `metadata.frontmatter.uid`), a caller-supplied uid is kept, and every note and vault-file read returns the uid the file carries. Bases files carry none.
+Every note and canvas the Bridge creates gets a stable ULID `uid` (Markdown `uid` frontmatter, canvas `metadata.frontmatter.uid`), a caller-supplied uid is kept, every note and vault-file read returns the uid the file carries, and every listing or graph row (`query_notes`, recent, Base rows, neighbors, backlinks) reports the uid of its note. Bases files carry none.
 
 Every surface that takes a file id — `get_vault_file`, `get_neighbors`, `edit_vault_file`, the `obts-bridge://files/{id}` resource, and the REST note, neighbor, backlink, vault-file and context-seed surfaces — accepts a vault-relative path, a bare 26-character uid, or an `obsidian://obts?uid=…|path=…&lines=…|nodes=…` reference. A uid resolves through the caller's policy before the normal admission path, so an unreadable target is `404` exactly like an unreadable path, and several readable targets are a `409` naming only the readable candidates. See [OBTS references](obts-references.md) for the grammar and the full error list.
 

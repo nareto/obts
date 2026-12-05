@@ -2800,7 +2800,7 @@ mod tests {
         );
         assert!(
             tool.description
-                .contains("Use result `id` with `get_vault_file`")
+                .contains("Use a result `id` or `uid` with `get_vault_file`")
         );
         assert!(tool.description.contains("heading_title"));
     }

@@ -227,6 +227,7 @@ pub(crate) fn openapi_spec() -> Value {
                             "type": "string",
                             "description": "Canonical vault-relative note ID. Pass this unchanged to `get_vault_file(id=...)` when exact file content is needed."
                         },
+                        "uid": {"type": "string", "description": "Stable note reference from `uid` frontmatter, usable as an id on the next read. Absent when the note has no uid."},
                         "title": {
                             "type": "string",
                             "description": "Exact filename-derived title. Use `query_notes(title_exact=...)` for title lookup; this may differ from the first markdown H1."
@@ -370,6 +371,7 @@ pub(crate) fn openapi_spec() -> Value {
                     "required": ["note_id", "path", "title", "cells"],
                     "properties": {
                         "note_id": {"type": "string"},
+                        "uid": {"type": "string", "description": "Stable reference from `uid` frontmatter. Absent when the file has no uid."},
                         "path": {"type": "string"},
                         "title": {"type": "string"},
                         "cells": {
@@ -406,6 +408,7 @@ pub(crate) fn openapi_spec() -> Value {
                     "required": ["id", "title", "depth", "link_context", "is_hub", "direction"],
                     "properties": {
                         "id": {"type": "string"},
+                        "uid": {"type": "string", "description": "Stable reference from `uid` frontmatter. Absent when the file has no uid."},
                         "title": {"type": "string"},
                         "depth": {"type": "integer", "minimum": 0},
                         "link_context": {"type": "string"},
@@ -449,6 +452,7 @@ pub(crate) fn openapi_spec() -> Value {
                     "required": ["id", "title", "context"],
                     "properties": {
                         "id": {"type": "string"},
+                        "uid": {"type": "string", "description": "Stable reference from `uid` frontmatter. Absent when the file has no uid."},
                         "title": {"type": "string"},
                         "context": {"type": "string"}
                     }

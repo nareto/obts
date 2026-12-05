@@ -438,6 +438,33 @@ impl VaultStore {
         false
     }
 
+    /// Uids of the given notes, keyed by id. Compact metadata replaces the real
+    /// frontmatter, so a listed note's uid needs one extra bounded lookup.
+    async fn sql_uids_for(&self, ids: &[NoteId]) -> HashMap<NoteId, String> {
+        if ids.is_empty() {
+            return HashMap::new();
+        }
+        let values = ids
+            .iter()
+            .map(|id| id.as_str().to_string())
+            .collect::<Vec<_>>();
+        let rows = match sqlx::query("SELECT id, trim(frontmatter->>'uid') AS uid FROM notes WHERE id=ANY($1) AND trim(frontmatter->>'uid')<>''")
+            .bind(values)
+            .fetch_all(&self.db().pool)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(_) => return HashMap::new(),
+        };
+        rows.into_iter()
+            .filter_map(|row| {
+                let id: String = row.try_get("id").ok()?;
+                let uid: Option<String> = row.try_get("uid").ok()?;
+                Some((NoteId::new(id), uid?))
+            })
+            .collect()
+    }
+
     pub(crate) async fn sql_revisions(
         &self,
     ) -> Result<HashMap<String, String>, crate::persistence::PersistenceError> {
@@ -519,11 +546,13 @@ impl VaultStore {
         &self,
         auth: &AuthContext,
         note: StoredNote,
+        uid: Option<String>,
     ) -> Result<RecentNoteSummary, ServiceError> {
         let link_count = self.sql_adjacent_count(auth, &note.id, true).await?;
         let backlink_count = self.sql_adjacent_count(auth, &note.id, false).await?;
         Ok(RecentNoteSummary {
             id: note.id,
+            uid,
             title: note.title,
             heading_title: note.heading_title,
             summary: note.summary,
@@ -573,7 +602,11 @@ impl VaultStore {
                     .map_err(unavailable)?;
                 body_lease = file.lease.clone();
                 let (_, content) = parse_frontmatter(&file.content);
-                let mut summary = self.sql_summary(auth, note).await?;
+                let uid = self
+                    .sql_uids_for(std::slice::from_ref(&id))
+                    .await
+                    .remove(&id);
+                let mut summary = self.sql_summary(auth, note, uid).await?;
                 summary.search_score = Some(score);
                 summary.search_match_type = Some(kind);
                 summary.search_snippet = Some(snippet_for(&content, query));
@@ -615,9 +648,15 @@ impl VaultStore {
             .collect::<Result<Vec<_>, _>>()
             .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
+        let ids = selected
+            .iter()
+            .map(|note| note.id.clone())
+            .collect::<Vec<_>>();
+        let mut uids = self.sql_uids_for(&ids).await;
         let mut notes = Vec::new();
         for note in selected {
-            notes.push(self.sql_summary(auth, note).await?);
+            let uid = uids.remove(&note.id);
+            notes.push(self.sql_summary(auth, note, uid).await?);
         }
         Ok(RecentNotesResponse::new(notes, total as usize, 0))
     }
@@ -938,6 +977,7 @@ impl VaultStore {
                         queue.push_back((note.id.clone(), distance + 1));
                         nodes.push(NeighborNode {
                             id: note.id,
+                            uid: None,
                             title: note.title,
                             depth: distance + 1,
                             link_context: context,
@@ -949,6 +989,11 @@ impl VaultStore {
             }
         }
         nodes.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.id.cmp(&b.id)));
+        let node_ids = nodes.iter().map(|node| node.id.clone()).collect::<Vec<_>>();
+        let mut uids = self.sql_uids_for(&node_ids).await;
+        for node in &mut nodes {
+            node.uid = uids.remove(&node.id);
+        }
         let mut edges = Vec::new();
         for id in &seen {
             for (note, _) in self
@@ -987,11 +1032,20 @@ impl VaultStore {
             let context = self.sql_link_context(auth, &note.id, target).await?;
             backlinks.push(BacklinkEntry {
                 id: note.id,
+                uid: None,
                 title: note.title,
                 context,
             });
         }
         backlinks.sort_by(|a, b| a.id.cmp(&b.id));
+        let ids = backlinks
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect::<Vec<_>>();
+        let mut uids = self.sql_uids_for(&ids).await;
+        for entry in &mut backlinks {
+            entry.uid = uids.remove(&entry.id);
+        }
         Ok(BacklinksResponse {
             target: target.clone(),
             backlinks,
@@ -1101,7 +1155,9 @@ impl VaultStore {
         order.build().execute(&mut *tx).await.map_err(unavailable)?;
         let mut after = 0i64;
         loop {
-            let projection = METADATA.replace("SELECT n.id", "SELECT b.ordinal,n.id").replace("n.summary", "''::text AS summary").replace("n.heading_title", "NULL::text AS heading_title").replace("n.embedding", "NULL::vector AS embedding").replace("n.frontmatter", "CASE WHEN $3::text[] IS NULL THEN n.frontmatter ELSE (SELECT COALESCE(jsonb_object_agg(key,value),'{}'::jsonb) FROM jsonb_each(CASE WHEN jsonb_typeof(n.frontmatter)='object' THEN n.frontmatter ELSE '{}'::jsonb END) WHERE key=ANY($3)) END AS frontmatter");
+            // The requested-key projection rewrites every `n.frontmatter`, so the
+            // uid column is added afterwards to keep it readable on its own.
+            let projection = METADATA.replace("SELECT n.id", "SELECT b.ordinal,n.id").replace("n.summary", "''::text AS summary").replace("n.heading_title", "NULL::text AS heading_title").replace("n.embedding", "NULL::vector AS embedding").replace("n.frontmatter", "CASE WHEN $3::text[] IS NULL THEN n.frontmatter ELSE (SELECT COALESCE(jsonb_object_agg(key,value),'{}'::jsonb) FROM jsonb_each(CASE WHEN jsonb_typeof(n.frontmatter)='object' THEN n.frontmatter ELSE '{}'::jsonb END) WHERE key=ANY($3)) END AS frontmatter").replace("SELECT b.ordinal,n.id", "SELECT b.ordinal,n.id,n.frontmatter->>'uid' AS note_uid");
             let rows = sqlx::query(&format!("{projection} JOIN bridge_base_order b ON b.id=n.id WHERE b.ordinal>$1 ORDER BY b.ordinal LIMIT $2"))
                 .bind(&after).bind(PAGE).bind(&keys).fetch_all(&mut *tx).await.map_err(unavailable)?;
             if rows.is_empty() {
@@ -1116,11 +1172,17 @@ impl VaultStore {
                 } else {
                     Vec::new()
                 };
+                let uid: Option<String> = row
+                    .try_get::<Option<String>, _>("note_uid")
+                    .map_err(unavailable)?
+                    .map(|uid| uid.trim().to_string())
+                    .filter(|uid| !uid.is_empty());
                 accumulator
                     .push(BaseQueryCandidate {
                         id: note.id,
                         path: note.path,
                         title: note.title,
+                        uid,
                         frontmatter: note.frontmatter,
                         tags: note.tags,
                         created_at: note.created_at,

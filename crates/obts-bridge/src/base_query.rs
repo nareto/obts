@@ -41,6 +41,8 @@ pub struct BaseQueryColumn {
 #[derive(Debug, Clone, Serialize)]
 pub struct BaseQueryRow {
     pub note_id: NoteId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub path: String,
     pub title: String,
     pub cells: JsonMap<String, JsonValue>,
@@ -62,6 +64,7 @@ pub enum BaseQueryValueType {
 #[derive(Debug, Clone)]
 pub struct BaseQueryCandidate {
     pub id: NoteId,
+    pub uid: Option<String>,
     pub path: String,
     pub title: String,
     pub frontmatter: JsonValue,
@@ -136,6 +139,7 @@ pub fn execute_query_base(
         }
         matched_rows.push(BaseQueryRow {
             note_id: candidate.id,
+            uid: candidate.uid,
             path: candidate.path,
             title: candidate.title,
             cells,
@@ -2041,8 +2045,13 @@ mod tests {
     use serde_json::json;
 
     fn candidate(path: &str, frontmatter: JsonValue) -> BaseQueryCandidate {
+        let uid = frontmatter
+            .get("uid")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
         BaseQueryCandidate {
             id: NoteId::new(path),
+            uid,
             path: path.to_string(),
             title: file_name_without_extension(path),
             frontmatter,

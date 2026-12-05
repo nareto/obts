@@ -39,7 +39,7 @@ tools:
 
   - id: query_notes
     name: query_notes
-    description: "Filter and rank visible indexed Markdown notes. Example: `{ \"tags_all\": [\"project\"], \"sort_by\": \"updated_at\", \"sort_order\": \"desc\" }` lists notes carrying the exact case-sensitive tag; add `text_query` and `search_mode: \"hybrid\"` for ranked search. Use `semantic`, `fulltext`, or `hybrid`, and combine tag/time/frontmatter/path/title filters. Empty `notes` means no visible matches after filters; limit defaults to 20 and caps at 500. Use result `id` with `get_vault_file`; `heading_title` is display-only."
+    description: "Filter and rank visible indexed Markdown notes. Example: `{ \"tags_all\": [\"project\"], \"sort_by\": \"updated_at\", \"sort_order\": \"desc\" }` lists notes carrying the exact case-sensitive tag; add `text_query` and `search_mode: \"hybrid\"` for ranked search. Use `semantic`, `fulltext`, or `hybrid`, and combine tag/time/frontmatter/path/title filters. Empty `notes` means no visible matches after filters; limit defaults to 20 and caps at 500. Use a result `id` or `uid` with `get_vault_file`; `heading_title` is display-only."
     inputSchema:
       type: object
       properties:
@@ -134,7 +134,7 @@ tools:
 
   - id: get_neighbors
     name: get_neighbors
-    description: "Explore the visible graph around a note by BFS. Example: `{ \"id\": \"03Concepts/rust-phantom-types.md\", \"depth\": 2, \"direction\": \"both\" }`; depth accepts 1-5 with max depth 5, and direction can be `outgoing`, `incoming`, or `both`. A 404 means the center note is missing or not visible; filtered/private neighbors are omitted."
+    description: "Explore the visible graph around a note by BFS. Example: `{ \"id\": \"03Concepts/rust-phantom-types.md\", \"depth\": 2, \"direction\": \"both\" }`; depth accepts 1-5 with max depth 5, and direction can be `outgoing`, `incoming`, or `both`. A 404 means the center note is missing or not visible; filtered/private neighbors are omitted. Each neighbor carries its `uid`."
     inputSchema:
       type: object
       properties:
