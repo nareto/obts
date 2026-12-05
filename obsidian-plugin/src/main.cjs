@@ -16,7 +16,18 @@ const { createByteBudget, runBoundedWork } = require("./work-pool.cjs");
 const { blobSizeFromGit } = require("./blob-size-reader.cjs");
 const { createRootIgnorePolicy, MAX_ROOT_IGNORE_BYTES } = require("../../src/shared/rootIgnore.cjs");
 const { findUnportablePaths, isRestrictedNamePlatform, segmentHasReservedCharacters } = require("../../src/shared/namePortability.cjs");
-const { canvasUid, markdownUid, newUid, uidAssignmentDecision, uidFileKind, withCanvasUid, withMarkdownUid } = require("./uid.cjs");
+const {
+  canvasUid,
+  fileUidMetadata,
+  isUid,
+  markdownUid,
+  newUid,
+  planDuplicateUids,
+  uidAssignmentDecision,
+  uidFileKind,
+  withCanvasUid,
+  withMarkdownUid
+} = require("./uid.cjs");
 
 const API_VERSION = obtsRuntime.obtsApiVersion || "__OBTS_API_VERSION__";
 const PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "__OBTS_PLUGIN_VERSION__";
@@ -357,6 +368,14 @@ module.exports = class ObtsPlugin extends Plugin {
       });
 
       this.addCommand({
+        id: "obts-add-missing-uids",
+        name: "Add missing uids to notes and canvases",
+        callback: async () => {
+          await this.addMissingUids();
+        }
+      });
+
+      this.addCommand({
         id: "obts-replace-local-with-server",
         name: "Replace local with server state",
         callback: async () => {
@@ -636,6 +655,110 @@ module.exports = class ObtsPlugin extends Plugin {
     while (this.recentlyAppliedPaths.size > RECENTLY_APPLIED_MAX_PATHS) {
       this.recentlyAppliedPaths.delete(this.recentlyAppliedPaths.values().next().value);
     }
+  }
+
+  /**
+   * obts#80: one vault-wide pass that gives every note and canvas a uid. It runs
+   * in the owner's plugin, so a file in a folder or under a tag that an agent
+   * context cannot see still gets one. The whole pass is one sync attempt, so
+   * it lands as a single commit instead of one per file.
+   */
+  async addMissingUids() {
+    if (!(await this.ensureClientReady()) || this.isSyncInProgress()) {
+      new Notice(`obts: ${this.syncBlockedMessage()}`, 15000);
+      return;
+    }
+    const queue = await this.client.readQueue();
+    if (queue.pending_commit) {
+      new Notice("obts: a local proposal is still waiting to sync. Sync once, then add uids.", 15000);
+      return;
+    }
+    const result = await this.runUserAction(async () => {
+      const plan = await this.planUidAssignment();
+      if (plan.targets.length === 0) return { written: 0, reassigned: 0, failed: 0, cancelled: true };
+      if (!(await new ObtsUidConfirmModal(this.app, this, plan).confirm())) return { written: 0, reassigned: 0, failed: 0, cancelled: true };
+      const outcome = await this.applyUidAssignment(plan);
+      if (outcome.written > 0) {
+        await this.flushWatcherHints();
+        const sync = await this.syncOnceOrPollResolvedConflict({ confirmInitialImport: false });
+        outcome.status = sync && sync.status;
+      }
+      return outcome;
+    }, true, "Adding uids");
+    if (!result) return;
+    if (result.cancelled) {
+      new Notice("obts: every note and canvas already has a uid.");
+      return;
+    }
+    const parts = [`added a uid to ${result.written} file${result.written === 1 ? "" : "s"}`];
+    if (result.reassigned > 0) parts.push(`gave ${result.reassigned} duplicate${result.reassigned === 1 ? "" : "s"} a new one`);
+    if (result.failed > 0) parts.push(`could not read ${result.failed}`);
+    new Notice(`obts: ${parts.join(", ")}. It lands as a single commit in history.`, 15000);
+  }
+
+  async planUidAssignment() {
+    // Unsaved editor text wins: write it first so the uid pass reads what the
+    // user sees, exactly as a sync attempt does before it captures.
+    await this.flushOpenMarkdownEditorsToDisk();
+    const policy = (await this.client.readRootIgnorePolicy()).policy;
+    this.setOperationProgress("Adding uids (listing vault files)", "file_inventory_check");
+    const inventory = await this.client.listLocalVaultInventory("", policy);
+    const candidates = inventory.files.filter((filePath) => uidFileKind(filePath) && isSyncableVaultPath(filePath));
+    const unaddressed = [];
+    const addressed = [];
+    for (let index = 0; index < candidates.length; index += 1) {
+      if (index % 100 === 0) this.setOperationProgress(`Adding uids (reading files) ${index}/${candidates.length}`, "file_inventory_check");
+      const filePath = candidates[index];
+      const file = this.uidCandidateFile(filePath);
+      if (!file) continue;
+      let content;
+      try {
+        content = await this.app.vault.read(file);
+      } catch {
+        continue;
+      }
+      const metadata = fileUidMetadata(content, uidFileKind(filePath));
+      if (!metadata.uid) {
+        unaddressed.push({ file, path: filePath, replace: false });
+        continue;
+      }
+      if (isUid(metadata.uid)) addressed.push({ path: filePath, uid: metadata.uid, created: metadata.created, mtime: Number(file.stat?.mtime) || undefined });
+    }
+    // Copies of one file share a uid: the earliest created keeps it and the
+    // copies get a new one, so a reference into either resolves unambiguously.
+    const duplicates = planDuplicateUids(addressed);
+    const targets = [...unaddressed];
+    for (const entry of duplicates.reassign) {
+      const file = this.uidCandidateFile(entry.path);
+      if (file) targets.push({ file, path: entry.path, replace: true });
+    }
+    return { targets, addressed: addressed.length, duplicates: duplicates.reassign.length };
+  }
+
+  async applyUidAssignment(plan) {
+    const outcome = { written: 0, reassigned: 0, failed: 0, status: null };
+    const total = plan.targets.length;
+    this.setOperationProgress(`Adding uids 0/${total}`, "local_snapshot");
+    for (let index = 0; index < total; index += 1) {
+      const target = plan.targets[index];
+      if (this.unloaded) break;
+      const kind = uidFileKind(target.path);
+      try {
+        await this.writeVaultFile(target.file, (data) => {
+          const present = kind === "md" ? markdownUid(data) : canvasUid(data);
+          if (present && !target.replace) return data;
+          return kind === "md"
+            ? withMarkdownUid(data, newUid(), { replace: target.replace })
+            : withCanvasUid(data, newUid(), { replace: target.replace });
+        });
+        outcome.written += 1;
+        if (target.replace) outcome.reassigned += 1;
+      } catch {
+        outcome.failed += 1;
+      }
+      this.setOperationProgress(`Adding uids ${index + 1}/${total}`, "local_snapshot");
+    }
+    return outcome;
   }
 
   retirePathMutationGate() {
@@ -13796,6 +13919,59 @@ class ObtsObsidianClient {
       updated_at: now
     }));
     await this.reportDeviceStatus().catch(() => undefined);
+  }
+}
+
+class ObtsUidConfirmModal extends Modal {
+  constructor(app, plugin, plan) {
+    super(app);
+    this.plugin = plugin;
+    this.plan = plan;
+    this.resolver = null;
+  }
+
+  confirm() {
+    return new Promise((resolve) => {
+      this.resolver = resolve;
+      this.open();
+    });
+  }
+
+  settle(value) {
+    const resolver = this.resolver;
+    this.resolver = null;
+    this.close();
+    if (resolver) resolver(value);
+  }
+
+  onOpen() {
+    const total = this.plan.targets.length;
+    this.contentEl.addClass("obts-uid-confirm");
+    this.contentEl.createEl("h2", { text: "Add uids to notes and canvases" });
+    this.contentEl.createEl("p", {
+      text: `Adds a uid to ${total} note${total === 1 ? "" : "s"} and canvas${total === 1 ? "" : "es"}.`,
+      cls: "obts-uid-summary"
+    });
+    this.contentEl.createEl("p", {
+      text: "Every touched file's modified time becomes now, and the next sync uploads them as one large change. It lands as a single commit in history.",
+      cls: "obts-uid-summary"
+    });
+    if (this.plan.duplicates > 0) {
+      this.contentEl.createEl("p", {
+        text: `${this.plan.duplicates} of those already shared a uid with another file. The file created first keeps it and the others get a new one.`,
+        cls: "obts-uid-summary"
+      });
+    }
+    new Setting(this.contentEl)
+      .addButton((button) => button.setButtonText("Add uids").setCta().onClick(() => this.settle(true)))
+      .addButton((button) => button.setButtonText("Cancel").onClick(() => this.settle(false)));
+  }
+
+  onClose() {
+    this.contentEl.empty();
+    const resolver = this.resolver;
+    this.resolver = null;
+    if (resolver) resolver(false);
   }
 }
 

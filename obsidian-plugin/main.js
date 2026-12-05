@@ -23349,7 +23349,7 @@ var require_uid = __commonJS({
       }
       return crypto2.getRandomValues(new Uint8Array(length));
     }
-    function isUid(value) {
+    function isUid2(value) {
       return typeof value === "string" && UID_PATTERN.test(value);
     }
     function uidFileKind2(filePath) {
@@ -23372,7 +23372,7 @@ var require_uid = __commonJS({
         const lineBreak = text.indexOf("\n", cursor);
         const lineEnd = lineBreak === -1 ? text.length : lineBreak;
         if (FRONTMATTER_DELIMITER.test(stripCarriageReturn(text.slice(cursor, lineEnd)))) {
-          return { bom, eol, openEnd, frontmatter: text.slice(openEnd, cursor), text };
+          return { bom, eol, openEnd, closeStart: cursor, frontmatter: text.slice(openEnd, cursor), text };
         }
         if (lineBreak === -1) break;
         cursor = lineBreak + 1;
@@ -23388,8 +23388,8 @@ var require_uid = __commonJS({
       const match = /^uid[ \t]*:[ \t]*(.*)$/mu.exec(block.frontmatter);
       return match ? unquoteScalar(match[1]) : null;
     }
-    function withMarkdownUid2(content, uid) {
-      if (!isUid(uid)) throw new ObtsReferenceError("invalid_uid", `"${uid}" is not a uid.`);
+    function withMarkdownUid2(content, uid, options = {}) {
+      if (!isUid2(uid)) throw new ObtsReferenceError("invalid_uid", `"${uid}" is not a uid.`);
       if (typeof content !== "string") throw new TypeError("withMarkdownUid expects note text");
       const block = frontmatterBlock(content);
       if (!block) {
@@ -23397,7 +23397,11 @@ var require_uid = __commonJS({
         const eol = content.includes("\r\n") ? "\r\n" : "\n";
         return `${bom}---${eol}uid: ${uid}${eol}---${eol}${content.slice(bom.length)}`;
       }
-      if (TOP_LEVEL_UID_KEY.test(block.frontmatter)) return content;
+      if (TOP_LEVEL_UID_KEY.test(block.frontmatter)) {
+        if (!options.replace) return content;
+        const frontmatter = block.frontmatter.replace(/^uid[ \t]*:.*$/mu, `uid: ${uid}`);
+        return `${block.bom}${block.text.slice(0, block.openEnd)}${frontmatter}${block.text.slice(block.closeStart)}`;
+      }
       return `${block.bom}${block.text.slice(0, block.openEnd)}uid: ${uid}${block.eol}${block.text.slice(block.openEnd)}`;
     }
     function canvasFrontmatter(content) {
@@ -23420,8 +23424,8 @@ var require_uid = __commonJS({
       const value = frontmatter.uid;
       return typeof value === "string" && value.trim() ? value.trim() : null;
     }
-    function withCanvasUid2(content, uid) {
-      if (!isUid(uid)) throw new ObtsReferenceError("invalid_uid", `"${uid}" is not a uid.`);
+    function withCanvasUid2(content, uid, options = {}) {
+      if (!isUid2(uid)) throw new ObtsReferenceError("invalid_uid", `"${uid}" is not a uid.`);
       let document2;
       try {
         document2 = JSON.parse(content);
@@ -23431,7 +23435,7 @@ var require_uid = __commonJS({
       if (!document2 || typeof document2 !== "object" || Array.isArray(document2)) {
         throw new ObtsReferenceError("invalid_canvas", "Canvas content must be a JSON object.");
       }
-      if (canvasUid2(content)) return content;
+      if (canvasUid2(content) && !options.replace) return content;
       if (!document2.metadata || typeof document2.metadata !== "object" || Array.isArray(document2.metadata)) {
         document2.metadata = {};
       }
@@ -23557,9 +23561,27 @@ var require_uid = __commonJS({
       }
       return value;
     }
+    function fileUidMetadata2(content, kind) {
+      if (kind === "canvas") {
+        const frontmatter = canvasFrontmatter(content) || {};
+        return { uid: textualFrontmatterValue(frontmatter.uid), created: textualFrontmatterValue(frontmatter.created) };
+      }
+      const block = frontmatterBlock(content);
+      if (!block) return { uid: null, created: null };
+      const field = (name) => {
+        const match = new RegExp(`^${name}[ \\t]*:[ \\t]*(.*)$`, "mu").exec(block.frontmatter);
+        return match ? unquoteScalar(match[1]) : null;
+      };
+      return { uid: field("uid"), created: field("created") };
+    }
+    function textualFrontmatterValue(value) {
+      if (typeof value !== "string") return null;
+      const trimmed = value.trim();
+      return trimmed || null;
+    }
     function buildObtsReference(reference) {
       const params = [];
-      if (isUid(reference.uid)) params.push(`uid=${encodeURIComponent(reference.uid)}`);
+      if (isUid2(reference.uid)) params.push(`uid=${encodeURIComponent(reference.uid)}`);
       else if (typeof reference.path === "string" && reference.path.trim()) params.push(`path=${encodeURIComponent(reference.path)}`);
       else throw new ObtsReferenceError("missing_target", "A reference needs a uid or a vault path.");
       if (reference.lines) {
@@ -23609,7 +23631,7 @@ var require_uid = __commonJS({
       const path2 = typeof params.path === "string" ? decode(params.path).trim() : null;
       if (uid && path2) throw new ObtsReferenceError("ambiguous_target", "A reference names either a uid or a path, not both.");
       if (!uid && !path2) throw new ObtsReferenceError("missing_target", "A reference needs a uid or a path.");
-      if (uid && !isUid(uid)) throw new ObtsReferenceError("invalid_uid", `"${uid}" is not a uid.`);
+      if (uid && !isUid2(uid)) throw new ObtsReferenceError("invalid_uid", `"${uid}" is not a uid.`);
       const lines = typeof params.lines === "string" ? parseLineRange(params.lines) : null;
       const nodes = typeof params.nodes === "string" ? parseNodeIds(params.nodes, decode) : null;
       if (lines && nodes) throw new ObtsReferenceError("conflicting_selection", "A reference selects lines or canvas nodes, not both.");
@@ -23655,10 +23677,10 @@ var require_uid = __commonJS({
       }
       return ids;
     }
-    function planDuplicateUids(entries) {
+    function planDuplicateUids2(entries) {
       const groups = /* @__PURE__ */ new Map();
       for (const entry of entries || []) {
-        if (!entry || typeof entry.path !== "string" || !isUid(entry.uid)) continue;
+        if (!entry || typeof entry.path !== "string" || !isUid2(entry.uid)) continue;
         if (!groups.has(entry.uid)) groups.set(entry.uid, []);
         groups.get(entry.uid).push(entry);
       }
@@ -23708,12 +23730,13 @@ var require_uid = __commonJS({
       UID_PATTERN,
       buildObtsReference,
       canvasUid: canvasUid2,
-      isUid,
+      fileUidMetadata: fileUidMetadata2,
+      isUid: isUid2,
       markdownUid: markdownUid2,
       newUid: newUid2,
       parseObtsParams,
       parseObtsReference,
-      planDuplicateUids,
+      planDuplicateUids: planDuplicateUids2,
       readCanvasSelection,
       selectionLines,
       serializeCanvas,
@@ -23744,7 +23767,18 @@ var { createByteBudget, runBoundedWork } = require_work_pool();
 var { blobSizeFromGit } = require_blob_size_reader();
 var { createRootIgnorePolicy, MAX_ROOT_IGNORE_BYTES } = require_rootIgnore();
 var { findUnportablePaths, isRestrictedNamePlatform, segmentHasReservedCharacters } = require_namePortability();
-var { canvasUid, markdownUid, newUid, uidAssignmentDecision, uidFileKind, withCanvasUid, withMarkdownUid } = require_uid();
+var {
+  canvasUid,
+  fileUidMetadata,
+  isUid,
+  markdownUid,
+  newUid,
+  planDuplicateUids,
+  uidAssignmentDecision,
+  uidFileKind,
+  withCanvasUid,
+  withMarkdownUid
+} = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
 var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.7.14";
 var SYNC_DEBOUNCE_MS = 1500;
@@ -24024,6 +24058,13 @@ module.exports = class ObtsPlugin extends Plugin {
         }
       });
       this.addCommand({
+        id: "obts-add-missing-uids",
+        name: "Add missing uids to notes and canvases",
+        callback: async () => {
+          await this.addMissingUids();
+        }
+      });
+      this.addCommand({
         id: "obts-replace-local-with-server",
         name: "Replace local with server state",
         callback: async () => {
@@ -24270,6 +24311,101 @@ module.exports = class ObtsPlugin extends Plugin {
     while (this.recentlyAppliedPaths.size > RECENTLY_APPLIED_MAX_PATHS) {
       this.recentlyAppliedPaths.delete(this.recentlyAppliedPaths.values().next().value);
     }
+  }
+  /**
+   * obts#80: one vault-wide pass that gives every note and canvas a uid. It runs
+   * in the owner's plugin, so a file in a folder or under a tag that an agent
+   * context cannot see still gets one. The whole pass is one sync attempt, so
+   * it lands as a single commit instead of one per file.
+   */
+  async addMissingUids() {
+    if (!await this.ensureClientReady() || this.isSyncInProgress()) {
+      new Notice(`obts: ${this.syncBlockedMessage()}`, 15e3);
+      return;
+    }
+    const queue = await this.client.readQueue();
+    if (queue.pending_commit) {
+      new Notice("obts: a local proposal is still waiting to sync. Sync once, then add uids.", 15e3);
+      return;
+    }
+    const result = await this.runUserAction(async () => {
+      const plan = await this.planUidAssignment();
+      if (plan.targets.length === 0) return { written: 0, reassigned: 0, failed: 0, cancelled: true };
+      if (!await new ObtsUidConfirmModal(this.app, this, plan).confirm()) return { written: 0, reassigned: 0, failed: 0, cancelled: true };
+      const outcome = await this.applyUidAssignment(plan);
+      if (outcome.written > 0) {
+        await this.flushWatcherHints();
+        const sync = await this.syncOnceOrPollResolvedConflict({ confirmInitialImport: false });
+        outcome.status = sync && sync.status;
+      }
+      return outcome;
+    }, true, "Adding uids");
+    if (!result) return;
+    if (result.cancelled) {
+      new Notice("obts: every note and canvas already has a uid.");
+      return;
+    }
+    const parts = [`added a uid to ${result.written} file${result.written === 1 ? "" : "s"}`];
+    if (result.reassigned > 0) parts.push(`gave ${result.reassigned} duplicate${result.reassigned === 1 ? "" : "s"} a new one`);
+    if (result.failed > 0) parts.push(`could not read ${result.failed}`);
+    new Notice(`obts: ${parts.join(", ")}. It lands as a single commit in history.`, 15e3);
+  }
+  async planUidAssignment() {
+    await this.flushOpenMarkdownEditorsToDisk();
+    const policy = (await this.client.readRootIgnorePolicy()).policy;
+    this.setOperationProgress("Adding uids (listing vault files)", "file_inventory_check");
+    const inventory = await this.client.listLocalVaultInventory("", policy);
+    const candidates = inventory.files.filter((filePath) => uidFileKind(filePath) && isSyncableVaultPath(filePath));
+    const unaddressed = [];
+    const addressed = [];
+    for (let index2 = 0; index2 < candidates.length; index2 += 1) {
+      if (index2 % 100 === 0) this.setOperationProgress(`Adding uids (reading files) ${index2}/${candidates.length}`, "file_inventory_check");
+      const filePath = candidates[index2];
+      const file = this.uidCandidateFile(filePath);
+      if (!file) continue;
+      let content;
+      try {
+        content = await this.app.vault.read(file);
+      } catch {
+        continue;
+      }
+      const metadata = fileUidMetadata(content, uidFileKind(filePath));
+      if (!metadata.uid) {
+        unaddressed.push({ file, path: filePath, replace: false });
+        continue;
+      }
+      if (isUid(metadata.uid)) addressed.push({ path: filePath, uid: metadata.uid, created: metadata.created, mtime: Number(file.stat?.mtime) || void 0 });
+    }
+    const duplicates = planDuplicateUids(addressed);
+    const targets = [...unaddressed];
+    for (const entry of duplicates.reassign) {
+      const file = this.uidCandidateFile(entry.path);
+      if (file) targets.push({ file, path: entry.path, replace: true });
+    }
+    return { targets, addressed: addressed.length, duplicates: duplicates.reassign.length };
+  }
+  async applyUidAssignment(plan) {
+    const outcome = { written: 0, reassigned: 0, failed: 0, status: null };
+    const total = plan.targets.length;
+    this.setOperationProgress(`Adding uids 0/${total}`, "local_snapshot");
+    for (let index2 = 0; index2 < total; index2 += 1) {
+      const target = plan.targets[index2];
+      if (this.unloaded) break;
+      const kind = uidFileKind(target.path);
+      try {
+        await this.writeVaultFile(target.file, (data) => {
+          const present = kind === "md" ? markdownUid(data) : canvasUid(data);
+          if (present && !target.replace) return data;
+          return kind === "md" ? withMarkdownUid(data, newUid(), { replace: target.replace }) : withCanvasUid(data, newUid(), { replace: target.replace });
+        });
+        outcome.written += 1;
+        if (target.replace) outcome.reassigned += 1;
+      } catch {
+        outcome.failed += 1;
+      }
+      this.setOperationProgress(`Adding uids ${index2 + 1}/${total}`, "local_snapshot");
+    }
+    return outcome;
   }
   retirePathMutationGate() {
     const lease = operationRegistry().get(this.app.vault.adapter);
@@ -36010,6 +36146,52 @@ var ObtsObsidianClient = class {
       updated_at: now
     }));
     await this.reportDeviceStatus().catch(() => void 0);
+  }
+};
+var ObtsUidConfirmModal = class extends Modal {
+  constructor(app, plugin, plan) {
+    super(app);
+    this.plugin = plugin;
+    this.plan = plan;
+    this.resolver = null;
+  }
+  confirm() {
+    return new Promise((resolve) => {
+      this.resolver = resolve;
+      this.open();
+    });
+  }
+  settle(value) {
+    const resolver = this.resolver;
+    this.resolver = null;
+    this.close();
+    if (resolver) resolver(value);
+  }
+  onOpen() {
+    const total = this.plan.targets.length;
+    this.contentEl.addClass("obts-uid-confirm");
+    this.contentEl.createEl("h2", { text: "Add uids to notes and canvases" });
+    this.contentEl.createEl("p", {
+      text: `Adds a uid to ${total} note${total === 1 ? "" : "s"} and canvas${total === 1 ? "" : "es"}.`,
+      cls: "obts-uid-summary"
+    });
+    this.contentEl.createEl("p", {
+      text: "Every touched file's modified time becomes now, and the next sync uploads them as one large change. It lands as a single commit in history.",
+      cls: "obts-uid-summary"
+    });
+    if (this.plan.duplicates > 0) {
+      this.contentEl.createEl("p", {
+        text: `${this.plan.duplicates} of those already shared a uid with another file. The file created first keeps it and the others get a new one.`,
+        cls: "obts-uid-summary"
+      });
+    }
+    new Setting(this.contentEl).addButton((button) => button.setButtonText("Add uids").setCta().onClick(() => this.settle(true))).addButton((button) => button.setButtonText("Cancel").onClick(() => this.settle(false)));
+  }
+  onClose() {
+    this.contentEl.empty();
+    const resolver = this.resolver;
+    this.resolver = null;
+    if (resolver) resolver(false);
   }
 };
 var ObtsOnboardingModal = class extends Modal {

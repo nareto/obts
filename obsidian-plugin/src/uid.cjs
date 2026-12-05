@@ -91,7 +91,7 @@ function frontmatterBlock(content) {
     const lineBreak = text.indexOf("\n", cursor);
     const lineEnd = lineBreak === -1 ? text.length : lineBreak;
     if (FRONTMATTER_DELIMITER.test(stripCarriageReturn(text.slice(cursor, lineEnd)))) {
-      return { bom, eol, openEnd, frontmatter: text.slice(openEnd, cursor), text };
+      return { bom, eol, openEnd, closeStart: cursor, frontmatter: text.slice(openEnd, cursor), text };
     }
     if (lineBreak === -1) break;
     cursor = lineBreak + 1;
@@ -115,8 +115,9 @@ function markdownUid(content) {
  * Adds `uid` to the note's existing frontmatter as a single inserted line, or
  * prepends a frontmatter block when there is none. Nothing else in the file is
  * rewritten: re-serializing the YAML would reorder and requote every note.
+ * `replace` rewrites the value of a uid the note already carries.
  */
-function withMarkdownUid(content, uid) {
+function withMarkdownUid(content, uid, options = {}) {
   if (!isUid(uid)) throw new ObtsReferenceError("invalid_uid", `"${uid}" is not a uid.`);
   if (typeof content !== "string") throw new TypeError("withMarkdownUid expects note text");
   const block = frontmatterBlock(content);
@@ -125,7 +126,11 @@ function withMarkdownUid(content, uid) {
     const eol = content.includes("\r\n") ? "\r\n" : "\n";
     return `${bom}---${eol}uid: ${uid}${eol}---${eol}${content.slice(bom.length)}`;
   }
-  if (TOP_LEVEL_UID_KEY.test(block.frontmatter)) return content;
+  if (TOP_LEVEL_UID_KEY.test(block.frontmatter)) {
+    if (!options.replace) return content;
+    const frontmatter = block.frontmatter.replace(/^uid[ \t]*:.*$/mu, `uid: ${uid}`);
+    return `${block.bom}${block.text.slice(0, block.openEnd)}${frontmatter}${block.text.slice(block.closeStart)}`;
+  }
   return `${block.bom}${block.text.slice(0, block.openEnd)}uid: ${uid}${block.eol}${block.text.slice(block.openEnd)}`;
 }
 
@@ -155,9 +160,9 @@ function canvasUid(content) {
 /**
  * Adds `uid` to `metadata.frontmatter` and re-writes the canvas in Obsidian's
  * layout, which is the only layout the bridge stores (canvas.rs). A canvas that
- * already carries a uid is returned untouched.
+ * already carries a uid is returned untouched unless `replace` is set.
  */
-function withCanvasUid(content, uid) {
+function withCanvasUid(content, uid, options = {}) {
   if (!isUid(uid)) throw new ObtsReferenceError("invalid_uid", `"${uid}" is not a uid.`);
   let document;
   try {
@@ -168,7 +173,7 @@ function withCanvasUid(content, uid) {
   if (!document || typeof document !== "object" || Array.isArray(document)) {
     throw new ObtsReferenceError("invalid_canvas", "Canvas content must be a JSON object.");
   }
-  if (canvasUid(content)) return content;
+  if (canvasUid(content) && !options.replace) return content;
   if (!document.metadata || typeof document.metadata !== "object" || Array.isArray(document.metadata)) {
     document.metadata = {};
   }
@@ -318,6 +323,27 @@ function unquoteScalar(raw) {
     return value.slice(1, -1);
   }
   return value;
+}
+
+/** The uid and creation time a file states about itself, whichever place it keeps them. */
+function fileUidMetadata(content, kind) {
+  if (kind === "canvas") {
+    const frontmatter = canvasFrontmatter(content) || {};
+    return { uid: textualFrontmatterValue(frontmatter.uid), created: textualFrontmatterValue(frontmatter.created) };
+  }
+  const block = frontmatterBlock(content);
+  if (!block) return { uid: null, created: null };
+  const field = (name) => {
+    const match = new RegExp(`^${name}[ \\t]*:[ \\t]*(.*)$`, "mu").exec(block.frontmatter);
+    return match ? unquoteScalar(match[1]) : null;
+  };
+  return { uid: field("uid"), created: field("created") };
+}
+
+function textualFrontmatterValue(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed || null;
 }
 
 /**
@@ -511,6 +537,7 @@ module.exports = {
   UID_PATTERN,
   buildObtsReference,
   canvasUid,
+  fileUidMetadata,
   isUid,
   markdownUid,
   newUid,

@@ -219,3 +219,9 @@
   margin: 8px 0;
   padding-left: 4px;
 }
+
+/* The add-uids confirm: the one dialog whose cost is paid on every touched file. */
+.obts-uid-confirm .obts-uid-summary {
+  color: var(--text-muted);
+  margin: 0 0 12px;
+}
