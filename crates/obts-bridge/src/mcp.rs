@@ -44,15 +44,18 @@ const EMBEDDED_IMAGE_BASE64_MIN_CHARS: usize = 512;
 const TOOLING_CATALOG_URI: &str = "obts-bridge://catalog/tooling.json";
 const OPENAPI_SCHEMA_URI: &str = "obts-bridge://schemas/openapi.json";
 const VAULT_FILE_RESOURCE_PREFIX: &str = "obts-bridge://files/";
-const READ_TOOL_NAMES: &[&str] = &[
-    "get_vault_file",
-    "query_notes",
-    "query_base",
-    "get_neighbors",
-    "list_tags",
+const STATUS_TOOL_NAME: &str = "get_status";
+/// The tool surface as one append-only table: which capability a tool needs.
+/// Discovery, `tools/list` filtering and tool-name validation all read it.
+const TOOL_CAPABILITIES: &[(&str, ToolCapability)] = &[
+    ("get_vault_file", ToolCapability::Read),
+    ("query_notes", ToolCapability::Read),
+    ("query_base", ToolCapability::Read),
+    ("get_neighbors", ToolCapability::Read),
+    ("list_tags", ToolCapability::Read),
+    ("create_vault_file", ToolCapability::Create),
+    ("edit_vault_file", ToolCapability::Edit),
 ];
-const CREATE_TOOL_NAMES: &[&str] = &["create_vault_file"];
-const EDIT_TOOL_NAMES: &[&str] = &["edit_vault_file"];
 
 static EMBEDDED_IMAGE_DATA_URI_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(&format!(
@@ -795,6 +798,9 @@ struct ContextToolCapabilities {
     read: bool,
     create: bool,
     edit: bool,
+    r#move: bool,
+    tag: bool,
+    folders: bool,
 }
 
 impl ContextToolCapabilities {
@@ -803,6 +809,9 @@ impl ContextToolCapabilities {
             ToolCapability::Read => self.read,
             ToolCapability::Create => self.create,
             ToolCapability::Edit => self.edit,
+            ToolCapability::Move => self.r#move,
+            ToolCapability::Tag => self.tag,
+            ToolCapability::Folder => self.folders,
         }
     }
 }
@@ -812,6 +821,14 @@ enum ToolCapability {
     Read,
     Create,
     Edit,
+    // Granted by the move, tag and folder rights; their tools join
+    // `TOOL_CAPABILITIES` with the rights that expose them.
+    #[allow(dead_code)]
+    Move,
+    #[allow(dead_code)]
+    Tag,
+    #[allow(dead_code)]
+    Folder,
 }
 
 impl ToolCapability {
@@ -820,6 +837,9 @@ impl ToolCapability {
             Self::Read => "read",
             Self::Create => "create",
             Self::Edit => "edit",
+            Self::Move => "move",
+            Self::Tag => "tag",
+            Self::Folder => "folders",
         }
     }
 }
@@ -844,10 +864,21 @@ async fn context_discovery_for_auth(state: &McpState, auth: &AuthContext) -> Con
 }
 
 fn capabilities_for_policy(policy: &AccessPolicy) -> ContextToolCapabilities {
+    let folders = [
+        &policy.folders.create,
+        &policy.folders.rename,
+        &policy.folders.r#move,
+        &policy.folders.delete,
+    ];
     ContextToolCapabilities {
         read: operation_has_discoverable_allow(&policy.read),
         create: operation_has_discoverable_allow(&policy.create),
         edit: operation_has_discoverable_allow(&policy.edit),
+        r#move: operation_has_discoverable_allow(&policy.r#move),
+        tag: operation_has_discoverable_allow(&policy.tag),
+        folders: folders
+            .iter()
+            .any(|rules| operation_has_discoverable_allow(rules)),
     }
 }
 
@@ -875,7 +906,7 @@ fn tool_definitions_for_capabilities(capabilities: ContextToolCapabilities) -> V
         .filter(|tool| {
             required_capability_for_tool(&tool.name)
                 .map(|required| capabilities.allows(required))
-                .unwrap_or(tool.name == "get_status")
+                .unwrap_or(tool.name == STATUS_TOOL_NAME)
         })
         .collect()
 }
@@ -912,15 +943,10 @@ fn available_tool_names(tools: &[ToolDefinition]) -> Vec<String> {
 }
 
 fn required_capability_for_tool(tool_name: &str) -> Option<ToolCapability> {
-    if READ_TOOL_NAMES.contains(&tool_name) {
-        Some(ToolCapability::Read)
-    } else if CREATE_TOOL_NAMES.contains(&tool_name) {
-        Some(ToolCapability::Create)
-    } else if EDIT_TOOL_NAMES.contains(&tool_name) {
-        Some(ToolCapability::Edit)
-    } else {
-        None
-    }
+    TOOL_CAPABILITIES
+        .iter()
+        .find(|(name, _)| *name == tool_name)
+        .map(|(_, capability)| *capability)
 }
 
 fn unknown_tool_metadata(tool_name: &str, available_tools: &[ToolDefinition]) -> ErrorMetadata {
@@ -1709,17 +1735,7 @@ fn load_mcp_definition_file() -> McpDefinitionFile {
 }
 
 fn supported_tool_name(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "get_status"
-            | "get_vault_file"
-            | "query_notes"
-            | "query_base"
-            | "get_neighbors"
-            | "list_tags"
-            | "create_vault_file"
-            | "edit_vault_file"
-    )
+    tool_name == STATUS_TOOL_NAME || required_capability_for_tool(tool_name).is_some()
 }
 
 fn tool_is_enabled(tool_name: &str) -> bool {
@@ -2104,6 +2120,55 @@ mod tests {
             super::tool_definitions_for_capabilities(super::ContextToolCapabilities::default());
         assert!(tools.iter().any(|tool| tool.name == "get_status"));
         assert!(!tools.iter().any(|tool| tool.name == "get_vault_file"));
+    }
+
+    #[test]
+    fn capability_table_classifies_every_capability_bearing_tool() {
+        for tool in tool_definitions() {
+            if tool.name == super::STATUS_TOOL_NAME {
+                assert_eq!(super::required_capability_for_tool(&tool.name), None);
+                continue;
+            }
+            assert!(
+                super::required_capability_for_tool(&tool.name).is_some(),
+                "{} must be listed in TOOL_CAPABILITIES",
+                tool.name
+            );
+            assert!(super::supported_tool_name(&tool.name));
+        }
+        assert!(!super::supported_tool_name("delete_vault_file"));
+    }
+
+    #[test]
+    fn new_rights_are_discoverable_without_exposing_tools() {
+        use crate::authorization::{AccessMatcher, AccessPolicy, AccessRule, FolderPolicy};
+
+        let policy = AccessPolicy {
+            r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            tag: vec![AccessRule::allow(AccessMatcher {
+                tag_patterns: vec!["space/*".to_string()],
+                ..AccessMatcher::default()
+            })],
+            folders: FolderPolicy {
+                delete: vec![AccessRule::allow(AccessMatcher::allow_all())],
+                ..FolderPolicy::default()
+            },
+            ..AccessPolicy::default()
+        };
+
+        let capabilities = super::capabilities_for_policy(&policy);
+        assert!(capabilities.r#move);
+        assert!(capabilities.tag);
+        assert!(capabilities.folders);
+        assert!(!capabilities.read);
+        assert!(!capabilities.create);
+        assert!(!capabilities.edit);
+        // No move, tag or folder tool is declared yet, so the advertised tool
+        // list stays content-free.
+        assert_eq!(
+            super::tool_names_for_capabilities(capabilities),
+            vec!["get_status".to_string()]
+        );
     }
 
     #[tokio::test]

@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, Utc};
+use globset::{GlobBuilder, GlobMatcher};
+use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -49,6 +52,20 @@ pub struct AccessPolicy {
     pub read: Vec<AccessRule>,
     pub create: Vec<AccessRule>,
     pub edit: Vec<AccessRule>,
+    pub r#move: Vec<AccessRule>,
+    pub tag: Vec<AccessRule>,
+    pub folders: FolderPolicy,
+}
+
+/// Folder-operation rules, one rule list per operation. `rename` and `move` are
+/// also evaluated on the destination folder.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FolderPolicy {
+    pub create: Vec<AccessRule>,
+    pub rename: Vec<AccessRule>,
+    pub r#move: Vec<AccessRule>,
+    pub delete: Vec<AccessRule>,
 }
 
 impl AccessPolicy {
@@ -83,6 +100,7 @@ impl AccessPolicy {
                     ..AccessRule::default()
                 },
             ],
+            ..Self::default()
         }
     }
 
@@ -97,6 +115,7 @@ impl AccessPolicy {
                 preserve_tags: Vec::new(),
             }],
             edit: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            ..Self::default()
         }
     }
 }
@@ -162,6 +181,15 @@ pub struct AccessMatcher {
     pub updated_within_seconds: Option<i64>,
     pub owner: Option<bool>,
     pub title_regex: Option<String>,
+    /// Glob on the vault-relative path. `*` does not cross `/`; `**` does.
+    pub path_glob: Option<String>,
+    /// Lower bound on the number of `/`-separated path segments: a top-level
+    /// folder is 1 and `A/B.md` is 2.
+    pub min_depth: Option<usize>,
+    pub max_depth: Option<usize>,
+    /// Tag patterns a tag-only write may add or remove. Legal only on `tag`
+    /// rules, and never sufficient to match a file or folder target.
+    pub tag_patterns: Vec<String>,
 }
 
 impl AccessMatcher {
@@ -173,23 +201,36 @@ impl AccessMatcher {
     }
 
     pub fn matches(&self, note: &PolicyNote, principal: &str, now: DateTime<Utc>) -> bool {
+        self.matches_target(PolicyTarget::File(note), principal, now)
+    }
+
+    /// Matches a rule against a file or a folder. A folder target only carries a
+    /// path, so a rule that also requires note state never matches it.
+    pub fn matches_target(
+        &self,
+        target: PolicyTarget<'_>,
+        principal: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
         if self.default.unwrap_or(false) {
             return true;
         }
 
-        if let Some(prefix) = self.path_prefix.as_deref()
-            && !path_has_prefix(&note.path, prefix)
-        {
+        if !self.tag_patterns.is_empty() {
+            // Tag patterns authorize tag-only writes and are evaluated together
+            // with the tag under test; alone they authorize no target.
             return false;
         }
-        if !self.path_prefixes.is_empty()
-            && !self
-                .path_prefixes
-                .iter()
-                .any(|prefix| path_has_prefix(&note.path, prefix))
-        {
+
+        if !self.matches_path(target.path()) {
             return false;
         }
+
+        let note = match target {
+            PolicyTarget::File(note) => note,
+            PolicyTarget::Folder { .. } => return !self.requires_note_state(),
+        };
+
         if !self.tags_all.is_empty()
             && !self.tags_all.iter().all(|tag| {
                 note.tags
@@ -268,6 +309,78 @@ impl AccessMatcher {
         }
 
         true
+    }
+
+    /// Path conditions shared by file and folder targets.
+    fn matches_path(&self, path: &str) -> bool {
+        if let Some(prefix) = self.path_prefix.as_deref()
+            && !path_has_prefix(path, prefix)
+        {
+            return false;
+        }
+        if !self.path_prefixes.is_empty()
+            && !self
+                .path_prefixes
+                .iter()
+                .any(|prefix| path_has_prefix(path, prefix))
+        {
+            return false;
+        }
+        if let Some(pattern) = self.path_glob.as_deref()
+            && !glob_matches(pattern, path)
+        {
+            return false;
+        }
+        let depth = path_depth(path);
+        if let Some(min_depth) = self.min_depth
+            && depth < min_depth
+        {
+            return false;
+        }
+        if let Some(max_depth) = self.max_depth
+            && depth > max_depth
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Conditions that can only be decided with note state, never with a path.
+    fn requires_note_state(&self) -> bool {
+        !self.tags_all.is_empty()
+            || !self.tags_any.is_empty()
+            || !self.tags_none.is_empty()
+            || self.created_after.is_some()
+            || self.created_before.is_some()
+            || self.updated_after.is_some()
+            || self.updated_before.is_some()
+            || self.created_within_seconds.is_some()
+            || self.updated_within_seconds.is_some()
+            || self.owner.is_some()
+            || self.title_regex.is_some()
+    }
+}
+
+/// What a rule is evaluated against: a file with its policy metadata, or a
+/// folder path.
+#[derive(Debug, Clone, Copy)]
+pub enum PolicyTarget<'a> {
+    File(&'a PolicyNote),
+    Folder { path: &'a str },
+}
+
+impl<'a> PolicyTarget<'a> {
+    pub fn path(&self) -> &'a str {
+        match self {
+            Self::File(note) => &note.path,
+            Self::Folder { path } => path,
+        }
+    }
+}
+
+impl<'a> From<&'a PolicyNote> for PolicyTarget<'a> {
+    fn from(note: &'a PolicyNote) -> Self {
+        Self::File(note)
     }
 }
 
@@ -370,12 +483,49 @@ fn path_has_prefix(path: &str, prefix: &str) -> bool {
     }
 }
 
+/// Number of `/`-separated segments. A top-level folder is 1 and `A/B.md` is 2.
+pub fn path_depth(path: &str) -> usize {
+    path.split('/')
+        .filter(|segment| !segment.is_empty())
+        .count()
+}
+
+/// Compiled `path_glob` matchers, one per pattern. Rules are bounded by the
+/// configuration, so the cache needs no eviction.
+static GLOB_CACHE: Lazy<Mutex<BTreeMap<String, Option<GlobMatcher>>>> =
+    Lazy::new(|| Mutex::new(BTreeMap::new()));
+
+fn glob_matches(pattern: &str, path: &str) -> bool {
+    let mut cache = match GLOB_CACHE.lock() {
+        Ok(cache) => cache,
+        Err(_) => return false,
+    };
+    let matcher = cache
+        .entry(pattern.to_string())
+        .or_insert_with(|| compile_glob(pattern));
+    matcher
+        .as_ref()
+        .is_some_and(|matcher| matcher.is_match(path))
+}
+
+fn compile_glob(pattern: &str) -> Option<GlobMatcher> {
+    let glob = GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()
+        .ok()?;
+    Some(glob.compile_matcher())
+}
+
 #[cfg(test)]
 mod tests {
+    use chrono::{DateTime, Utc};
     use serde_json::json;
 
+    use super::{
+        AccessMatcher, AccessPolicy, PolicyNote, PolicyTarget, owner_from_frontmatter, path_depth,
+        set_owner_metadata,
+    };
     use super::{LEGACY_OWNER_METADATA_KEY, OWNER_METADATA_KEY};
-    use super::{owner_from_frontmatter, set_owner_metadata};
 
     #[test]
     fn owner_from_frontmatter_reads_top_level_created_by() {
@@ -466,6 +616,193 @@ mod tests {
         assert_eq!(
             metadata[LEGACY_OWNER_METADATA_KEY],
             json!({"other": "value"})
+        );
+    }
+
+    fn note(path: &str) -> PolicyNote {
+        PolicyNote {
+            path: path.to_string(),
+            title: path.rsplit('/').next().unwrap_or(path).to_string(),
+            tags: Vec::new(),
+            created_at: None,
+            updated_at: DateTime::UNIX_EPOCH,
+            owner: None,
+        }
+    }
+
+    fn folder(path: &str) -> PolicyTarget<'_> {
+        PolicyTarget::Folder { path }
+    }
+
+    #[test]
+    fn path_depth_counts_segments() {
+        assert_eq!(path_depth("Projects"), 1);
+        assert_eq!(path_depth("Projects/2026"), 2);
+        assert_eq!(path_depth("Notes/Inbox/Note.md"), 3);
+        assert_eq!(path_depth("/Projects/"), 1);
+    }
+
+    #[test]
+    fn depth_bounds_reject_top_level_and_deep_paths() {
+        let matcher = AccessMatcher {
+            min_depth: Some(2),
+            max_depth: Some(3),
+            ..AccessMatcher::default()
+        };
+
+        assert!(!matcher.matches_target(folder("Projects"), "agent", Utc::now()));
+        assert!(matcher.matches_target(folder("Projects/2026"), "agent", Utc::now()));
+        assert!(!matcher.matches_target(folder("A/B/C/D"), "agent", Utc::now()));
+    }
+
+    #[test]
+    fn path_glob_does_not_cross_separators() {
+        let nested_only = AccessMatcher {
+            path_glob: Some("Areas/*".to_string()),
+            ..AccessMatcher::default()
+        };
+        assert!(nested_only.matches_target(folder("Areas/Project"), "agent", Utc::now()));
+        assert!(!nested_only.matches_target(folder("Areas/Project/Deep"), "agent", Utc::now()));
+
+        let any_depth = AccessMatcher {
+            path_glob: Some("**/Archive".to_string()),
+            ..AccessMatcher::default()
+        };
+        assert!(any_depth.matches_target(folder("Archive"), "agent", Utc::now()));
+        assert!(any_depth.matches_target(folder("Areas/Project/Archive"), "agent", Utc::now()));
+        assert!(!any_depth.matches_target(folder("Areas/Archive/Old"), "agent", Utc::now()));
+    }
+
+    #[test]
+    fn path_glob_matches_files() {
+        let matcher = AccessMatcher {
+            path_glob: Some("Notes/**/*.md".to_string()),
+            ..AccessMatcher::default()
+        };
+
+        // `**` also covers zero segments.
+        assert!(matcher.matches(&note("Notes/Note.md"), "agent", Utc::now()));
+        assert!(matcher.matches(&note("Notes/Inbox/Note.md"), "agent", Utc::now()));
+        assert!(!matcher.matches(&note("Areas/Note.md"), "agent", Utc::now()));
+        assert!(!matcher.matches(&note("Notes/Board.canvas"), "agent", Utc::now()));
+    }
+
+    #[test]
+    fn invalid_glob_never_matches() {
+        let matcher = AccessMatcher {
+            path_glob: Some("Notes/[".to_string()),
+            ..AccessMatcher::default()
+        };
+
+        assert!(!matcher.matches(&note("Notes/Note.md"), "agent", Utc::now()));
+        assert!(!matcher.matches_target(folder("Notes"), "agent", Utc::now()));
+    }
+
+    #[test]
+    fn folder_targets_ignore_note_only_conditions() {
+        let tagged = AccessMatcher {
+            tags_any: vec!["private".to_string()],
+            ..AccessMatcher::default()
+        };
+        assert!(!tagged.matches_target(folder("Notes"), "agent", Utc::now()));
+
+        let owned = AccessMatcher {
+            owner: Some(true),
+            ..AccessMatcher::default()
+        };
+        assert!(!owned.matches_target(folder("Notes"), "agent", Utc::now()));
+
+        let titled = AccessMatcher {
+            title_regex: Some("^Notes$".to_string()),
+            ..AccessMatcher::default()
+        };
+        assert!(!titled.matches_target(folder("Notes"), "agent", Utc::now()));
+    }
+
+    #[test]
+    fn folder_targets_match_path_conditions() {
+        let matcher = AccessMatcher {
+            path_prefix: Some("Areas".to_string()),
+            ..AccessMatcher::default()
+        };
+
+        assert!(matcher.matches_target(folder("Areas"), "agent", Utc::now()));
+        assert!(matcher.matches_target(folder("Areas/Project"), "agent", Utc::now()));
+        assert!(!matcher.matches_target(folder("Notes"), "agent", Utc::now()));
+        assert!(!matcher.matches_target(folder("AreasArchive"), "agent", Utc::now()));
+    }
+
+    #[test]
+    fn tag_patterns_never_authorize_a_file_or_folder_target() {
+        let matcher = AccessMatcher {
+            tag_patterns: vec!["space/*".to_string()],
+            ..AccessMatcher::default()
+        };
+
+        assert!(!matcher.matches(&note("Notes/Note.md"), "agent", Utc::now()));
+        assert!(!matcher.matches_target(folder("Notes"), "agent", Utc::now()));
+    }
+
+    #[test]
+    fn default_allow_all_ignores_path_conditions() {
+        let matcher = AccessMatcher {
+            path_prefix: Some("Areas".to_string()),
+            ..AccessMatcher::allow_all()
+        };
+
+        assert!(matcher.matches(&note("Notes/Note.md"), "agent", Utc::now()));
+        assert!(matcher.matches_target(folder("Notes"), "agent", Utc::now()));
+    }
+
+    #[test]
+    fn policy_without_new_rights_keeps_them_empty() {
+        let policy: AccessPolicy = serde_yaml::from_str("read: []\n").expect("policy parses");
+
+        assert!(policy.read.is_empty());
+        assert!(policy.r#move.is_empty());
+        assert!(policy.tag.is_empty());
+        assert!(policy.folders.create.is_empty());
+        assert!(policy.folders.rename.is_empty());
+        assert!(policy.folders.r#move.is_empty());
+        assert!(policy.folders.delete.is_empty());
+    }
+
+    #[test]
+    fn folder_policy_and_match_conditions_parse_from_yaml() {
+        let policy: AccessPolicy = serde_yaml::from_str(
+            r#"
+folders:
+  create:
+    - allow:
+        min_depth: 2
+    - deny:
+        path_prefix: Private/
+  delete:
+    - allow:
+        path_glob: "**/Archive"
+        max_depth: 3
+move:
+  - allow:
+      path_glob: "**/*"
+tag:
+  - allow:
+      tag_patterns: ["space/*"]
+"#,
+        )
+        .expect("policy parses");
+
+        assert_eq!(policy.folders.create.len(), 2);
+        assert!(policy.folders.create[0].is_allow());
+        assert!(policy.folders.create[1].is_deny());
+        assert_eq!(
+            policy.folders.delete[0].matcher().unwrap().max_depth,
+            Some(3)
+        );
+        assert_eq!(policy.folders.rename.len(), 0);
+        assert_eq!(policy.r#move.len(), 1);
+        assert_eq!(
+            policy.tag[0].matcher().unwrap().tag_patterns,
+            vec!["space/*".to_string()]
         );
     }
 }

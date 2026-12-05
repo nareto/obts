@@ -100,6 +100,38 @@ pub fn parse_valid_canvas(content: &str) -> Result<Value, String> {
     Ok(document)
 }
 
+/// A canvas node that references a vault file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanvasFileNode {
+    pub node_id: String,
+    pub file: String,
+}
+
+/// File-reference nodes of canvas content, in document order. Content that is
+/// not JSON Canvas carries no nodes; reading is deliberately lenient so a link
+/// is never missed because of an unrelated structural problem.
+pub fn canvas_file_nodes(content: &str) -> Vec<CanvasFileNode> {
+    let Ok(Value::Object(document)) = serde_json::from_str::<Value>(content) else {
+        return Vec::new();
+    };
+    let Some(nodes) = document.get("nodes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let node = node.as_object()?;
+            if node.get("type").and_then(Value::as_str) != Some("file") {
+                return None;
+            }
+            Some(CanvasFileNode {
+                node_id: node.get("id").and_then(Value::as_str)?.to_string(),
+                file: node.get("file").and_then(Value::as_str)?.to_string(),
+            })
+        })
+        .collect()
+}
+
 /// Policy metadata of canvas content. Content that is not a valid canvas
 /// carries no tags and no owner.
 pub fn canvas_policy_metadata(content: &str) -> CanvasPolicyMetadata {
@@ -286,6 +318,55 @@ mod tests {
     fn accepts_canvas_with_unknown_keys() {
         assert!(parse_valid_canvas(&canvas(json!({"x_unknown": {"kept": true}}))).is_ok());
         assert!(parse_valid_canvas(r#"{"nodes":[],"edges":[]}"#).is_ok());
+    }
+
+    #[test]
+    fn file_nodes_report_referenced_files_in_document_order() {
+        let content = json!({
+            "nodes": [
+                {"id": "n1", "type": "file", "file": "Notes/Inbox/Note.md", "x": 0, "y": 0, "width": 200, "height": 60},
+                {"id": "n2", "type": "text", "text": "A", "x": 0, "y": 0, "width": 200, "height": 60},
+                {"id": "n3", "type": "file", "file": "Assets/Image.png", "x": 0, "y": 0, "width": 200, "height": 60}
+            ],
+            "edges": []
+        })
+        .to_string();
+
+        assert_eq!(
+            canvas_file_nodes(&content),
+            vec![
+                CanvasFileNode {
+                    node_id: "n1".to_string(),
+                    file: "Notes/Inbox/Note.md".to_string(),
+                },
+                CanvasFileNode {
+                    node_id: "n3".to_string(),
+                    file: "Assets/Image.png".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn file_nodes_skip_nodes_without_a_file_reference() {
+        let content = json!({
+            "nodes": [
+                {"id": "n1", "type": "file", "x": 0, "y": 0, "width": 200, "height": 60},
+                {"id": "n2", "type": "file", "file": 7, "x": 0, "y": 0, "width": 200, "height": 60},
+                {"type": "file", "file": "Notes/Note.md", "x": 0, "y": 0, "width": 200, "height": 60}
+            ],
+            "edges": []
+        })
+        .to_string();
+
+        assert!(canvas_file_nodes(&content).is_empty());
+    }
+
+    #[test]
+    fn file_nodes_of_content_that_is_not_a_canvas_are_empty() {
+        for content in ["not json", "[]", r#"{"nodes":"none"}"#, r#"{"edges":[]}"#] {
+            assert!(canvas_file_nodes(content).is_empty(), "{content}");
+        }
     }
 
     #[test]

@@ -14,8 +14,8 @@ use tokio::sync::{Mutex, RwLock};
 use tracing::warn;
 
 use crate::authorization::{
-    AccessRule, AuthContext, AuthorizationConfig, ContextName, PolicyNote, add_unique_tag,
-    owner_from_frontmatter,
+    AccessRule, AuthContext, AuthorizationConfig, ContextName, PolicyNote, PolicyTarget,
+    add_unique_tag, owner_from_frontmatter,
 };
 use crate::base_query::{
     BaseQueryCandidate, BaseQueryError, QueryBaseRequest, QueryBaseResponse, execute_query_base,
@@ -6037,21 +6037,21 @@ struct PolicyDecision {
     set_owner: bool,
 }
 
-fn policy_allows(
+fn policy_allows<'a>(
     config: &AuthorizationConfig,
     auth: &AuthContext,
-    operation: &'static str,
-    note: &PolicyNote,
+    operation: &str,
+    target: impl Into<PolicyTarget<'a>>,
     now: DateTime<Utc>,
 ) -> bool {
-    policy_decision_for(config, auth, operation, note, now).is_some()
+    policy_decision_for(config, auth, operation, target, now).is_some()
 }
 
-fn policy_decision_for(
+fn policy_decision_for<'a>(
     config: &AuthorizationConfig,
     auth: &AuthContext,
-    operation: &'static str,
-    note: &PolicyNote,
+    operation: &str,
+    target: impl Into<PolicyTarget<'a>>,
     now: DateTime<Utc>,
 ) -> Option<PolicyDecision> {
     let policy = config.get(auth.context.as_str())?;
@@ -6059,14 +6059,21 @@ fn policy_decision_for(
         "read" => &policy.read,
         "create" => &policy.create,
         "edit" => &policy.edit,
+        "move" => &policy.r#move,
+        "tag" => &policy.tag,
+        "folders:create" => &policy.folders.create,
+        "folders:rename" => &policy.folders.rename,
+        "folders:move" => &policy.folders.r#move,
+        "folders:delete" => &policy.folders.delete,
         _ => return None,
     };
+    let target = target.into();
 
     for rule in rules {
         let Some(matcher) = rule.matcher() else {
             continue;
         };
-        if rule.is_deny() && matcher.matches(note, &auth.principal, now) {
+        if rule.is_deny() && matcher.matches_target(target, &auth.principal, now) {
             return None;
         }
     }
@@ -6077,7 +6084,7 @@ fn policy_decision_for(
         let Some(matcher) = rule.matcher() else {
             continue;
         };
-        if rule.is_allow() && matcher.matches(note, &auth.principal, now) {
+        if rule.is_allow() && matcher.matches_target(target, &auth.principal, now) {
             allowed = true;
             merge_rule_decision(&mut decision, rule);
         }
@@ -7599,6 +7606,7 @@ mod tests {
     };
     use crate::authorization::{
         AccessMatcher, AccessPolicy, AccessRule, AuthContext, AuthorizationConfig, ContextName,
+        PolicyNote, PolicyTarget,
     };
     use crate::model::NoteId;
     use crate::new_note::UpdateNoteRequest;
@@ -8142,5 +8150,160 @@ views:
         let mut config = BTreeMap::new();
         config.insert("external".to_string(), policy);
         config
+    }
+
+    fn policy_note(path: &str) -> PolicyNote {
+        PolicyNote {
+            path: path.to_string(),
+            title: path.to_string(),
+            tags: vec!["personal".to_string()],
+            created_at: None,
+            updated_at: Utc::now(),
+            owner: None,
+        }
+    }
+
+    fn folder_target(path: &str) -> PolicyTarget<'_> {
+        PolicyTarget::Folder { path }
+    }
+
+    fn folder_config() -> AuthorizationConfig {
+        let mut policy = AccessPolicy::default();
+        policy.r#move = vec![
+            AccessRule::deny(AccessMatcher {
+                path_prefix: Some("Private".to_string()),
+                ..Default::default()
+            }),
+            AccessRule::allow(AccessMatcher {
+                path_glob: Some("**/*".to_string()),
+                ..Default::default()
+            }),
+        ];
+        policy.folders.create = vec![AccessRule::allow(AccessMatcher {
+            min_depth: Some(2),
+            ..Default::default()
+        })];
+        policy.folders.delete = vec![AccessRule::allow(AccessMatcher::allow_all())];
+        let mut config = BTreeMap::new();
+        config.insert("external".to_string(), policy);
+        config
+    }
+
+    #[test]
+    fn move_rules_decide_source_files_and_destination_folders() {
+        let config = folder_config();
+        let auth = external_auth();
+        let now = Utc::now();
+
+        assert!(super::policy_allows(
+            &config,
+            &auth,
+            "move",
+            &policy_note("Notes/Inbox/Note.md"),
+            now
+        ));
+        assert!(super::policy_allows(
+            &config,
+            &auth,
+            "move",
+            folder_target("Areas/Project"),
+            now
+        ));
+        assert!(!super::policy_allows(
+            &config,
+            &auth,
+            "move",
+            folder_target("Private/Journal"),
+            now
+        ));
+    }
+
+    #[test]
+    fn folder_rules_use_depth_and_ignore_file_rights() {
+        let config = folder_config();
+        let auth = external_auth();
+        let now = Utc::now();
+
+        assert!(!super::policy_allows(
+            &config,
+            &auth,
+            "folders:create",
+            folder_target("Projects"),
+            now
+        ));
+        assert!(super::policy_allows(
+            &config,
+            &auth,
+            "folders:create",
+            folder_target("Projects/2026"),
+            now
+        ));
+        assert!(super::policy_allows(
+            &config,
+            &auth,
+            "folders:delete",
+            folder_target("Projects"),
+            now
+        ));
+        // A context that declares no folder rule grants nothing.
+        assert!(!super::policy_allows(
+            &config,
+            &auth,
+            "folders:rename",
+            folder_target("Projects/2026"),
+            now
+        ));
+        // File rights never authorize a folder operation.
+        assert!(!super::policy_allows(
+            &external_config(),
+            &auth,
+            "folders:create",
+            folder_target("Projects/2026"),
+            now
+        ));
+    }
+
+    #[test]
+    fn unknown_operation_and_missing_context_deny() {
+        let config = folder_config();
+        let now = Utc::now();
+        let auth = external_auth();
+
+        assert!(!super::policy_allows(
+            &config,
+            &auth,
+            "rename",
+            &policy_note("Notes/Note.md"),
+            now
+        ));
+        let missing = AuthContext::new(ContextName::new("absent"), "test-principal".to_string());
+        assert!(!super::policy_allows(
+            &config,
+            &missing,
+            "read",
+            &policy_note("Notes/Note.md"),
+            now
+        ));
+    }
+
+    #[test]
+    fn tag_rules_do_not_grant_file_or_folder_access() {
+        let mut policy = AccessPolicy::default();
+        policy.read = vec![AccessRule::allow(AccessMatcher {
+            tag_patterns: vec!["space/*".to_string()],
+            ..AccessMatcher::default()
+        })];
+        let mut config = BTreeMap::new();
+        config.insert("external".to_string(), policy);
+        let auth = external_auth();
+        let now = Utc::now();
+
+        assert!(!super::policy_allows(
+            &config,
+            &auth,
+            "read",
+            &policy_note("Notes/Note.md"),
+            now
+        ));
     }
 }

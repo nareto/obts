@@ -883,7 +883,8 @@ impl FilesystemSource {
         }
     }
 
-    async fn path_exists(&self, path: &str) -> Result<bool, FilesystemError> {
+    /// Whether a supported vault file exists at `path`.
+    pub async fn path_exists(&self, path: &str) -> Result<bool, FilesystemError> {
         let path = normalize_relative_path(path)?;
         let target = self.root.join(path);
         tokio::task::spawn_blocking(move || match fs::symlink_metadata(target) {
@@ -893,6 +894,76 @@ impl FilesystemSource {
         })
         .await
         .map_err(|error| FilesystemError::Task(error.to_string()))?
+    }
+
+    /// Whether `path` is an existing directory inside the vault root.
+    pub async fn dir_exists(&self, path: &str) -> Result<bool, FilesystemError> {
+        let path = normalize_relative_path(path)?;
+        if is_excluded_path(&path) {
+            return Err(FilesystemError::UnsupportedPath(path));
+        }
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let target = root.join(&path);
+            let canonical = match target.canonicalize() {
+                Ok(canonical) => canonical,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(FilesystemError::Io(error)),
+            };
+            if !canonical.starts_with(root.as_path()) {
+                return Err(FilesystemError::PathEscape);
+            }
+            match fs::symlink_metadata(&canonical) {
+                Ok(metadata) => Ok(metadata.is_dir()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(FilesystemError::Io(error)),
+            }
+        })
+        .await
+        .map_err(|error| FilesystemError::Task(error.to_string()))?
+    }
+
+    /// Supported file paths under `prefix`: the whole subtree when `recursive`,
+    /// otherwise its direct files. Excluded and root-ignored paths are not
+    /// listed. A missing directory is `NotFound`.
+    pub async fn list_under(
+        &self,
+        prefix: &str,
+        recursive: bool,
+    ) -> Result<Vec<String>, FilesystemError> {
+        let prefix = normalize_relative_path(prefix)?;
+        if is_excluded_path(&prefix) {
+            return Err(FilesystemError::UnsupportedPath(prefix));
+        }
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let directory = root.join(&prefix);
+            match fs::metadata(&directory) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => return Ok(Vec::new()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(FilesystemError::NotFound);
+                }
+                Err(error) => return Err(FilesystemError::Io(error)),
+            }
+            let policy = RootIgnorePolicy::read(&root)?;
+            let mut paths = Vec::new();
+            collect_paths_under(&root, &prefix, recursive, &policy, &mut paths)?;
+            paths.sort();
+            Ok(paths)
+        })
+        .await
+        .map_err(|error| FilesystemError::Task(error.to_string()))?
+    }
+
+    /// Validates that `path` names a bridge-supported vault file and returns its
+    /// normalized form.
+    pub fn ensure_supported_path(&self, path: &str) -> Result<String, FilesystemError> {
+        let normalized = normalize_relative_path(path)?;
+        if !is_supported_path(&normalized) || is_excluded_path(&normalized) {
+            return Err(FilesystemError::UnsupportedPath(normalized));
+        }
+        Ok(normalized)
     }
 
     fn safe_target(&self, relative: &str) -> Result<PathBuf, FilesystemError> {
@@ -1679,6 +1750,39 @@ fn walk_metadata(
     Ok(())
 }
 
+fn collect_paths_under(
+    root: &Path,
+    prefix: &str,
+    recursive: bool,
+    policy: &RootIgnorePolicy,
+    paths: &mut Vec<String>,
+) -> Result<(), FilesystemError> {
+    let mut entries = fs::read_dir(root.join(prefix))?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let relative = path_to_slashes(
+            path.strip_prefix(root)
+                .map_err(|_| FilesystemError::PathEscape)?,
+        )?;
+        if is_excluded_path(&relative) || policy.ignores(&relative, file_type.is_dir())? {
+            continue;
+        }
+        if file_type.is_dir() {
+            if recursive {
+                collect_paths_under(root, &relative, recursive, policy, paths)?;
+            }
+        } else if file_type.is_file() && is_supported_path(&relative) {
+            paths.push(relative);
+        }
+    }
+    Ok(())
+}
+
 fn source_revision(path: &Path, max_bytes: u64) -> Result<String, FilesystemError> {
     let metadata = fs::metadata(path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
@@ -2001,6 +2105,105 @@ mod tests {
         projection_required, projection_retry_delay, resolve_projection_delta,
         resolve_projection_delta_for_source, synchronize_snapshot,
     };
+
+    #[tokio::test]
+    async fn read_only_helpers_describe_files_folders_and_subtrees() {
+        let root = tempdir().unwrap();
+        let source = FilesystemSource::new(root.path()).unwrap();
+        fs::create_dir_all(root.path().join("Notes/Inbox")).unwrap();
+        source
+            .create("Notes/Inbox/Note.md", "# Note\n")
+            .await
+            .unwrap();
+        source.create("Notes/Board.canvas", "{}\n").await.unwrap();
+        fs::create_dir_all(root.path().join("Projects/2026")).unwrap();
+        fs::create_dir_all(root.path().join("Areas")).unwrap();
+        fs::write(root.path().join("Areas/Document.pdf"), "binary").unwrap();
+
+        assert!(source.path_exists("Notes/Inbox/Note.md").await.unwrap());
+        assert!(!source.path_exists("Projects/2026").await.unwrap());
+        assert!(!source.path_exists("Notes/Missing.md").await.unwrap());
+        assert!(source.dir_exists("Projects/2026").await.unwrap());
+        assert!(!source.dir_exists("Notes/Inbox/Note.md").await.unwrap());
+        assert!(!source.dir_exists("Projects/Missing").await.unwrap());
+
+        assert_eq!(
+            source.list_under("Notes", true).await.unwrap(),
+            vec![
+                "Notes/Board.canvas".to_string(),
+                "Notes/Inbox/Note.md".to_string()
+            ]
+        );
+        assert_eq!(
+            source.list_under("Notes", false).await.unwrap(),
+            vec!["Notes/Board.canvas".to_string()]
+        );
+        assert!(
+            source
+                .list_under("Projects", true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            source.list_under("Missing", true).await,
+            Err(FilesystemError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_only_helpers_keep_escape_and_exclusion_rules() {
+        let root = tempdir().unwrap();
+        let source = FilesystemSource::new(root.path()).unwrap();
+        fs::create_dir_all(root.path().join(".obts")).unwrap();
+        fs::write(root.path().join(".obts/queue.json"), "{}").unwrap();
+        fs::write(root.path().join(".gitignore"), "Ignored/\n").unwrap();
+        fs::create_dir_all(root.path().join("Ignored")).unwrap();
+        fs::create_dir_all(root.path().join("Notes")).unwrap();
+        fs::write(root.path().join("Notes/Note.md"), "# Note\n").unwrap();
+        fs::write(root.path().join("Ignored/Note.md"), "# Note\n").unwrap();
+
+        assert_eq!(
+            source.list_under("Notes", true).await.unwrap(),
+            vec!["Notes/Note.md".to_string()]
+        );
+        assert!(
+            source.list_under("Ignored", true).await.unwrap().is_empty(),
+            "root-ignored files are not listed"
+        );
+        assert!(matches!(
+            source.dir_exists(".obts").await,
+            Err(FilesystemError::UnsupportedPath(_))
+        ));
+        assert!(matches!(
+            source.list_under(".obts", true).await,
+            Err(FilesystemError::UnsupportedPath(_))
+        ));
+        assert!(matches!(
+            source.dir_exists("../outside").await,
+            Err(FilesystemError::PathEscape)
+        ));
+        assert!(matches!(
+            source.list_under("../outside", true).await,
+            Err(FilesystemError::PathEscape)
+        ));
+        assert!(matches!(
+            source.ensure_supported_path(".obts/queue.json"),
+            Err(FilesystemError::UnsupportedPath(_))
+        ));
+        assert!(matches!(
+            source.ensure_supported_path("Areas/Document.pdf"),
+            Err(FilesystemError::UnsupportedPath(_))
+        ));
+        assert_eq!(
+            source.ensure_supported_path("Notes/Note.md").unwrap(),
+            "Notes/Note.md"
+        );
+        assert!(matches!(
+            source.ensure_supported_path("/absolute/Note.md"),
+            Err(FilesystemError::PathEscape)
+        ));
+    }
 
     #[tokio::test]
     async fn ignored_and_invalid_policies_never_block_local_writes() {

@@ -7,7 +7,13 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::authorization::{AccessPolicy, AccessRule};
+use globset::GlobBuilder;
+
+use crate::authorization::{AccessMatcher, AccessPolicy, AccessRule};
+
+/// Operation name of the tag-only right, the only rule list whose matchers may
+/// carry `tag_patterns`.
+const TAG_OPERATION: &str = "tag";
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
@@ -838,6 +844,12 @@ fn validate_policy(context: &str, policy: &AccessPolicy) -> Result<(), ConfigErr
     validate_rules(context, "read", &policy.read)?;
     validate_rules(context, "create", &policy.create)?;
     validate_rules(context, "edit", &policy.edit)?;
+    validate_rules(context, "move", &policy.r#move)?;
+    validate_rules(context, "tag", &policy.tag)?;
+    validate_rules(context, "folders:create", &policy.folders.create)?;
+    validate_rules(context, "folders:rename", &policy.folders.rename)?;
+    validate_rules(context, "folders:move", &policy.folders.r#move)?;
+    validate_rules(context, "folders:delete", &policy.folders.delete)?;
     Ok(())
 }
 
@@ -863,8 +875,10 @@ fn validate_rules(
                 reason: "deny rules cannot declare mutation fields".to_string(),
             });
         }
-        if let Some(matcher) = rule.matcher()
-            && let Some(pattern) = matcher.title_regex.as_deref()
+        let Some(matcher) = rule.matcher() else {
+            continue;
+        };
+        if let Some(pattern) = matcher.title_regex.as_deref()
             && let Err(error) = regex::Regex::new(pattern)
         {
             return Err(ConfigError::InvalidContextRule {
@@ -874,6 +888,57 @@ fn validate_rules(
                 reason: format!("invalid title_regex: {error}"),
             });
         }
+        validate_matcher_conditions(context, operation, index, rule.is_allow(), matcher)?;
+    }
+    Ok(())
+}
+
+fn validate_matcher_conditions(
+    context: &str,
+    operation: &'static str,
+    index: usize,
+    rule_is_allow: bool,
+    matcher: &AccessMatcher,
+) -> Result<(), ConfigError> {
+    if let Some(pattern) = matcher.path_glob.as_deref() {
+        if let Err(error) = GlobBuilder::new(pattern).literal_separator(true).build() {
+            return Err(ConfigError::InvalidContextRule {
+                context: context.to_string(),
+                operation,
+                index,
+                reason: format!("invalid path_glob: {error}"),
+            });
+        }
+    }
+    if let (Some(min_depth), Some(max_depth)) = (matcher.min_depth, matcher.max_depth)
+        && min_depth > max_depth
+    {
+        return Err(ConfigError::InvalidContextRule {
+            context: context.to_string(),
+            operation,
+            index,
+            reason: format!("min_depth {min_depth} exceeds max_depth {max_depth}"),
+        });
+    }
+    // Only the tag right carries the tag under test. There, an allow rule must
+    // name the tag patterns it grants, so a note-shaped rule can never
+    // silently authorise every tag; a deny rule may still deny by path or note
+    // state alone.
+    if operation == TAG_OPERATION && rule_is_allow && matcher.tag_patterns.is_empty() {
+        return Err(ConfigError::InvalidContextRule {
+            context: context.to_string(),
+            operation,
+            index,
+            reason: "tag allow rules must declare tag_patterns".to_string(),
+        });
+    }
+    if operation != TAG_OPERATION && !matcher.tag_patterns.is_empty() {
+        return Err(ConfigError::InvalidContextRule {
+            context: context.to_string(),
+            operation,
+            index,
+            reason: "tag_patterns is only valid on tag rules".to_string(),
+        });
     }
     Ok(())
 }
@@ -888,6 +953,12 @@ mod tests {
 
     fn run_config_test<T>(test: impl FnOnce() -> T) -> T {
         test()
+    }
+
+    fn load_config(contents: &str) -> Result<AppConfig, ConfigError> {
+        let mut file = NamedTempFile::new().expect("temp file");
+        file.write_all(contents.as_bytes()).expect("write config");
+        AppConfig::load_from_path(file.path())
     }
 
     #[test]
@@ -1177,6 +1248,109 @@ contexts:
                 error,
                 ConfigError::EmptyTokenContext { kind: "API token", name } if name == "client"
             ));
+        });
+    }
+
+    #[test]
+    fn accepts_move_tag_and_folder_rights() {
+        run_config_test(|| {
+            let cfg = load_config(
+                r#"
+contexts:
+  work:
+    move:
+      - deny:
+          path_prefix: Areas/Archive/
+      - allow:
+          path_glob: "**/*"
+    tag:
+      - deny:
+          tags_any: [personal]
+      - allow:
+          tag_patterns: ["space/*"]
+    folders:
+      create:
+        - deny:
+            path_prefix: Areas/Archive/
+        - allow:
+            min_depth: 2
+            max_depth: 4
+      rename:
+        - allow:
+            min_depth: 2
+      move:
+        - allow:
+            min_depth: 2
+      delete:
+        - allow:
+            min_depth: 2
+"#,
+            )
+            .expect("load config");
+
+            let policy = &cfg.contexts["work"];
+            assert_eq!(policy.r#move.len(), 2);
+            assert_eq!(policy.tag.len(), 2);
+            assert_eq!(policy.folders.create.len(), 2);
+            assert_eq!(
+                policy.folders.create[1].matcher().unwrap().max_depth,
+                Some(4)
+            );
+        });
+    }
+
+    #[test]
+    fn rejects_invalid_glob_and_depth_bounds() {
+        run_config_test(|| {
+            let error = load_config(
+                "contexts:\n  work:\n    folders:\n      create:\n        - allow:\n            path_glob: 'Areas/['\n",
+            )
+            .expect_err("invalid glob");
+            assert!(matches!(
+                error,
+                ConfigError::InvalidContextRule { operation: "folders:create", reason, .. }
+                    if reason.contains("invalid path_glob")
+            ));
+
+            let error = load_config(
+                "contexts:\n  work:\n    folders:\n      move:\n        - allow:\n            min_depth: 4\n            max_depth: 2\n",
+            )
+            .expect_err("invalid depth bounds");
+            assert!(matches!(
+                error,
+                ConfigError::InvalidContextRule { operation: "folders:move", reason, .. }
+                    if reason.contains("min_depth 4 exceeds max_depth 2")
+            ));
+        });
+    }
+
+    #[test]
+    fn rejects_tag_patterns_outside_tag_rules_and_empty_tag_grants() {
+        run_config_test(|| {
+            let error = load_config(
+                "contexts:\n  work:\n    read:\n      - allow:\n          tag_patterns: ['space/*']\n",
+            )
+            .expect_err("tag_patterns on read");
+            assert!(matches!(
+                error,
+                ConfigError::InvalidContextRule { operation: "read", reason, .. }
+                    if reason.contains("only valid on tag rules")
+            ));
+
+            let error = load_config(
+                "contexts:\n  work:\n    tag:\n      - allow:\n          path_prefix: Areas/\n",
+            )
+            .expect_err("tag allow without patterns");
+            assert!(matches!(
+                error,
+                ConfigError::InvalidContextRule { operation: "tag", reason, .. }
+                    if reason.contains("must declare tag_patterns")
+            ));
+
+            load_config(
+                "contexts:\n  work:\n    tag:\n      - deny:\n          tags_any: [personal]\n      - allow:\n          tag_patterns: ['space/*']\n",
+            )
+            .expect("tag deny without patterns is valid");
         });
     }
 
