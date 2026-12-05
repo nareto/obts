@@ -303,28 +303,23 @@ fn write_error_metadata(error: &WriteError) -> ErrorMetadata {
             "sourceCommitted": false,
             "rollback": reason
         })),
-        // One item failed validation, so the batch applied nothing.
-        WriteError::BatchItemFailed {
-            index,
-            operation,
-            target,
-            reason,
-        } => ErrorMetadata::new(
+        // Items failed validation, so the batch applied nothing; every failing
+        // item is reported so the caller can fix them in one round trip.
+        WriteError::BatchItemsFailed { failures, applied } => ErrorMetadata::new(
             ErrorCategory::Validation,
             false,
-            "batch item failed",
-            error.to_string(),
+            "batch items failed",
+            format!(
+                "{} item(s) failed validation and the batch applied {}",
+                failures.len(),
+                if *applied { "nothing" } else { "nothing" }
+            ),
         )
         .with_http_status(400)
         .with_details(serde_json::json!({
             "phase": "batch_validation",
             "sourceCommitted": false,
-            "failingItems": [{
-                "index": index,
-                "op": operation,
-                "target": target,
-                "reason": reason
-            }]
+            "failingItems": failures,
         })),
         WriteError::Persistence { kind } => {
             let (description, action) = match kind {

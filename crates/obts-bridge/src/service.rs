@@ -971,19 +971,6 @@ impl VaultBridgeService {
         let _vault_write_guard = self.write_guard(deadline).await?;
         let now = Utc::now();
         let chosen_folder = request.folder_path().map_err(ServiceError::Write)?;
-        // A chosen destination folder must already exist: creating it is a
-        // separate folder operation with its own right.
-        if let Some(folder) = chosen_folder.as_deref()
-            && !self
-                .filesystem()?
-                .dir_exists(folder)
-                .await
-                .map_err(ServiceError::FilesystemWrite)?
-        {
-            return Err(ServiceError::Write(WriteError::InvalidUpdate {
-                reason: format!("folder '{folder}' does not exist"),
-            }));
-        }
         let path = self
             .store
             .validate_new_note_write_at(&request, now)
@@ -995,6 +982,21 @@ impl VaultBridgeService {
             .prepare_create_note_request(auth, request, &path, now)
             .await
             .map_err(ServiceError::Write)?;
+        // The chosen destination folder must already exist: creating it is a
+        // separate folder operation with its own right. This runs after the
+        // policy decision, so a folder the caller may not write to is answered
+        // by the policy, not by its existence.
+        if let Some(folder) = chosen_folder.as_deref()
+            && !self
+                .filesystem()?
+                .dir_exists(folder)
+                .await
+                .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!("folder '{folder}' does not exist"),
+            }));
+        }
 
         let write = self
             .store
@@ -1406,16 +1408,6 @@ impl VaultBridgeService {
         let file_id = NoteId::new(request.id.clone());
         let file_id = &file_id;
         let folder = validate_folder_target(&request.to_folder).map_err(ServiceError::Write)?;
-        if !self
-            .filesystem()?
-            .dir_exists(&folder)
-            .await
-            .map_err(ServiceError::FilesystemWrite)?
-        {
-            return Err(ServiceError::Write(WriteError::InvalidUpdate {
-                reason: format!("folder '{folder}' does not exist"),
-            }));
-        }
         let name = file_id
             .as_str()
             .rsplit('/')
@@ -1513,6 +1505,18 @@ impl VaultBridgeService {
                 .map_err(ServiceError::Write)?,
         }
         let filesystem = self.filesystem()?.clone();
+        // After authorization: a caller that may not move into a folder learns
+        // that from the policy, never from whether the folder exists.
+        if let Some(folder) = destination_folder.as_deref()
+            && !filesystem
+                .dir_exists(folder)
+                .await
+                .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!("folder '{folder}' does not exist"),
+            }));
+        }
         if filesystem
             .path_exists(&destination)
             .await
@@ -1654,22 +1658,38 @@ impl VaultBridgeService {
         let mut items_applied = 0usize;
         let now = Utc::now();
 
+        // Every item is validated before anything is applied, and every failing
+        // item is reported: one round trip tells the caller everything to fix.
+        // Nothing is written unless every item passes.
+        let mut failures: Vec<VaultChangeFailure> = Vec::new();
         for (index, item) in ordered_items(&request.items) {
+            let mut item_renames = renames.clone();
+            let mut item_overrides = overrides.clone();
+            let mut item_directory_creates = directory_creates.clone();
+            let mut item_directory_removes = directory_removes.clone();
+            let mut item_summary = summary.clone();
             let result = self
                 .plan_vault_change_item(
                     auth,
                     item,
                     &filesystem,
-                    &mut renames,
-                    &mut overrides,
-                    &mut directory_creates,
-                    &mut directory_removes,
-                    &mut summary,
+                    &mut item_renames,
+                    &mut item_overrides,
+                    &mut item_directory_creates,
+                    &mut item_directory_removes,
+                    &mut item_summary,
                     now,
                 )
                 .await;
             match result {
-                Ok(()) => items_applied += 1,
+                Ok(()) => {
+                    renames = item_renames;
+                    overrides = item_overrides;
+                    directory_creates = item_directory_creates;
+                    directory_removes = item_directory_removes;
+                    summary = item_summary;
+                    items_applied += 1;
+                }
                 Err(error) => {
                     // A stale or missing revision keeps its own status: the caller
                     // must re-read the file, not fix the batch.
@@ -1685,15 +1705,14 @@ impl VaultBridgeService {
                         ServiceError::Write(error) => error.to_string(),
                         other => other.to_string(),
                     };
-                    let failure = VaultChangeFailure::new(index, item, reason);
-                    return Err(ServiceError::Write(WriteError::BatchItemFailed {
-                        index: failure.index,
-                        operation: failure.op,
-                        target: failure.target,
-                        reason: failure.reason,
-                    }));
+                    failures.push(VaultChangeFailure::new(index, item, reason));
                 }
             }
+        }
+        if !failures.is_empty() {
+            return Err(ServiceError::Write(crate::batch_api::batch_failed(
+                failures, false,
+            )));
         }
 
         let mut plan =
@@ -2090,10 +2109,19 @@ impl VaultBridgeService {
                 path: destination.to_string(),
             }));
         }
+        let all_files = filesystem
+            .list_all_files_under(path, true)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?;
         let files = filesystem
             .list_under(path, true)
             .await
             .map_err(ServiceError::FilesystemWrite)?;
+        if all_files.len() != files.len() {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!("folder '{path}' contains files the bridge does not support"),
+            }));
+        }
         for file in &files {
             let entry = filesystem
                 .read(file)
@@ -3275,6 +3303,97 @@ mod relocation_tests {
         // The first item was planned but nothing was applied.
         assert!(!fixture.root.path().join("Areas/New").exists());
         assert!(fixture.root.path().join("Notes/Other.md").exists());
+    }
+
+    #[tokio::test]
+    async fn every_failing_item_is_reported_and_nothing_is_applied() {
+        let fixture = fixture(move_and_edit_policy_with_tags()).await;
+        add_file(&fixture, "Notes/Inbox/Note.md", "# Note\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+
+        let error = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                batch_request(vec![
+                    batch_item(serde_json::json!({"op": "create_folder", "path": "Areas/New"})),
+                    batch_item(serde_json::json!({
+                        "op": "move_file",
+                        "id": "Notes/Inbox/Note.md",
+                        "to_folder": "Missing",
+                    })),
+                    batch_item(serde_json::json!({
+                        "op": "rename_file",
+                        "id": "Notes/Inbox/Note.md",
+                        "name": "bad/name",
+                    })),
+                ]),
+            )
+            .await
+            .expect_err("two items fail");
+        let summary = error.to_string();
+        assert!(summary.contains("2 batch item(s) failed"), "{summary}");
+        let detail = format!("{error:?}");
+        assert!(detail.contains("move_file"), "{detail}");
+        assert!(detail.contains("rename_file"), "{detail}");
+        assert!(!fixture.root.path().join("Areas/New").exists());
+    }
+
+    #[tokio::test]
+    async fn a_mid_apply_failure_rolls_back_to_the_original_bytes() {
+        let fixture = fixture(move_and_edit_policy_with_tags()).await;
+        add_file(&fixture, "Notes/Inbox/Note.md", "# Note\n").await;
+        add_file(&fixture, "Notes/Other.md", "See [[Notes/Inbox/Note]].\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+        let before: Vec<(String, Vec<u8>)> = ["Notes/Inbox/Note.md", "Notes/Other.md"]
+            .iter()
+            .map(|path| {
+                (
+                    path.to_string(),
+                    std::fs::read(fixture.root.path().join(path)).unwrap(),
+                )
+            })
+            .collect();
+
+        // A batch rename of a folder that contains an unsupported file is
+        // refused up front, so force a genuine mid-apply failure instead: the
+        // destination file is created by another writer between planning and
+        // the write, which the create-if-absent seam rejects.
+        let plan = crate::relocation::plan_relocation(
+            &fixture.store,
+            &fixture.auth,
+            &fixture.source,
+            crate::links::RenameMap::from([(
+                "Notes/Inbox/Note.md".to_string(),
+                "Areas/Note.md".to_string(),
+            )]),
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .expect("plan");
+        // Occupy the destination after planning, then apply with the same plan.
+        std::fs::write(fixture.root.path().join("Areas/Note.md"), "occupied\n").unwrap();
+        let mut batch = crate::batch::VaultWriteBatch::new();
+        let applied = crate::relocation::apply_relocation(&plan, &mut batch, &fixture.source).await;
+        assert!(
+            applied.is_err(),
+            "the occupied destination must fail the apply"
+        );
+        batch.rollback(&fixture.source).await.expect("rollback");
+
+        for (path, bytes) in before {
+            assert_eq!(
+                std::fs::read(fixture.root.path().join(&path)).unwrap(),
+                bytes,
+                "{path} must be byte-identical after rollback"
+            );
+        }
+        // The file that occupied the destination was there before the batch, so
+        // the rollback must leave it exactly as it was.
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Areas/Note.md")).unwrap(),
+            "occupied\n"
+        );
     }
 
     #[tokio::test]

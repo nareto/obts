@@ -120,7 +120,9 @@ impl AccessPolicy {
             r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
             tag: vec![AccessRule {
                 allow: Some(AccessMatcher {
-                    tag_patterns: vec!["*".to_string()],
+                    // `**` crosses `/`, so nested tags such as `space/work` are
+                    // covered: admin means every tag, not every top-level tag.
+                    tag_patterns: vec!["**".to_string()],
                     ..AccessMatcher::default()
                 }),
                 ..AccessRule::default()

@@ -202,6 +202,11 @@ pub fn ordered_items(items: &[VaultChangeItem]) -> Vec<(usize, &VaultChangeItem)
     ordered
 }
 
+/// Refuses a batch after validation, listing every item that failed.
+pub fn batch_failed(failures: Vec<VaultChangeFailure>, applied: bool) -> WriteError {
+    WriteError::BatchItemsFailed { failures, applied }
+}
+
 /// The rename pairs a batch produced, for the local-change hint.
 pub fn rename_pairs(renames: &BTreeMap<String, String>) -> Vec<LocalRenamePair> {
     renames
