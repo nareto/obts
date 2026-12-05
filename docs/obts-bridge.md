@@ -49,6 +49,21 @@ Supported commands include pairing, onboarding analysis/completion, synchronizat
 
 Long headless operations emit redacted startup and operation progress events. `client.request_inactivity_timeout_seconds` (default 300) bounds silence between closed-schema protocol messages rather than total command duration during startup recovery, request writes, and response reads; each valid progress event resets the inactivity window. `client.foreground_write_timeout_seconds` (default 120, minimum 1) bounds how long a foreground write waits for healthy filesystem ownership. Authenticated MCP clients can call `get_status` to inspect redacted readiness, dependency state, and headless availability, including during degraded readiness; it does not require read or write capabilities. Child stdout frames are capped at 1 MiB; `read-index-delta` inventories are returned in cursor-bound pages below that cap and reassembled under the Bridge filesystem lock. State events precede their correlated response, are schema-checked, and are limited to one per request; missing or extra protocol fields fail closed. Invalid, unrelated, oversized, cancelled, or silent child traffic is quarantined and restarted through the bounded circuit, while onboarding and transfer authority remains in the Node client's durable `.obts` journals rather than Rust memory.
 
+## Local change hints
+
+A single-file write records one hint (`record-local-change`) and lets the maintenance supervisor capture it on its next tick. A multi-file operation records one queue entry for the whole batch with `queue-local-changes`:
+
+```json
+{"paths":["Notes/Inbox/Note.md"],"rename_pairs":[{"source_path":"Notes/Old.md","destination_path":"Notes/Inbox/Old.md"}],"directories_changed":true,"commit_trailers":[{"key":"Obts-Origin","value":"bridge batch"},{"key":"Obts-Batch","value":"0190f3c1"}]}
+```
+
+- `paths` are ordinary file hints; they are merged with whatever the queue already holds.
+- `rename_pairs` are proven source/destination pairs. The client validates lineage against the local tree and records a rename proposal, so history shows one rename rather than an unrelated delete and add. An unprovable pair degrades to ordinary delete and add obligations, exactly as a watcher-observed rename does.
+- `directories_changed` reconciles folder state from disk, which is how a folder created through the bridge becomes a durable directory intent: an empty folder exists only as `.obts/directory-state.json` state until it is pushed as a directory proposal with the same upload as the file changes.
+- `commit_trailers` name the operation in history. Each entry is `{key, value}`: the key is 1-64 letters, digits or dashes and the value is one trimmed line of at most 200 characters, because both become lines of a commit message. Pending trailers wait in the queue and are appended once, as a trailing block, to the local commit that captures the batch; a capture that finds nothing to commit keeps them for the retry, and a later unrelated commit never inherits them. Several batches captured together contribute one set of trailers each.
+
+Because the hint is a queue entry rather than a synchronous sync, the guarantee is one queue entry and one commit per batch, reached within one maintenance interval (`client.scan_interval_seconds`, default 2s), never synchronously. A batch that renames files, or that exceeds the hinted-capture path limit, disables the hinted fast path and is captured by the whole-vault inventory, which still produces one commit for the batch.
+
 ## Write admission and retry guidance
 
 Foreground create and edit operations share one admission deadline across queued Bridge writer, per-file (where applicable), and headless/filesystem ownership. The default is 120 seconds, configured by `client.foreground_write_timeout_seconds`; it is separate from the child protocol inactivity timeout. Ordinary reads do not wait behind an admitted writer waiting for maintenance. A timeout or cancellation before ownership leaves bytes and the healthy child untouched; cancellation of an in-flight child protocol request still quarantines that child. Whole-file revision/CAS checks remain mandatory and reject changes that occurred while queued.

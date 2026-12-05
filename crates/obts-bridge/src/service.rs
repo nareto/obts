@@ -512,6 +512,8 @@ impl VaultBridgeService {
                 | "analyze-onboarding"
                 | "finish-onboarding"
                 | "cancel-onboarding"
+                | "record-local-change"
+                | "queue-local-changes"
                 | "sync-once"
                 | "poll-remote-events"
                 | "replace-local-with-server"

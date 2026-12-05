@@ -126,6 +126,31 @@ export type IndexDelta = {
   }>;
 };
 
+export type CommitTrailer = {
+  key: string;
+  value: string;
+};
+
+export type LocalRenamePair = {
+  source_path: string;
+  destination_path: string;
+};
+
+export type QueueLocalChangesRequest = {
+  paths?: string[];
+  rename_pairs?: LocalRenamePair[];
+  directories_changed?: boolean;
+  commit_trailers?: CommitTrailer[];
+};
+
+export type QueueLocalChangesResult = {
+  status: 'queued_local';
+  paths: number;
+  rename_pairs: number;
+  directory_intents: number;
+  commit_trailers: number;
+};
+
 export type HeadlessMaintenanceResult = {
   applied: boolean;
   sync_performed: boolean;
@@ -154,6 +179,7 @@ type SharedClientCore = {
   cancelOnboarding(): Promise<void>;
   recordLocalChangeHint(paths: string[]): Promise<void>;
   recordLocalRenameHint(sourcePath: string, destinationPath: string): Promise<void>;
+  queueLocalChanges(request: QueueLocalChangesRequest): Promise<QueueLocalChangesResult>;
   syncOnce(options?: { confirmInitialImport?: boolean; fullAudit?: boolean; hintedCapture?: boolean }): Promise<SyncResult>;
   pullAndApply(allowDestructive: boolean): Promise<boolean>;
   reconcileDeviceBlocked(fromCaughtError?: boolean, triggeringErrorCode?: string | null): Promise<{ applied: boolean; status: string }>;
@@ -379,6 +405,10 @@ export class ObtsPluginClient {
 
   recordLocalRenameHint(sourcePath: string, destinationPath: string): Promise<void> {
     return this.client.recordLocalRenameHint(sourcePath, destinationPath);
+  }
+
+  queueLocalChanges(request: QueueLocalChangesRequest): Promise<QueueLocalChangesResult> {
+    return this.client.queueLocalChanges(request);
   }
 
   syncOnce(options?: { confirmInitialImport?: boolean; fullAudit?: boolean; hintedCapture?: boolean }): Promise<SyncResult> {

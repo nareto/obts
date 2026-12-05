@@ -67,6 +67,7 @@ export type HeadlessClient = Pick<
   | 'finishOnboarding'
   | 'cancelOnboarding'
   | 'recordLocalChangeHint'
+  | 'queueLocalChanges'
   | 'syncOnce'
   | 'pollRemoteEventsAndApply'
   | 'replaceLocalWithServer'
@@ -208,6 +209,19 @@ export class HeadlessSession {
       case 'record-local-change':
         await this.client.recordLocalChangeHint(requiredStringArray(request, 'paths'));
         return { result: { status: 'recorded' }, stateChanged: true };
+      case 'queue-local-changes': {
+        const paths = optionalStringArray(request, 'paths');
+        const renamePairs = optionalRenamePairs(request, 'rename_pairs');
+        const directoriesChanged = optionalBoolean(request, 'directories_changed');
+        const commitTrailers = optionalCommitTrailers(request, 'commit_trailers');
+        const result = await this.client.queueLocalChanges({
+          ...(paths === undefined ? {} : { paths }),
+          ...(renamePairs === undefined ? {} : { rename_pairs: renamePairs }),
+          ...(directoriesChanged === undefined ? {} : { directories_changed: directoriesChanged }),
+          ...(commitTrailers === undefined ? {} : { commit_trailers: commitTrailers })
+        });
+        return { result, stateChanged: true };
+      }
       case 'sync-once': {
         const confirmInitialImport = optionalBoolean(request, 'confirmInitialImport');
         return {
@@ -315,6 +329,55 @@ function requiredStringArray(request: HeadlessRequest, field: string): string[] 
     throw new ProtocolInputError('invalid_request', `${field} must be an array of strings.`);
   }
   return value;
+}
+
+function optionalStringArray(request: HeadlessRequest, field: string): string[] | undefined {
+  const value = request[field];
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) {
+    throw new ProtocolInputError('invalid_request', `${field} must be an array of strings.`);
+  }
+  return value as string[];
+}
+
+function optionalRenamePairs(request: HeadlessRequest, field: string): Array<{ source_path: string; destination_path: string }> | undefined {
+  const value = request[field];
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || !value.every((item) => {
+    return Boolean(item) && typeof item === 'object' && !Array.isArray(item) &&
+      typeof (item as Record<string, unknown>).source_path === 'string' &&
+      typeof (item as Record<string, unknown>).destination_path === 'string';
+  })) {
+    throw new ProtocolInputError('invalid_request', `${field} must be an array of {source_path, destination_path} objects.`);
+  }
+  return value as Array<{ source_path: string; destination_path: string }>;
+}
+
+const COMMIT_TRAILER_KEY = /^[A-Za-z0-9-]{1,64}$/u;
+const COMMIT_TRAILER_MAX_VALUE = 200;
+
+// Trailers become lines of a local commit message, so a key is a bounded
+// identifier and a value is one bounded line.
+function optionalCommitTrailers(request: HeadlessRequest, field: string): Array<{ key: string; value: string }> | undefined {
+  const value = request[field];
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || !value.every((item) => {
+    return Boolean(item) && typeof item === 'object' && !Array.isArray(item) &&
+      typeof (item as Record<string, unknown>).key === 'string' &&
+      typeof (item as Record<string, unknown>).value === 'string';
+  })) {
+    throw new ProtocolInputError('invalid_request', `${field} must be an array of {key, value} objects.`);
+  }
+  for (const item of value as Array<{ key: string; value: string }>) {
+    if (!COMMIT_TRAILER_KEY.test(item.key)) {
+      throw new ProtocolInputError('invalid_request', `${field} keys must be 1-64 letters, digits, or dashes.`);
+    }
+    if (item.value.length === 0 || item.value.length > COMMIT_TRAILER_MAX_VALUE ||
+        item.value.trim() !== item.value || /[\r\n\u0000]/u.test(item.value)) {
+      throw new ProtocolInputError('invalid_request', `${field} values must be one trimmed line of at most ${COMMIT_TRAILER_MAX_VALUE} characters.`);
+    }
+  }
+  return value as Array<{ key: string; value: string }>;
 }
 
 function requiredObject(request: HeadlessRequest, field: string): Record<string, unknown> {

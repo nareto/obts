@@ -42,6 +42,11 @@ const SCAN_CACHE_MTIME_GRANULARITY_MS = 2000;
 const SCAN_CACHE_MIN_EPOCH_MS = 1e11;
 // Above this many hinted paths a cached whole-vault inventory costs about the same.
 const HINTED_CAPTURE_MAX_PATHS = 256;
+// A Bridge batch names itself in a git trailer so the dashboard can link a
+// commit back to the call that produced it. Keys and values are bounded and
+// single-line: they end up in a commit message, not in a header.
+const COMMIT_TRAILER_KEY = /^[A-Za-z0-9-]{1,64}$/u;
+const COMMIT_TRAILER_MAX_VALUE = 200;
 // A due inventory may be postponed behind one catch-up attempt, never more, so
 // a device that keeps receiving remote changes still scans the vault.
 const INVENTORY_DEFERRAL_LIMIT = 1;
@@ -3500,12 +3505,17 @@ class ObtsObsidianClient {
         }
 
         staleQueued = await this.queueStaleCohort(state.local_main, state.server_device_ref);
-        commit = staleQueued ? null : await this.createLocalCommit("obts: local vault changes", localFiles, {
+        // A Bridge batch names its commit; the trailers are taken only by the
+        // commit that actually captures the batch.
+        const batchTrailers = staleQueued ? [] : await this.pendingCommitTrailers();
+        commit = staleQueued ? null : await this.createLocalCommit(commitMessageWithTrailers("obts: local vault changes", batchTrailers), localFiles, {
           forcePaths: queueBeforeScan.changed_paths,
           fullAudit: Boolean(options.fullAudit)
         });
+        if (commit) await this.consumeCommitTrailers(batchTrailers);
         if (!staleQueued && !commit && pendingDirectoryIntents.length > 0) {
-          commit = await this.createMetadataCommit("obts: local directory changes");
+          commit = await this.createMetadataCommit(commitMessageWithTrailers("obts: local directory changes", batchTrailers));
+          if (commit) await this.consumeCommitTrailers(batchTrailers);
         }
         // A queued stale cohort skipped capture, so this inventory proved nothing.
         if (!staleQueued) {
@@ -3945,6 +3955,57 @@ class ObtsObsidianClient {
     await this.writeState(Object.assign({}, state, {
       status_label: hasCommittedLocal ? "Ahead" : "Checking",
       updated_at: nowIso()
+    }));
+  }
+
+  // One durable queue entry for a whole Bridge batch: file hints, rename
+  // lineage, folder intents and the commit trailers that identify the batch.
+  // The sync supervisor performs the capture; this only records the intent.
+  async queueLocalChanges(options = {}) {
+    const renamePairs = Array.isArray(options.rename_pairs) ? options.rename_pairs : [];
+    const paths = Array.isArray(options.paths) ? options.paths : [];
+    const commitTrailers = normalizeCommitTrailers(options.commit_trailers);
+    const directoriesChanged = options.directories_changed === true;
+    for (const pair of renamePairs) {
+      await this.recordLocalRenameHint(pair.source_path, pair.destination_path);
+    }
+    const pairPaths = new Set(renamePairs.flatMap((pair) => [pair.source_path, pair.destination_path]));
+    const remainingPaths = paths.filter((filePath) => !pairPaths.has(normalizePath(filePath)));
+    if (remainingPaths.length) await this.recordLocalChangeHint(remainingPaths);
+    let directoryIntents = 0;
+    if (directoriesChanged) {
+      directoryIntents = (await this.reconcileDirectoryState()).length;
+    }
+    const queue = await this.updateQueue(async (current) => Object.assign({}, current, {
+      status: current.pending_commit ? current.status : "queued_local",
+      change_seq: (current.change_seq || 0) + 1,
+      pending_commit_trailers: mergeCommitTrailers(current.pending_commit_trailers, commitTrailers),
+      updated_at: nowIso()
+    }));
+    return {
+      status: queue.status,
+      paths: remainingPaths.length,
+      rename_pairs: renamePairs.length,
+      directory_intents: directoryIntents,
+      commit_trailers: (queue.pending_commit_trailers || []).length
+    };
+  }
+
+  // Trailers wait in the queue until a local commit actually captures the
+  // batch, so a capture that finds nothing to commit keeps them for the retry.
+  async pendingCommitTrailers() {
+    const queue = await this.readQueue();
+    return Array.isArray(queue.pending_commit_trailers) ? queue.pending_commit_trailers : [];
+  }
+
+  async consumeCommitTrailers(consumed) {
+    if (!Array.isArray(consumed) || consumed.length === 0) return;
+    // The queue is re-read from disk here, so entries are compared by identity
+    // of key and value, not by object reference.
+    const consumedKeys = new Set(consumed.map((trailer) => `${trailer.key}\u0000${trailer.value}`));
+    await this.updateQueue(async (current) => Object.assign({}, current, {
+      pending_commit_trailers: (current.pending_commit_trailers || [])
+        .filter((trailer) => !consumedKeys.has(`${trailer.key}\u0000${trailer.value}`))
     }));
   }
 
@@ -8153,7 +8214,9 @@ class ObtsObsidianClient {
       saved.rename_pairs = saved.rename_pairs.filter((pair) => !renamePairs.some((captured) =>
         captured.source_path === pair.source_path && captured.destination_path === pair.destination_path));
     });
-    const commit = await this.commitTree(tree, parent, "obts: stale authoring cohort");
+    const trailers = await this.pendingCommitTrailers();
+    const commit = await this.commitTree(tree, parent, commitMessageWithTrailers("obts: stale authoring cohort", trailers));
+    await this.consumeCommitTrailers(trailers);
     await this.mutateStaleProvenance(async (saved) => { saved.intent.commit = commit; });
     return commit;
   }
@@ -9094,7 +9157,10 @@ class ObtsObsidianClient {
     const tree = await this.writeTreeWithChanges(baseTree,
       new Map([...snapshot.entries].map(([filePath, value]) => [filePath, value.entry])));
     if (tree === baseTree) return { base, commit: null };
-    return { base, commit: await this.commitTree(tree, base, "obts: local vault changes") };
+    const trailers = await this.pendingCommitTrailers();
+    const commit = await this.commitTree(tree, base, commitMessageWithTrailers("obts: local vault changes", trailers));
+    await this.consumeCommitTrailers(trailers);
+    return { base, commit };
   }
 
   async readScanCache() {
@@ -16180,6 +16246,44 @@ function operationRegistry() {
 
 function operationLeaseOwner(lease) {
   return lease && lease.owner ? lease.owner : lease;
+}
+
+// The headless protocol rejects malformed trailers before they reach this
+// process; re-checking here keeps a plugin caller from writing a commit
+// message with an embedded newline. Trailers are part of a commit message, so
+// a key is a bounded identifier and a value is a single bounded line.
+function normalizeCommitTrailers(value) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new Error("commit_trailers must be an array.");
+  return value.map((trailer) => {
+    if (!trailer || typeof trailer !== "object" || Array.isArray(trailer)) {
+      throw new Error("commit_trailers entries must be objects.");
+    }
+    const { key, value: text } = trailer;
+    if (typeof key !== "string" || !COMMIT_TRAILER_KEY.test(key)) {
+      throw new Error("commit trailer keys must be 1-64 letters, digits, or dashes.");
+    }
+    if (typeof text !== "string" || text.length === 0 || text.length > COMMIT_TRAILER_MAX_VALUE ||
+        /[\r\n\u0000]/u.test(text) || text !== text.trim()) {
+      throw new Error(`commit trailer values must be one trimmed line of at most ${COMMIT_TRAILER_MAX_VALUE} characters.`);
+    }
+    return { key, value: text };
+  });
+}
+
+function mergeCommitTrailers(existing, added) {
+  const merged = Array.isArray(existing) ? existing.slice() : [];
+  for (const trailer of added) {
+    if (!merged.some((current) => current.key === trailer.key && current.value === trailer.value)) merged.push(trailer);
+  }
+  return merged;
+}
+
+// Appends pending trailers once, as a trailing block of the commit message.
+function commitMessageWithTrailers(message, trailers) {
+  if (!Array.isArray(trailers) || trailers.length === 0) return message;
+  const block = trailers.map((trailer) => `${trailer.key}: ${trailer.value}`).join("\n");
+  return `${message}\n\n${block}`;
 }
 
 function randomHex(bytes) {

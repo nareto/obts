@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -164,6 +164,87 @@ impl Drop for ActiveRequest<'_> {
     }
 }
 
+/// A source/destination pair a batch proved itself, so the commit records a
+/// rename instead of an unrelated delete and add.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalRenamePair {
+    pub source_path: String,
+    pub destination_path: String,
+}
+
+/// One git trailer identifying the batch that produced a local commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitTrailer {
+    pub key: String,
+    pub value: String,
+}
+
+/// Everything one Bridge batch asks the headless client to queue: the file
+/// hints, the rename pairs it proved, whether folders changed, and the commit
+/// trailers that identify the batch in history.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalChangesHint {
+    pub paths: Vec<String>,
+    pub rename_pairs: Vec<LocalRenamePair>,
+    pub directories_changed: bool,
+    pub commit_trailers: Vec<CommitTrailer>,
+}
+
+const COMMIT_TRAILER_MAX_KEY_CHARS: usize = 64;
+const COMMIT_TRAILER_MAX_VALUE_CHARS: usize = 200;
+
+impl LocalChangesHint {
+    /// Rejects a hint the child would refuse after the vault was already
+    /// written: an empty path, or a commit trailer that is not one bounded line.
+    pub fn validate(&self) -> Result<(), HeadlessError> {
+        for path in self.paths.iter().chain(
+            self.rename_pairs
+                .iter()
+                .flat_map(|pair| [&pair.source_path, &pair.destination_path]),
+        ) {
+            if path.trim().is_empty() || path.contains(['\n', '\r', '\0']) {
+                return Err(HeadlessError::Command(
+                    "local change paths must be non-empty single-line vault paths".to_owned(),
+                ));
+            }
+        }
+        for trailer in &self.commit_trailers {
+            let key_ok = !trailer.key.is_empty()
+                && trailer.key.chars().count() <= COMMIT_TRAILER_MAX_KEY_CHARS
+                && trailer
+                    .key
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '-');
+            if !key_ok {
+                return Err(HeadlessError::Command(
+                    "commit trailer keys must be 1-64 letters, digits, or dashes".to_owned(),
+                ));
+            }
+            let value_ok = !trailer.value.is_empty()
+                && trailer.value.chars().count() <= COMMIT_TRAILER_MAX_VALUE_CHARS
+                && !trailer.value.contains(['\n', '\r', '\0'])
+                && trailer.value.trim() == trailer.value;
+            if !value_ok {
+                return Err(HeadlessError::Command(
+                    "commit trailer values must be one trimmed line".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn payload(&self) -> Value {
+        json!({
+            "paths": self.paths,
+            "rename_pairs": self.rename_pairs,
+            "directories_changed": self.directories_changed,
+            "commit_trailers": self.commit_trailers,
+        })
+    }
+}
+
 pub struct HeadlessFilesystemGuard<'a> {
     process: MutexGuard<'a, HeadlessProcess>,
 }
@@ -306,6 +387,42 @@ impl HeadlessFilesystemGuard<'_> {
             &client.state,
             "record-local-change",
             json!({ "paths": [path] }),
+            client.inactivity_timeout(),
+            &client.healthy,
+        )
+        .await;
+        match result {
+            Ok(value) => {
+                client.healthy.store(true, Ordering::Release);
+                Ok(value)
+            }
+            Err(error) => {
+                if error.is_process_failure() {
+                    quarantine_process(&mut self.process).await;
+                    client.healthy.store(false, Ordering::Release);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Same contract as [`HeadlessFilesystemGuard::notify_local_change`], for a
+    /// whole batch under one filesystem guard so exactly one capture cycle sees
+    /// it: the hints are merged into one queue entry, rename pairs are recorded
+    /// as lineage, folders are reconciled, and the batch trailers identify the
+    /// commit that captures it.
+    pub async fn notify_local_changes(
+        &mut self,
+        client: &HeadlessClient,
+        hint: &LocalChangesHint,
+    ) -> Result<Value, HeadlessError> {
+        hint.validate()?;
+        let result = supervised_request_on_process(
+            &mut self.process,
+            &client.next_id,
+            &client.state,
+            "queue-local-changes",
+            hint.payload(),
             client.inactivity_timeout(),
             &client.healthy,
         )
@@ -581,6 +698,15 @@ impl HeadlessClient {
     pub async fn notify_local_change(&self, path: &str) -> Result<Value, HeadlessError> {
         self.request("record-local-change", json!({ "paths": [path] }))
             .await
+    }
+
+    /// See [`HeadlessFilesystemGuard::notify_local_changes`].
+    pub async fn notify_local_changes(
+        &self,
+        hint: &LocalChangesHint,
+    ) -> Result<Value, HeadlessError> {
+        hint.validate()?;
+        self.request("queue-local-changes", hint.payload()).await
     }
 }
 
@@ -1578,9 +1704,9 @@ mod tests {
     use crate::filesystem::FilesystemSource;
 
     use super::{
-        CommandTrace, HeadlessClient, HeadlessError, HeadlessProcess, HeadlessRuntimeState,
-        MAX_TRACED_CHECKPOINTS, is_valid_progress_event, register_failure, request_on_process,
-        spawn_maintenance,
+        CommandTrace, CommitTrailer, HeadlessClient, HeadlessError, HeadlessProcess,
+        HeadlessRuntimeState, LocalChangesHint, LocalRenamePair, MAX_TRACED_CHECKPOINTS,
+        is_valid_progress_event, register_failure, request_on_process, spawn_maintenance,
     };
 
     fn valid_state() -> Value {
@@ -2322,6 +2448,127 @@ sleep 5"#,
             !second_command.exists(),
             "the write path must leave synchronization to the maintenance supervisor"
         );
+    }
+
+    // A batch must reach the child as one `queue-local-changes` message with
+    // its paths, rename pairs, folder flag and commit trailers, so one capture
+    // cycle sees the whole batch and one commit carries its trailers.
+    #[tokio::test]
+    async fn batch_local_changes_are_queued_as_one_message() {
+        let directory = tempdir().expect("temporary script directory");
+        let captured = directory.path().join("queue-local-changes");
+        let client = super::test_support::spawn_scripted_client(
+            directory.path(),
+            true,
+            &format!(
+                r#"read -r request
+printf '%s' "$request" > '{captured}'
+printf '%s\n' '{{"type":"response","id":1,"ok":true,"result":{{"status":"queued_local","paths":2,"rename_pairs":1,"directory_intents":1,"commit_trailers":2}}}}'
+sleep 5"#,
+                captured = captured.display()
+            ),
+            5,
+        )
+        .await;
+
+        let hint = LocalChangesHint {
+            paths: vec!["Notes/Inbox/Note.md".to_string()],
+            rename_pairs: vec![LocalRenamePair {
+                source_path: "Notes/Old.md".to_string(),
+                destination_path: "Notes/Inbox/Old.md".to_string(),
+            }],
+            directories_changed: true,
+            commit_trailers: vec![
+                CommitTrailer {
+                    key: "Obts-Origin".to_string(),
+                    value: "bridge batch".to_string(),
+                },
+                CommitTrailer {
+                    key: "Obts-Batch".to_string(),
+                    value: "batch-0001".to_string(),
+                },
+            ],
+        };
+        let mut guard = client.lock_filesystem().await.expect("filesystem lock");
+        let recorded = tokio::time::timeout(
+            Duration::from_secs(2),
+            guard.notify_local_changes(&client, &hint),
+        )
+        .await
+        .expect("queueing a batch must not wait for a synchronization round")
+        .expect("the batch hint should be queued");
+        drop(guard);
+
+        assert_eq!(recorded["status"], json!("queued_local"));
+        let message: Value =
+            serde_json::from_str(&std::fs::read_to_string(&captured).expect("captured request"))
+                .expect("captured request is JSON");
+        assert_eq!(message["command"], json!("queue-local-changes"));
+        assert_eq!(message["paths"], json!(["Notes/Inbox/Note.md"]));
+        assert_eq!(
+            message["rename_pairs"],
+            json!([{
+                "source_path": "Notes/Old.md",
+                "destination_path": "Notes/Inbox/Old.md"
+            }])
+        );
+        assert_eq!(message["directories_changed"], json!(true));
+        assert_eq!(
+            message["commit_trailers"],
+            json!([
+                {"key": "Obts-Origin", "value": "bridge batch"},
+                {"key": "Obts-Batch", "value": "batch-0001"}
+            ])
+        );
+        assert!(client.runtime_status().up);
+    }
+
+    #[test]
+    fn batch_local_changes_reject_unsafe_commit_trailers() {
+        let base = LocalChangesHint {
+            paths: vec!["Note.md".to_string()],
+            ..LocalChangesHint::default()
+        };
+        for trailers in [
+            vec![CommitTrailer {
+                key: "Obts-Batch".to_string(),
+                value: "two\nlines".to_string(),
+            }],
+            vec![CommitTrailer {
+                key: "Obts-Batch".to_string(),
+                value: " padded ".to_string(),
+            }],
+            vec![CommitTrailer {
+                key: String::new(),
+                value: "batch-1".to_string(),
+            }],
+            vec![CommitTrailer {
+                key: "Obts Batch".to_string(),
+                value: "batch-1".to_string(),
+            }],
+            vec![CommitTrailer {
+                key: "Obts-Batch".to_string(),
+                value: "x".repeat(201),
+            }],
+        ] {
+            let hint = LocalChangesHint {
+                commit_trailers: trailers.clone(),
+                ..base.clone()
+            };
+            assert!(
+                matches!(hint.validate(), Err(HeadlessError::Command(_))),
+                "{trailers:?} must be refused"
+            );
+        }
+        let empty_path = LocalChangesHint {
+            paths: vec![String::new()],
+            ..LocalChangesHint::default()
+        };
+        assert!(matches!(
+            empty_path.validate(),
+            Err(HeadlessError::Command(_))
+        ));
+        assert!(base.validate().is_ok());
     }
 
     // Regression for OBTS issue #36: quarantining or restarting the child must
