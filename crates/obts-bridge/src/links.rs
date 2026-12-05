@@ -799,7 +799,8 @@ fn safe_decode(value: &str) -> Option<String> {
     String::from_utf8(output).ok()
 }
 
-fn encode_markdown_destination(path: &str) -> String {
+/// Percent-encoded Markdown destination form of a vault path.
+pub fn encode_markdown_destination(path: &str) -> String {
     let mut encoded = String::with_capacity(path.len());
     for byte in path.as_bytes() {
         let keep = byte.is_ascii_alphanumeric()

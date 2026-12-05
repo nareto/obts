@@ -4254,6 +4254,51 @@ mod relocation_tests {
     }
 
     #[tokio::test]
+    async fn relocation_plans_rewrites_for_encoded_and_angle_bracket_links() {
+        // The planner's candidate prefilter must not skip a file whose only
+        // reference to the moved path is percent-encoded.
+        let fixture = fixture(move_and_edit_policy()).await;
+        add_file(&fixture, "dir/Q: what?.md", "# Alpha\n").await;
+        add_file(
+            &fixture,
+            "dir/index.md",
+            "[a](Q%3A%20what%3F.md)\n[b](</dir/Q: what?.md#Top>)\n[[Q: what?]]\n",
+        )
+        .await;
+
+        let plan = crate::relocation::plan_relocation(
+            &fixture.store,
+            &fixture.auth,
+            &fixture.source,
+            crate::links::RenameMap::from([(
+                "dir/Q: what?.md".to_string(),
+                "dir/Q - what.md".to_string(),
+            )]),
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .expect("plan");
+
+        let update = plan
+            .updates
+            .iter()
+            .find(|update| update.path == "dir/index.md")
+            .expect("the linking file must be planned for rewrite");
+        assert_eq!(
+            update.content,
+            // The wikilink was a suffix-form reference and stays the shortest
+            // form that still resolves after the rename.
+            "[a](Q%20-%20what.md)\n[b](</dir/Q - what.md#Top>)\n[[Q - what]]\n"
+        );
+        let create = plan
+            .creates
+            .iter()
+            .find(|create| create.path == "dir/Q - what.md")
+            .expect("the renamed file is created at its new path");
+        assert_eq!(create.content, "# Alpha\n");
+    }
+
+    #[tokio::test]
     async fn move_rewrites_links_everywhere_including_unreadable_files() {
         let fixture = fixture(AccessPolicy {
             read: vec![

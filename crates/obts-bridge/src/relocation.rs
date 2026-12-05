@@ -92,10 +92,16 @@ pub(crate) async fn plan_relocation(
             .iter()
             .map(|path| renames.get(path).cloned().unwrap_or_else(|| path.clone())),
     );
-    let needles = renames
+    let mut needles = renames
         .keys()
         .flat_map(|path| mention_needles(path))
         .collect::<BTreeSet<String>>();
+    if needles.iter().any(|needle| needle.contains('%')) {
+        // A partially encoded destination (`Q%3A what.md`) matches neither the
+        // raw nor the fully encoded form, so every file with a percent sign in
+        // it is parsed for this batch.
+        needles.insert("%".to_string());
+    }
 
     let mut plan = RelocationPlan::default();
     for path in &paths {
@@ -243,12 +249,22 @@ fn mention_needles(path: &str) -> Vec<String> {
     let base = path.rsplit('/').next().unwrap_or(path);
     let without_extension = base.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(base);
     let path_without_extension = path.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(path);
-    vec![
+    let mut needles = vec![
         path.to_string(),
         path_without_extension.to_string(),
         base.to_string(),
         without_extension.to_string(),
-    ]
+    ];
+    // A Markdown destination may be percent-encoded, and a partially encoded
+    // path matches none of the raw forms, so the encoded spellings are needles
+    // too and any file holding a `%` is parsed as a precaution.
+    for form in [path, path_without_extension, base, without_extension] {
+        let encoded = crate::links::encode_markdown_destination(form);
+        if encoded != form {
+            needles.push(encoded);
+        }
+    }
+    needles
 }
 
 fn map_filesystem_error(path: &str, error: FilesystemError) -> WriteError {
