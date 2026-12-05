@@ -46,6 +46,78 @@ describe('dashboard router grammar', () => {
     expect(parseLocation('/dashboard/vaults/sample-vault/conflicts/')).toEqual({ kind: 'vault', vaultId: 'sample-vault', section: 'conflicts' });
   });
 
+  it('parses the History commits tab and its commit deep link', () => {
+    const sha = 'a'.repeat(40);
+    expect(parseLocation('/dashboard/vaults/sample-vault/history')).toEqual({ kind: 'vault', vaultId: 'sample-vault', section: 'history' });
+    const commits = parseLocation('/dashboard/vaults/sample-vault/history/commits');
+    expect(commits).toEqual({ kind: 'vault', vaultId: 'sample-vault', section: 'history', historyTab: 'commits' });
+    expect(routeHref(commits)).toBe('/dashboard/vaults/sample-vault/history/commits');
+    const commit = parseLocation(`/dashboard/vaults/sample-vault/history/commits/${sha}`);
+    expect(commit).toEqual({
+      kind: 'vault', vaultId: 'sample-vault', section: 'history', historyTab: 'commits', commitSha: sha
+    });
+    expect(routeHref(commit)).toBe(`/dashboard/vaults/sample-vault/history/commits/${sha}`);
+    expect(roundTrip(commit)).toEqual(commit);
+    expect(vaultRoute('sample-vault', 'history', { historyTab: 'commits' })).toEqual(commits);
+    expect(vaultRoute('sample-vault', 'history', { historyTab: 'files' })).toEqual({
+      kind: 'vault', vaultId: 'sample-vault', section: 'history'
+    });
+    expect(vaultRoute('sample-vault', 'overview', { commitSha: sha })).toEqual({
+      kind: 'vault', vaultId: 'sample-vault', section: 'overview'
+    });
+  });
+
+  it('carries the batch trailer on the vault commit route so the note survives a reload', () => {
+    const sha = 'a'.repeat(40);
+    const commits = parseLocation('/dashboard/vaults/sample-vault/history/commits', '?batch=batch-2026-01-02a');
+    expect(commits).toEqual({
+      kind: 'vault', vaultId: 'sample-vault', section: 'history', historyTab: 'commits', batch: 'batch-2026-01-02a'
+    });
+    expect(routeHref(commits)).toBe('/dashboard/vaults/sample-vault/history/commits?batch=batch-2026-01-02a');
+    expect(roundTrip(commits)).toEqual(commits);
+    const commit = parseLocation(`/dashboard/vaults/sample-vault/history/commits/${sha}`, '?batch=batch-1');
+    expect(commit).toEqual({
+      kind: 'vault', vaultId: 'sample-vault', section: 'history', historyTab: 'commits', commitSha: sha, batch: 'batch-1'
+    });
+    expect(roundTrip(commit)).toEqual(commit);
+    expect(vaultRoute('sample-vault', 'history', { historyTab: 'commits', commitSha: sha, batch: 'batch-1' })).toEqual(commit);
+    // A malformed batch is ignored rather than turning the route into a not-found page.
+    expect(parseLocation('/dashboard/vaults/sample-vault/history/commits', '?batch=bad%20id')).toEqual({
+      kind: 'vault', vaultId: 'sample-vault', section: 'history', historyTab: 'commits'
+    });
+    expect(vaultRoute('sample-vault', 'overview', { batch: 'batch-1' }).batch).toBeUndefined();
+  });
+
+  it('rejects malformed commit links and unknown history sub-sections', () => {
+    for (const path of [
+      '/dashboard/vaults/sample-vault/history/renders',
+      '/dashboard/vaults/sample-vault/history/commits/abc',
+      '/dashboard/vaults/sample-vault/history/commits/' + 'Z'.repeat(40),
+      '/dashboard/vaults/sample-vault/history/commits/' + 'a'.repeat(40) + '/extra',
+      '/dashboard/vaults/sample-vault/devices/commits'
+    ]) {
+      expect(parseLocation(path).kind, path).toBe('not-found');
+    }
+    expect(parseLocation('/dashboard/vaults/sample-vault/history/commits/').kind).toBe('vault');
+  });
+
+  it('parses account-level commit links by commit and by batch', () => {
+    const sha = 'b'.repeat(40);
+    const byCommit = parseLocation(`/dashboard/history/commits/${sha}`);
+    expect(byCommit).toEqual({ kind: 'commit-link', sha, batch: null });
+    expect(routeHref(byCommit)).toBe(`/dashboard/history/commits/${sha}`);
+    expect(roundTrip(byCommit)).toEqual(byCommit);
+    const byBatch = parseLocation('/dashboard/history/commits', '?batch=batch-2026-01-02a');
+    expect(byBatch).toEqual({ kind: 'commit-link', sha: null, batch: 'batch-2026-01-02a' });
+    expect(routeHref(byBatch)).toBe('/dashboard/history/commits?batch=batch-2026-01-02a');
+    expect(roundTrip(byBatch)).toEqual(byBatch);
+    expect(parseLocation('/dashboard/history/commits').kind).toBe('not-found');
+    expect(parseLocation('/dashboard/history/commits', '?batch=').kind).toBe('not-found');
+    expect(parseLocation('/dashboard/history/commits', '?batch=bad%20id').kind).toBe('not-found');
+    expect(parseLocation('/dashboard/history/commits/nothex').kind).toBe('not-found');
+    expect(parseLocation('/dashboard/history/other').kind).toBe('not-found');
+  });
+
   it('parses root, account settings and connect routes', () => {
     for (const path of ['/', '/dashboard', '/dashboard/']) expect(parseLocation(path)).toEqual({ kind: 'root' });
     expect(parseLocation('/dashboard/settings')).toEqual({ kind: 'account-settings' });

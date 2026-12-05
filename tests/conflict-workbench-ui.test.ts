@@ -41,8 +41,8 @@ describe('conflict workbench UI contract', () => {
     ]);
 
     expect(component).toContain('class="diff-source-legend"');
-    expect(component).toContain('Server main');
-    expect(component).toContain('Device: {review.device_name}');
+    expect(component).toContain("revertMode ? 'Current main' : 'Server main'");
+    expect(component).toContain('{beforeSideLabel}');
     expect(component).toContain("Colors identify versions, not which changes you've chosen to keep.");
     expect(component).toContain('class="conflict-view-tabs"');
     expect(component).toContain('>Compare</button>');
@@ -50,7 +50,8 @@ describe('conflict workbench UI contract', () => {
     expect(component).toContain('Review result');
     expect(component).toContain('Apply resolution');
     expect(component).toContain('Reviewed result');
-    expect(component).toContain('Nothing is applied until you choose Apply resolution');
+    expect(component).toContain('Nothing is applied until you choose');
+    expect(component).toContain("revertMode ? 'Apply revert' : 'Apply resolution'");
     expect(component).toContain('class="conflict-result"');
     expect(component).toContain('A deletion is not an empty file.');
     expect(component).toContain('onSubmit(submission, preview.tree)');
@@ -62,6 +63,49 @@ describe('conflict workbench UI contract', () => {
     expect(client).toContain('expected_tree');
     expect(styles).toContain('.diff-source-legend');
     expect(styles).toContain('.conflict-result');
+  });
+
+  it('reuses one workbench for conflicts and commit reverts without forking the decision model', async () => {
+    const [component, detail, history, decisions, styles] = await Promise.all([
+      readFile('frontend/dashboard/src/components/ConflictWorkbench.svelte', 'utf8'),
+      readFile('frontend/dashboard/src/components/CommitDetail.svelte', 'utf8'),
+      readFile('frontend/dashboard/src/components/HistoryPage.svelte', 'utf8'),
+      readFile('frontend/dashboard/src/conflictDecisions.ts', 'utf8'),
+      readFile('frontend/dashboard/src/style.css', 'utf8')
+    ]);
+
+    // Revert mode is a mode of the same component, not a second workbench.
+    expect(component).toContain("export let mode: 'conflict' | 'revert' = 'conflict'");
+    expect(component).toContain('export let sides:');
+    expect(component).toContain('$: revertMode = mode ===');
+    expect(component).toContain('Revert review');
+    expect(component).toContain('Apply revert');
+    expect(component).toContain('Revert all');
+    expect(component).toContain("{#if !revertMode}");
+    expect(component).toContain('Keep both copies</option>');
+    expect(component).toContain('class="revert-directory-panel"');
+    expect(component).toContain('class="large-revert-banner"');
+    expect(component).toContain('Reveal plugin content');
+    expect(component).toContain('onSubmit(submission, preview.tree)');
+
+    // The revert workbench is only ever mounted from the commit detail, in revert mode.
+    expect(detail).toContain('<ConflictWorkbench');
+    expect(detail).toContain('mode="revert"');
+    expect(detail).toContain('sides={review.sides}');
+    expect(detail).toContain('conflictType={`Revert ${review.revert.short_sha}`}');
+    expect(detail).toContain('directoryOutcomes={review.directory_outcomes}');
+
+    // The History page offers both tabs and keeps the Files markup.
+    expect(history).toContain('role="tablist" aria-label="History views"');
+    expect(history).toContain("on:click={() => onSelectTab('commits')}");
+    expect(history).toContain('class="tabs history-tabs"');
+
+    expect(decisions).toContain('REVERT_CHOICE_LABELS');
+    expect(decisions).toContain("useDevice: 'Revert'");
+    expect(decisions).toContain('Sensitive plugin content stays hidden');
+    expect(styles).toContain('.commit-list');
+    expect(styles).toContain('.revert-directory-panel');
+    expect(styles).toContain('.large-revert-banner');
   });
 
   it('decides every file on its own and keeps the toolbar choice as a bulk action', async () => {

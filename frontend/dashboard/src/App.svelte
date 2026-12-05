@@ -12,6 +12,7 @@
     subscribe,
     undoNavigation,
     vaultRoute,
+    type HistoryTab,
     type NavigationSource,
     type Route,
     type Section
@@ -36,6 +37,9 @@
   import { isDeviceRevoked, liveAnnouncement, liveIndicator, removalFailureText } from './presentation';
   import { RefreshScheduler, type RefreshScope } from './refreshScheduler';
   import type {
+    CommitDetailResponse,
+    CommitListResponse,
+    CommitRevertPackage,
     DashboardConflict,
     ConnectionReview,
     ConflictResolutionPreview,
@@ -141,6 +145,20 @@
   let historyDiffTab: 'rendered' | 'source' = 'source';
   let historyError = '';
   let historyLoading = false;
+  let historyTab: HistoryTab = 'files';
+  let commitList: CommitListResponse | null = null;
+  let commitDetail: CommitDetailResponse | null = null;
+  let revertReview: CommitRevertPackage | null = null;
+  let revertSubmitGeneration = 0;
+  let revertFingerprint: { tree: string; fingerprint: string } | null = null;
+
+  let commitError = '';
+  let commitLoading = false;
+  let commitRequestGeneration = 0;
+  let commitLinkState: 'idle' | 'missing' = 'idle';
+  /** The account-level link already looked up, so a route that resolves nowhere is not retried in a loop. */
+  let commitLinkHandled = '';
+  let revertDraftDirty = false;
   let maintenanceDetailOpen = false;
   let busy = false;
   let notice = '';
@@ -205,7 +223,19 @@
   $: syncLive(live, session && !connectionId ? session.user_id : '');
   $: page = routePage(route);
   $: routeConflictId = route.kind === 'vault' && route.section === 'conflicts' ? route.conflictId ?? '' : '';
+  $: routeHistoryTab = (route.kind === 'vault' && route.section === 'history' && route.historyTab === 'commits'
+    ? 'commits'
+    : 'files') as HistoryTab;
+  $: historyTab = routeHistoryTab;
+  $: routeBatch = route.kind === 'vault' && route.section === 'history' ? route.batch ?? '' : '';
+  $: commitBatch = routeBatch ? { batch: routeBatch, found: true, exhausted: false } : null;
   $: routeProblem = computeRouteProblem(route, vaults, vaultsLoaded);
+  // An account-level commit link resolves once the vault list is known; the route alone cannot name the vault.
+  $: if (session && !connectionId && vaultsLoaded && route.kind === 'commit-link'
+    && commitLinkHandled !== commitLinkKey(route)) {
+    commitLinkHandled = commitLinkKey(route);
+    void resolveCommitLink(route);
+  }
   $: conflictNotFound = !!routeConflictId && !!dashboard && !review && !conflicts.some((conflict) => conflict.conflict_id === routeConflictId);
   $: navHrefs = Object.fromEntries(nav.map((item) => [item, routeHref(navRoute(item, vaultId, vaults))]));
   $: firstVaultRoute = vaults[0] ? vaultRoute(vaults[0].vault_id, 'overview') : ({ kind: 'account-settings' } as Route);
@@ -214,7 +244,7 @@
   $: if (settingsRouteShown !== settingsShownPrevious) onSettingsVisibility(settingsRouteShown);
   $: removalDevice = removalTarget && dashboard ? dashboard.devices.find((device) => device.device_id === removalTarget?.deviceId) ?? null : null;
   $: devicesView = route.kind === 'vault' && route.section === 'devices' && route.devicesView === 'revoked' ? 'revoked' as const : 'active' as const;
-  $: draftDirty = settingsDraftDirty || resolutionDraftDirty;
+  $: draftDirty = settingsDraftDirty || resolutionDraftDirty || revertDraftDirty;
   $: setUnloadGuard(draftDirty);
   $: if (!connectionId) document.title = documentTitle(!!session, route, routeProblem, page, selectedVault?.display_name ?? '');
 
@@ -233,6 +263,7 @@
 
   function documentTitle(signedIn: boolean, value: Route, problem: 'page' | 'vault' | null, current: Page, vaultName: string): string {
     if (!signedIn) return 'obts dashboard';
+    if (value.kind === 'commit-link') return 'Commit · OBTS';
     if (problem) return `${problem === 'vault' ? 'Vault not found' : 'Page not found'} · OBTS`;
     if (value.kind === 'account-settings') return 'Settings · OBTS';
     if (value.kind === 'vault' && vaultName) return `${current} · ${vaultName} · OBTS`;
@@ -247,8 +278,9 @@
   }
 
   function discardMessage() {
-    return settingsDraftDirty
-      ? 'Discard your unsaved sync rule changes?'
+    if (settingsDraftDirty) return 'Discard your unsaved sync rule changes?';
+    return revertDraftDirty
+      ? 'Discard your in-progress revert review?'
       : 'Discard your in-progress conflict resolution?';
   }
 
@@ -266,6 +298,7 @@
 
   const setSettingsDraftDirty = (dirty: boolean) => { settingsDraftDirty = dirty; };
   const setResolutionDraftDirty = (dirty: boolean) => { resolutionDraftDirty = dirty; };
+  const setRevertDraftDirty = (dirty: boolean) => { revertDraftDirty = dirty; };
 
   /** The only in-app navigation seam: every link, selector and flow goes through the router here. */
   function go(next: Route, options: { replace?: boolean } = {}): boolean {
@@ -333,6 +366,7 @@
       navigate(current, { replace: true });
       return;
     }
+    if (current.kind === 'commit-link') return;
     if (current.kind === 'vault' && !vaults.some((vault) => vault.vault_id === current.vaultId) && deletions.some((deletion) => deletion.vault_id === current.vaultId)) {
       navigate({ kind: 'account-settings' }, { replace: true });
       return;
@@ -343,6 +377,7 @@
       return;
     }
     if (vaultId !== target.vault_id) return selectVault(target.vault_id);
+    void syncHistoryRoute(false);
     return syncConflictRoute(false);
   }
 
@@ -373,6 +408,308 @@
     conflictListOpen = false;
     if (refreshOnOpen.delete(conflictId)) await refreshConflictReview(conflictId);
     else await loadReview(conflictId);
+  }
+
+  /**
+   * Brings the History page in line with the URL. The Files tab keeps its own state; the Commits tab pages the
+   * canonical commit list and loads the selected commit with its revert review.
+   */
+  async function syncHistoryRoute(reload: boolean) {
+    if (route.kind !== 'vault' || route.section !== 'history' || !vaultId || route.vaultId !== vaultId || selectedVaultDeleting) return;
+    // Read the live route here: reactive statements have not flushed yet when a route change reaches this point.
+    const commitSha = route.commitSha ?? '';
+    if (route.historyTab !== 'commits') {
+      commitRequestGeneration += 1;
+      commitList = null;
+      commitDetail = null;
+      revertReview = null;
+      revertFingerprint = null;
+      commitError = '';
+      commitLoading = false;
+      revertDraftDirty = false;
+      return;
+    }
+    const requestedVaultId = vaultId;
+    if (reload || !commitList) await loadCommitPage(requestedVaultId, null, false);
+    if (commitSha) {
+      // A live refresh never repaints an open revert draft; only an explicit refresh reloads the package.
+      if (reload && revertDraftDirty && commitDetail?.sha === commitSha) return;
+      if (!reload && commitDetail?.sha === commitSha && revertReview) return;
+      await loadCommit(requestedVaultId, commitSha);
+    } else if (commitDetail) {
+      commitRequestGeneration += 1;
+      commitDetail = null;
+      revertReview = null;
+      revertFingerprint = null;
+      revertDraftDirty = false;
+    }
+  }
+
+  function routeCommitShaNow(): string {
+    return route.kind === 'vault' && route.section === 'history' ? route.commitSha ?? '' : '';
+  }
+
+  async function loadCommitPage(requestedVaultId: string, cursor: string | null, append: boolean) {
+    const epoch = stateEpoch;
+    const account = accountEpoch;
+    const userId = session?.user_id ?? '';
+    const generation = ++commitRequestGeneration;
+    commitError = '';
+    commitLoading = true;
+    try {
+      const page = await api.historyCommits(requestedVaultId, {
+        ...(cursor ? { cursor } : {}),
+        limit: 25
+      });
+      if (!currentRequest(requestedVaultId, epoch) || accountEpoch !== account || session?.user_id !== userId || generation !== commitRequestGeneration) return;
+      commitList = append && commitList
+        ? { ...page, commits: [...commitList.commits, ...page.commits] }
+        : page;
+
+    } catch (error) {
+      if (!currentRequest(requestedVaultId, epoch) || accountEpoch !== account || session?.user_id !== userId || generation !== commitRequestGeneration) return;
+      if (error instanceof ApiError && error.status === 401) {
+        reportAsyncError(error, 'Unable to load commits.', epoch);
+        return;
+      }
+      commitError = error instanceof Error ? error.message : 'Unable to load commits.';
+    } finally {
+      if (stateEpoch === epoch && accountEpoch === account && generation === commitRequestGeneration) commitLoading = false;
+    }
+  }
+
+  async function loadCommit(requestedVaultId: string, sha: string) {
+    const epoch = stateEpoch;
+    const account = accountEpoch;
+    const userId = session?.user_id ?? '';
+    const generation = ++commitRequestGeneration;
+    commitLoading = true;
+    revertReview = null;
+    revertFingerprint = null;
+    commitError = '';
+    try {
+      const detail = await api.historyCommit(requestedVaultId, sha);
+      if (!currentRequest(requestedVaultId, epoch) || accountEpoch !== account || session?.user_id !== userId || generation !== commitRequestGeneration) return;
+      commitDetail = detail;
+      if (!detail.revert.supported) return;
+      const review = await api.revertPackage(requestedVaultId, sha);
+      if (!currentRequest(requestedVaultId, epoch) || accountEpoch !== account || session?.user_id !== userId || generation !== commitRequestGeneration) return;
+      revertReview = review;
+    } catch (error) {
+      if (!currentRequest(requestedVaultId, epoch) || accountEpoch !== account || session?.user_id !== userId || generation !== commitRequestGeneration) return;
+      if (error instanceof ApiError && error.status === 401) {
+        reportAsyncError(error, 'Unable to load this commit.', epoch);
+        return;
+      }
+      if (error instanceof ApiError && error.status === 404) {
+        commitDetail = null;
+        revertReview = null;
+        commitError = 'This commit is not in the current vault history. It may belong to another vault.';
+        return;
+      }
+      commitError = error instanceof Error ? error.message : 'Unable to load this commit.';
+    } finally {
+      if (stateEpoch === epoch && accountEpoch === account && generation === commitRequestGeneration) commitLoading = false;
+    }
+  }
+
+  function selectHistoryTab(nextTab: HistoryTab) {
+    if (!vaultId) return;
+    if (nextTab === 'files') {
+      if (go(vaultRoute(vaultId, 'history'))) {
+        commitList = null;
+        commitDetail = null;
+        revertReview = null;
+      }
+      return;
+    }
+    go(vaultRoute(vaultId, 'history', { historyTab: 'commits' }));
+  }
+
+  async function selectCommit(sha: string, replace = false) {
+    if (!vaultId) return;
+    const next = vaultRoute(vaultId, 'history', { historyTab: 'commits', commitSha: sha });
+    if (routeHref(next) === currentLocationHref()) {
+      await loadCommit(vaultId, sha);
+      return;
+    }
+    if (replace) {
+      navigate(next, { replace: true });
+      return;
+    }
+    go(next);
+  }
+
+  function loadMoreCommits() {
+    if (!vaultId) return;
+    const cursor = commitList?.next_cursor ?? null;
+    if (cursor) void loadCommitPage(vaultId, cursor, true);
+  }
+
+  function clearCommitBatch() {
+    if (!vaultId) return;
+    go(vaultRoute(vaultId, 'history', {
+      historyTab: 'commits',
+      ...(route.kind === 'vault' && route.commitSha ? { commitSha: route.commitSha } : {})
+    }));
+  }
+
+  /** Adapts the server's revert preview to the workbench's reviewed-candidate shape. */
+  async function previewRevert(submission: ConflictResolutionSubmission): Promise<ConflictResolutionPreview> {
+    const target = requireRevertTarget();
+    const preview = await api.revertPreview({
+      vaultId: target.vaultId,
+      sha: target.sha,
+      expectedMain: target.expectedMain,
+      submission,
+      revealSensitive: !revertReview?.sensitive_content_redacted
+    });
+    revertFingerprint = { tree: preview.tree, fingerprint: preview.review_fingerprint };
+    return {
+      conflict_id: `revert-${preview.sha}`,
+      resolution_kind: submission.resolutionKind,
+      expected_main: preview.expected_main,
+      current_main: preview.current_main,
+      tree: preview.tree,
+      files: preview.files,
+      directory_conflicts: []
+    };
+  }
+
+  function requireRevertTarget(): { vaultId: string; sha: string; expectedMain: string } {
+    if (!vaultId || !revertReview) throw new Error('Review the commit again before continuing.');
+    return { vaultId, sha: revertReview.revert.sha, expectedMain: revertReview.expected_main };
+  }
+
+  async function applyRevert(submission: ConflictResolutionSubmission, expectedTree?: string) {
+    const target = requireRevertTarget();
+    const fingerprint = revertFingerprint;
+    if (!expectedTree || !fingerprint || fingerprint.tree !== expectedTree) {
+      actionError = 'Review the result again before applying this revert.';
+      return;
+    }
+    const fileCount = revertReview?.files.length ?? 0;
+    if (fileCount > 200) {
+      const confirmation = window.prompt(
+        `This revert changes ${fileCount.toLocaleString()} files in one commit. Type the number of files to confirm.`,
+        ''
+      );
+      if (confirmation === null) return;
+      if (confirmation.trim() !== String(fileCount)) {
+        actionError = `Nothing was reverted: the confirmation must be exactly ${fileCount}.`;
+        return;
+      }
+    }
+    const requestedVaultId = target.vaultId;
+    const epoch = stateEpoch;
+    const account = accountEpoch;
+    const generation = ++revertSubmitGeneration;
+    busy = true;
+    try {
+      const result = await api.revertApply({
+        vaultId: target.vaultId,
+        sha: target.sha,
+        expectedMain: target.expectedMain,
+        expectedTree,
+        reviewFingerprint: fingerprint.fingerprint,
+        submission,
+        revealSensitive: !revertReview?.sensitive_content_redacted
+      });
+      if (!currentRequest(requestedVaultId, epoch) || accountEpoch !== account || generation !== revertSubmitGeneration) return;
+      revertDraftDirty = false;
+      showNotice(
+        result.idempotent
+          ? `This commit was already reverted in ${shortId(result.revert_commit)}.`
+          : `Commit reverted in ${shortId(result.revert_commit)}. Main advanced; published history was not rewritten.`
+      );
+      await refreshVault();
+      if (currentRequest(requestedVaultId, epoch) && accountEpoch === account) {
+        await loadCommitPage(requestedVaultId, null, false);
+        const openCommit = routeCommitShaNow();
+        if (openCommit) await loadCommit(requestedVaultId, openCommit);
+      }
+    } catch (error) {
+      if (!currentRequest(requestedVaultId, epoch) || accountEpoch !== account) return;
+      if (error instanceof ApiError && (error.code === 'stale_revert_review' || error.code === 'stale_revert_preview')) {
+        if (revertReview) revertReview = { ...revertReview, stale: true };
+        actionError = 'This revert review is stale. Refresh it before submitting again.';
+        return;
+      }
+      if (error instanceof ApiError && error.code === 'revert_not_needed') {
+        revertDraftDirty = false;
+        showNotice('These decisions leave the vault unchanged, so nothing was reverted.');
+        return;
+      }
+      reportAsyncError(error, 'Unable to apply this revert.', epoch);
+    } finally {
+      if (stateEpoch === epoch && accountEpoch === account) busy = false;
+    }
+  }
+
+  async function refreshRevertReview() {
+    if (!vaultId || !revertReview) return;
+    await loadCommit(vaultId, revertReview.revert.sha);
+  }
+
+  function revealRevertContent() {
+    if (!vaultId || !revertReview) return;
+    const requestedVaultId = vaultId;
+    const epoch = stateEpoch;
+    const account = accountEpoch;
+    const sha = revertReview.revert.sha;
+    withRecentAuth(async () => {
+      if (!currentRequest(requestedVaultId, epoch) || accountEpoch !== account) return;
+      const revealed = await api.revealRevertPackage(requestedVaultId, sha);
+      if (!currentRequest(requestedVaultId, epoch) || accountEpoch !== account) return;
+      revertReview = revealed;
+      revertFingerprint = null;
+      notice = 'Sensitive plugin content revealed for this commit review.';
+    });
+  }
+
+  /** Resolves an account-level commit link to the one accessible vault that holds that commit. */
+  function commitLinkKey(link: { sha: string | null; batch: string | null }): string {
+    return link.sha ? `sha:${link.sha}` : `batch:${link.batch ?? ''}`;
+  }
+
+  function retryCommitLink() {
+    if (route.kind !== 'commit-link') return;
+    commitLinkHandled = '';
+    commitLinkState = 'idle';
+    void resolveCommitLink(route);
+  }
+
+  async function resolveCommitLink(link: { sha: string | null; batch: string | null }) {
+    if (!vaultsLoaded) return;
+    const epoch = stateEpoch;
+    const account = accountEpoch;
+    const candidates = [vaultId, ...vaults.map((vault) => vault.vault_id)].filter(
+      (candidate, index, all) => !!candidate && all.indexOf(candidate) === index
+    );
+    for (const candidate of candidates) {
+      try {
+        if (link.sha) {
+          const detail = await api.historyCommit(candidate, link.sha);
+          if (stateEpoch !== epoch || accountEpoch !== account) return;
+          navigate(vaultRoute(candidate, 'history', { historyTab: 'commits', commitSha: detail.sha }), { replace: true });
+          return;
+        }
+        const page = await api.historyCommits(candidate, { batch: link.batch ?? '', limit: 1 });
+        if (stateEpoch !== epoch || accountEpoch !== account) return;
+        const match = page.commits[0];
+        if (match) {
+          navigate(vaultRoute(candidate, 'history', {
+            historyTab: 'commits',
+            commitSha: match.sha,
+            ...(link.batch ? { batch: link.batch } : {})
+          }), { replace: true });
+          return;
+        }
+      } catch {
+        if (stateEpoch !== epoch || accountEpoch !== account) return;
+      }
+    }
+    commitLinkState = 'missing';
   }
 
   function openConflict(conflictId: string, refresh = false) {
@@ -453,6 +790,7 @@
     historyVersion = null;
     historyError = '';
     historyLoading = false;
+    resetCommitState();
     lastRefreshed = null;
     notice = '';
     actionError = '';
@@ -500,6 +838,7 @@
     historyVersion = null;
     historyError = '';
     historyLoading = false;
+    resetCommitState();
     dashboardStatusCurrent = false;
     lastRefreshed = null;
     actionError = '';
@@ -509,6 +848,20 @@
     deletionRequestInFlight = false;
     resetRemoval();
     vaultId = '';
+  }
+
+  function resetCommitState() {
+    commitRequestGeneration += 1;
+    revertSubmitGeneration += 1;
+    commitList = null;
+    commitDetail = null;
+    revertReview = null;
+    revertFingerprint = null;
+    commitError = '';
+    commitLoading = false;
+    revertDraftDirty = false;
+    commitLinkState = 'idle';
+    commitLinkHandled = '';
   }
 
   function resetRemoval() {
@@ -1175,6 +1528,7 @@
       conflicts = sortConflicts(dashboardResult.conflicts);
       dashboardStatusCurrent = true;
       await syncConflictRoute(true);
+      await syncHistoryRoute(true);
       if (currentRequest(requestedVaultId, epoch, requestGeneration)) lastRefreshed = new Date().toLocaleTimeString();
     } catch (error) {
       if (!currentRequest(requestedVaultId, epoch, requestGeneration) || accountEpoch !== account || session?.user_id !== userId) return;
@@ -2113,6 +2467,25 @@
             </p>
           </section>
         </main>
+      {:else if route.kind === 'commit-link'}
+        <main class="page">
+          <section class="panel full route-problem" aria-labelledby="commit-link-title">
+            <span class="eyebrow">Commit link</span>
+            {#if commitLinkState === 'missing'}
+              <h2 id="commit-link-title">Commit not found</h2>
+              <p class="muted">
+                No vault available to this account holds this commit yet. If it was just created, it may still be
+                syncing.
+              </p>
+              <p>
+                <button class="primary" disabled={busy} on:click={retryCommitLink}>Check again</button>
+              </p>
+            {:else}
+              <h2 id="commit-link-title">Opening commit</h2>
+              <p class="muted">Looking for the vault that holds this commit.</p>
+            {/if}
+          </section>
+        </main>
       {:else if route.kind === 'root' || !vaultsLoaded}
         <main class="page">
           <section class="panel full loading-state" aria-live="polite">
@@ -2272,6 +2645,22 @@
         </main>
       {:else if page === 'History'}
         <HistoryPage
+          tab={historyTab}
+          {commitList}
+          {commitDetail}
+          {revertReview}
+          commitLoading={commitLoading}
+          {commitError}
+          commitBatch={commitBatch}
+          onSelectTab={selectHistoryTab}
+          onSelectCommit={selectCommit}
+          onLoadMoreCommits={loadMoreCommits}
+          onClearBatch={clearCommitBatch}
+          onRefreshRevert={refreshRevertReview}
+          onRevealRevert={revealRevertContent}
+          onSubmitRevert={applyRevert}
+          onPreviewRevert={previewRevert}
+          onRevertDirtyChange={setRevertDraftDirty}
           bind:historyPath
           {history}
           {selectedHistory}

@@ -267,7 +267,19 @@ export function previewOutcomeLabel(file: ConflictPreviewFile): string {
   }
 }
 
-export function previewProvenanceLabel(file: ConflictPreviewFile, deviceName: string): string {
+export function previewProvenanceLabel(
+  file: ConflictPreviewFile,
+  deviceName: string,
+  mode: 'conflict' | 'revert' = 'conflict'
+): string {
+  if (mode === 'revert') {
+    switch (file.provenance) {
+      case 'server': return 'Current main';
+      case 'device': return deviceName;
+      case 'both': return `Current main + ${deviceName}`;
+      case 'manual': return 'Edited final content';
+    }
+  }
   switch (file.provenance) {
     case 'server': return 'Server main';
     case 'device': return `Device: ${deviceName}`;

@@ -363,6 +363,7 @@ export type ConflictReviewPath = {
 export type ConflictReviewFile = {
   path: string;
   content_kind: 'text' | 'large_text' | 'binary';
+  content_redacted?: boolean;
   base_content: string | null;
   server_content: string | null;
   device_content: string | null;
@@ -443,7 +444,7 @@ export type NoteHistoryVersion = {
   parent_commit: string | null;
   tree: string;
   path: string;
-  operation_type: 'create' | 'update' | 'delete' | 'rename' | 'restore' | 'merge' | 'conflict_resolution';
+  operation_type: 'create' | 'update' | 'delete' | 'rename' | 'restore' | 'merge' | 'conflict_resolution' | 'revert';
   timestamp: string;
   author_name: string;
   author_email: string;
@@ -453,6 +454,7 @@ export type NoteHistoryVersion = {
   user_id?: string;
   conflict_id?: string;
   merge_sequence?: number;
+  revert_of?: string;
 };
 
 export type NoteHistoryQueryResponse = {
@@ -470,3 +472,129 @@ export type NoteHistoryVersionResponse = {
   metadata_only: boolean;
   content_redacted: boolean;
 };
+
+export type CommitOriginKind =
+  | 'device'
+  | 'merge'
+  | 'conflict_resolution'
+  | 'restore'
+  | 'revert'
+  | 'name_repair'
+  | 'sync_settings'
+  | 'unknown';
+
+export type CommitOrigin = {
+  kind: CommitOriginKind;
+  label: string;
+  device_id?: string;
+  device_name?: string;
+  trailer_origin?: string;
+  batch?: string;
+};
+
+export type CommitSummary = {
+  sha: string;
+  short_sha: string;
+  tree: string;
+  first_parent: string | null;
+  committed_at: string;
+  author_name: string;
+  subject: string;
+  changed_file_count: number;
+  origin: CommitOrigin;
+};
+
+export type CommitBatchSearch = {
+  batch: string;
+  found: boolean;
+  scanned: number;
+  exhausted: boolean;
+};
+
+export type CommitListResponse = {
+  current_main: string;
+  commits: CommitSummary[];
+  next_cursor: string | null;
+  batch: CommitBatchSearch | null;
+};
+
+export type CommitChange = {
+  status: 'added' | 'modified' | 'deleted' | 'renamed';
+  path: string;
+  old_path: string | null;
+};
+
+export type CommitDirectoryOutcome = {
+  root: string;
+  action: 'remove' | 'recreate';
+};
+
+export type CommitDetailResponse = {
+  sha: string;
+  short_sha: string;
+  tree: string;
+  first_parent: string | null;
+  committed_at: string;
+  author_name: string;
+  subject: string;
+  origin: CommitOrigin;
+  current_main: string;
+  changed_file_count: number;
+  changes: CommitChange[];
+  directory_outcomes: CommitDirectoryOutcome[];
+  directory_outcomes_available: boolean;
+  revert: { supported: boolean; reason: 'no_changes' | null };
+};
+
+export type CommitRevertSummary = {
+  sha: string;
+  short_sha: string;
+  subject: string;
+  committed_at: string;
+  first_parent: string | null;
+  changed_file_count: number;
+  root_commit: boolean;
+};
+
+export type CommitRevertSides = {
+  current: { label: string; sha: string };
+  before: { label: string; sha: string | null };
+};
+
+export type CommitRevertPackage = ConflictReviewPackage & {
+  mode: 'revert';
+  revert: CommitRevertSummary;
+  sides: CommitRevertSides;
+  directory_outcomes: CommitDirectoryOutcome[];
+  directory_outcomes_available: boolean;
+  sensitive_content_redacted: boolean;
+};
+
+export type RevertPreviewResponse = {
+  sha: string;
+  expected_main: string;
+  current_main: string;
+  tree: string;
+  review_fingerprint: string;
+  changes_main: boolean;
+  files: ConflictPreviewFile[];
+  directory_outcomes: Array<CommitDirectoryOutcome & { outcome: 'revert' | 'current' }>;
+};
+
+export type RevertApplyResponse = {
+  status: 'reverted';
+  reverted_sha: string;
+  revert_commit: string;
+  previous_main: string;
+  main: string;
+  event_seq: number;
+  idempotent: boolean;
+};
+
+export type CommitListQuery = {
+  cursor?: string;
+  limit?: number;
+  batch?: string;
+};
+
+export type RevertSubmission = ConflictResolutionSubmission & { revealSensitive?: boolean };

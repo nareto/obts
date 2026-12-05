@@ -20,6 +20,8 @@
     type LineResolution
   } from '../conflictDiff';
   import {
+    CONFLICT_CHOICE_LABELS,
+    REVERT_CHOICE_LABELS,
     buildDecisionUnits,
     decisionCapabilities,
     fileChoiceLabel,
@@ -31,6 +33,7 @@
     type UnitStatus
   } from '../conflictDecisions';
   import type {
+    CommitDirectoryOutcome,
     ConflictResolutionKind,
     ConflictResolutionPreview,
     ConflictResolutionSubmission,
@@ -43,6 +46,13 @@
 
   export let review: ConflictReviewPackage;
   export let conflictType = 'Path overlap';
+  /** `revert` reuses this workbench for a historical commit; the second side is history, not a device. */
+  export let mode: 'conflict' | 'revert' = 'conflict';
+  export let sides: { current: { label: string; sha: string }; before: { label: string; sha: string | null } } | null = null;
+  export let directoryOutcomes: CommitDirectoryOutcome[] = [];
+  export let directoryOutcomesAvailable = true;
+  export let sensitiveRedacted = false;
+  export let onRevealSensitive: () => Promise<void> = async () => {};
   export let onSubmit: (submission: ConflictResolutionSubmission, expectedTree?: string) => Promise<void> = async () => {};
   export let onPreview: (submission: ConflictResolutionSubmission) => Promise<ConflictResolutionPreview> = async () => {
     throw new Error('Resolution preview is unavailable.');
@@ -79,10 +89,15 @@
   let currentSubmission: ConflictResolutionSubmission | null = null;
   let currentCandidateKey = '';
   let draftTouched = false;
+  let revealing = false;
   const fileNodes = new Map<string, HTMLElement>();
   let fileObserver: IntersectionObserver | null = null;
 
-  $: reviewKey = `${review.conflict.conflict_id}:${review.expected_main}:${review.files.map((file) => file.path).join('|')}:${review.directory_conflicts.map((group) => group.root).join('|')}`;
+  $: revertMode = mode === 'revert';
+  $: currentSideLabel = sides?.current.label ?? 'Server main';
+  $: beforeSideLabel = sides?.before.label ?? `Device: ${review.device_name}`;
+  $: choiceLabels = revertMode ? REVERT_CHOICE_LABELS : CONFLICT_CHOICE_LABELS;
+  $: reviewKey = `${review.conflict.conflict_id}:${review.expected_main}:${review.files.map((file) => file.path).join('|')}:${review.directory_conflicts.map((group) => group.root).join('|')}:${sensitiveRedacted}`;
   $: if (reviewKey !== initializedKey) initializeReview();
   $: affectedPaths = new Set(review.conflict.affected_paths);
   $: allUnits = buildDecisionUnits(review.files, review.path_conflicts, review.conflict.affected_paths);
@@ -91,15 +106,18 @@
   $: unitByPath = new Map(units.flatMap((unit) => unit.paths.map((path) => [path, unit] as const)));
   $: hasDirectoryConflicts = review.directory_conflicts.length > 0;
   $: perFileDecisions = !hasDirectoryConflicts && units.length > 0;
-  $: capabilities = Object.fromEntries(units.map((unit) => [unit.id, decisionCapabilities(unit, diffs)])) as Record<string, DecisionCapabilities>;
+  $: capabilities = Object.fromEntries(
+    units.map((unit) => [unit.id, decisionCapabilities(unit, diffs, { redacted: revertMode && sensitiveRedacted })])
+  ) as Record<string, DecisionCapabilities>;
   $: statuses = Object.fromEntries(
     units.map((unit) => [unit.id, unitStatus(unit, fileChoices[unit.id], diffs, lineChoices)])
   ) as Record<string, UnitStatus>;
   $: decidedFileCount = review.files.filter((file) => statuses[unitByPath.get(file.path)?.id ?? '']?.decided).length;
   $: firstUndecided = units.find((unit) => !statuses[unit.id]?.decided) ?? null;
   $: manualErrors = manualPlanErrors(units, fileChoices, manualPathByGroup, manualDeleteByGroup);
-  $: reviewResolved = review.conflict.status === 'resolved';
+  $: reviewResolved = !revertMode && review.conflict.status === 'resolved';
   $: statusLabel = reviewResolved ? 'Synced' : review.stale ? 'Stale review' : 'Review needed';
+  $: largeRevert = revertMode && review.files.length > 200;
   $: if (candidateRevision >= 0 && units && contentlessPaths && statuses && manualErrors) {
     currentSubmission = buildSubmission();
     currentCandidateKey = currentSubmission ? submissionCandidateKey(currentSubmission) : '';
@@ -390,8 +408,12 @@
 
   function choiceLabel(choice: ConflictResolutionKind): string {
     switch (choice) {
-      case 'keep_server': return hasDirectoryConflicts ? 'Keep server directory state' : 'Keep server version';
-      case 'use_device': return hasDirectoryConflicts ? 'Use device directory state' : 'Use device version';
+      case 'keep_server': return revertMode
+        ? 'Keep current content'
+        : hasDirectoryConflicts ? 'Keep server directory state' : 'Keep server version';
+      case 'use_device': return revertMode
+        ? 'Restore the content from before this commit'
+        : hasDirectoryConflicts ? 'Use device directory state' : 'Use device version';
       case 'keep_both_files': return 'Keep both notes/files';
       case 'insert_both_blocks': return 'Insert both blocks';
       case 'manual': return 'Edited final files';
@@ -409,10 +431,20 @@
     if (hasDirectoryConflicts) return '';
     const counts = new Map<string, number>();
     for (const unit of units) {
-      const label = fileChoiceLabel(fileChoices[unit.id] ?? null);
+      const label = fileChoiceLabel(fileChoices[unit.id] ?? null, choiceLabels);
       counts.set(label, (counts.get(label) ?? 0) + unit.files.length);
     }
-    return [...counts.entries()].map(([label, count]) => `${count} ${label.toLowerCase()}`).join(' \u00b7 ');
+    return [...counts.entries()]
+      .map(([label, count]) => `${count} ${revertMode ? revertDecisionSummary(label) : label.toLowerCase()}`)
+      .join(' \u00b7 ');
+  }
+
+  /** A revert reads as an outcome ("2 reverted"), not as a repeated label ("2 revert"). */
+  function revertDecisionSummary(label: string): string {
+    if (label === REVERT_CHOICE_LABELS.useDevice) return 'reverted';
+    if (label === REVERT_CHOICE_LABELS.keepServer) return 'kept as they are';
+    if (label === REVERT_CHOICE_LABELS.manual) return 'edited';
+    return label.toLowerCase();
   }
 
   function decisionState(status: UnitStatus | undefined): string {
@@ -424,7 +456,7 @@
   function decisionStateLabel(status: UnitStatus | undefined): string {
     if (!status?.choice) return 'Undecided';
     if (status.choice === 'lines' && !status.decided) return `${status.remainingLines} line${status.remainingLines === 1 ? '' : 's'} left`;
-    return fileChoiceLabel(status.choice);
+    return fileChoiceLabel(status.choice, choiceLabels);
   }
 
   function expandGap(path: string, gapId: string) {
@@ -432,7 +464,7 @@
   }
 
   function hunkLabel(server: DiffLineRange, device: DiffLineRange): string {
-    return `Server main ${formatDiffLineRange(server)} \u2194 Device: ${review.device_name} ${formatDiffLineRange(device)}`;
+    return `${currentSideLabel} ${formatDiffLineRange(server)} \u2194 ${beforeSideLabel} ${formatDiffLineRange(device)}`;
   }
 
   function gapLabel(gap: CollapsedDiffGap): string {
@@ -454,6 +486,21 @@
     return value ? `${value.slice(0, 12)}...` : '-';
   }
 
+  function applyLabel(): string {
+    if (submitting) return revertMode ? 'Reverting...' : 'Applying...';
+    return revertMode ? 'Apply revert' : 'Apply resolution';
+  }
+
+  async function revealSensitiveContent() {
+    if (revealing) return;
+    revealing = true;
+    try {
+      await onRevealSensitive();
+    } finally {
+      revealing = false;
+    }
+  }
+
   function addedLineCount(rows: ConflictDiffRow[]): number {
     return changedRows(rows).filter((row) => row.deviceText !== null).length;
   }
@@ -466,17 +513,28 @@
 <section class="conflict-workbench">
   <section class="conflict-review-header">
     <div class="conflict-review-title">
-      <p class="eyebrow">Conflict review</p>
+      <p class="eyebrow">{revertMode ? 'Revert review' : 'Conflict review'}</p>
       <h2>{conflictType}</h2>
-      <p>
-        Changes from <strong>{review.device_name}</strong> overlap server main across
-        {review.files.length} file{review.files.length === 1 ? '' : 's'}{hasDirectoryConflicts ? ` and ${review.directory_conflicts.length} directory subtree${review.directory_conflicts.length === 1 ? '' : 's'}` : ''}.
-      </p>
+      {#if revertMode}
+        <p>
+          Reverting restores the bytes these
+          {review.files.length} file{review.files.length === 1 ? '' : 's'} had in
+          <strong>{beforeSideLabel}</strong>. Nothing is rewritten; the revert is one new commit.
+        </p>
+      {:else}
+        <p>
+          Changes from <strong>{review.device_name}</strong> overlap server main across
+          {review.files.length} file{review.files.length === 1 ? '' : 's'}{hasDirectoryConflicts ? ` and ${review.directory_conflicts.length} directory subtree${review.directory_conflicts.length === 1 ? '' : 's'}` : ''}.
+        </p>
+      {/if}
     </div>
     <div class="conflict-compare" aria-label="Compared revisions">
-      <div><span>Server</span><code>{review.expected_main.slice(0, 10)}</code></div>
+      <div><span>{revertMode ? 'Current main' : 'Server'}</span><code>{review.expected_main.slice(0, 10)}</code></div>
       <span class="compare-arrow" aria-hidden="true">&harr;</span>
-      <div><span>Device</span><code>{review.conflict.device_commit.slice(0, 10)}</code></div>
+      <div>
+        <span>{revertMode ? 'Before' : 'Device'}</span>
+        <code>{(revertMode ? sides?.before.sha ?? review.conflict.device_commit : review.conflict.device_commit).slice(0, 10)}</code>
+      </div>
     </div>
     <Status label={statusLabel} />
   </section>
@@ -485,6 +543,29 @@
     <div class="stale-banner" role="alert">
       <strong>This review is stale.</strong>
       <span>The server changed after this package was created. Refresh before resolving.</span>
+    </div>
+  {/if}
+
+  {#if revertMode && largeRevert}
+    <div class="large-revert-banner" role="status">
+      <strong>Large revert: {review.files.length.toLocaleString()} files.</strong>
+      <span>
+        This commit changes more than 200 files, so applying it reverts all of them at once. The reviewed result
+        lists every one of them before anything is applied.
+      </span>
+    </div>
+  {/if}
+
+  {#if revertMode && sensitiveRedacted}
+    <div class="redaction-notice" role="status">
+      <strong>Some plugin content is redacted</strong>
+      <p class="muted">
+        Sensitive plugin bodies stay hidden in this review. While they are hidden, only keep current or revert
+        the whole file is offered for them.
+      </p>
+      <button class="secondary" disabled={revealing} on:click={revealSensitiveContent}>
+        {revealing ? 'Revealing...' : 'Reveal plugin content'}
+      </button>
     </div>
   {/if}
 
@@ -533,10 +614,18 @@
           <span class="decision-summary">{decisionSummary()}</span>
         {/if}
       </div>
-      <div class="bulk-decision" role="group" aria-label="Set every file to one version">
-        <span>Set all files</span>
-        <button class="secondary" aria-label="Set all files to Server main" on:click={() => setAllFiles('keep_server')}>Server</button>
-        <button class="secondary" aria-label={`Set all files to Device: ${review.device_name}`} on:click={() => setAllFiles('use_device')}>Device</button>
+      <div class="bulk-decision" role="group" aria-label={revertMode ? 'Set every file to one outcome' : 'Set every file to one version'}>
+        <span>{revertMode ? 'All files' : 'Set all files'}</span>
+        <button
+          class="secondary"
+          aria-label={revertMode ? 'Keep current content in every file' : 'Set all files to Server main'}
+          on:click={() => setAllFiles('keep_server')}
+        >{choiceLabels.keepServer}</button>
+        <button
+          class="secondary"
+          aria-label={revertMode ? `Revert every file to ${beforeSideLabel}` : `Set all files to Device: ${review.device_name}`}
+          on:click={() => setAllFiles('use_device')}
+        >{revertMode ? 'Revert all' : 'Device'}</button>
       </div>
     {/if}
 
@@ -545,7 +634,7 @@
     {:else if !reviewResolved}
       {#if canApply}
         <button class="primary resolve-action" disabled={submitting} on:click={applyResolution}>
-          {submitting ? 'Applying...' : 'Apply resolution'}
+          {applyLabel()}
         </button>
       {:else}
         <button
@@ -581,6 +670,30 @@
           </article>
         {/each}
       </div>
+    </section>
+  {/if}
+
+  {#if revertMode && (directoryOutcomes.length > 0 || !directoryOutcomesAvailable)}
+    <section class="revert-directory-panel" aria-label="Folders this commit changed">
+      <div>
+        <p class="eyebrow">Folder outcomes</p>
+        <h3>Folders follow the same decision</h3>
+        {#if directoryOutcomesAvailable}
+          <p>The revert also restores the folder state the commit recorded. Empty folders are not files, so this list is the complete folder outcome.</p>
+        {:else}
+          <p>The record of folder changes for this commit is no longer retained, so this revert restores files only.</p>
+        {/if}
+      </div>
+      {#if directoryOutcomes.length > 0}
+        <div class="revert-directory-list">
+          {#each directoryOutcomes as outcome}
+            <article>
+              <code>{outcome.root}</code>
+              <span>{outcome.action === 'remove' ? 'Removed by the revert' : 'Recreated by the revert'}</span>
+            </article>
+          {/each}
+        </div>
+      {/if}
     </section>
   {/if}
 
@@ -636,8 +749,8 @@
       {#if view === 'compare' || reviewResolved}
         {#if review.files.length > 0}
           <div class="diff-source-legend" aria-label="Diff source legend">
-            <span class="legend-entry legend-server"><b aria-hidden="true">&minus;</b> Server main</span>
-            <span class="legend-entry legend-device"><b aria-hidden="true">+</b> Device: {review.device_name}</span>
+            <span class="legend-entry legend-server"><b aria-hidden="true">&minus;</b> {revertMode ? 'Current main' : 'Server main'}</span>
+            <span class="legend-entry legend-device"><b aria-hidden="true">+</b> {revertMode ? beforeSideLabel : `Device: ${review.device_name}`}</span>
             <span class="legend-note">Colors identify versions, not which changes you've chosen to keep.</span>
           </div>
           <div class="conflict-file-stack">
@@ -683,15 +796,15 @@
                         <button
                           class:active={unitChoice === 'keep_server'}
                           aria-pressed={unitChoice === 'keep_server'}
-                          aria-label={`Keep Server main for ${unitLabel(unit)}`}
+                          aria-label={revertMode ? `Keep current for ${unitLabel(unit)}` : `Keep Server main for ${unitLabel(unit)}`}
                           on:click={() => setUnitChoice(unit.id, 'keep_server')}
-                        >Server</button>
+                        >{choiceLabels.keepServer}</button>
                         <button
                           class:active={unitChoice === 'use_device'}
                           aria-pressed={unitChoice === 'use_device'}
-                          aria-label={`Use Device: ${review.device_name} for ${unitLabel(unit)}`}
+                          aria-label={revertMode ? `Revert for ${unitLabel(unit)}` : `Use Device: ${review.device_name} for ${unitLabel(unit)}`}
                           on:click={() => setUnitChoice(unit.id, 'use_device')}
-                        >Device</button>
+                        >{choiceLabels.useDevice}</button>
                         <button
                           class:active={unitChoice === 'lines'}
                           aria-pressed={unitChoice === 'lines'}
@@ -704,16 +817,18 @@
                         <span class="visually-hidden">Other choices for {unitLabel(unit)}</span>
                         <select class:active={isExtraChoice(unitChoice)} value={isExtraChoice(unitChoice) ? unitChoice : ''} on:change={(event) => chooseMore(unit.id, event)}>
                           <option value="" disabled>More...</option>
-                          <option value="keep_both_files" disabled={!choiceOffered('keep_both_files')}>Keep both copies</option>
-                          <option value="insert_both_blocks" disabled={!caps?.insertBoth || !choiceOffered('insert_both_blocks')}>Insert both blocks</option>
+                          {#if !revertMode}
+                            <option value="keep_both_files" disabled={!choiceOffered('keep_both_files')}>Keep both copies</option>
+                            <option value="insert_both_blocks" disabled={!caps?.insertBoth || !choiceOffered('insert_both_blocks')}>Insert both blocks</option>
+                          {/if}
                           <option value="manual" disabled={!caps?.edit || !choiceOffered('manual')}>Edit final content</option>
                         </select>
                       </label>
                       {#if unitChoice === 'lines'}
                         <div class="file-bulk-actions" role="group" aria-label={`Choose every changed line in ${unitLabel(unit)}`}>
                           <span>All lines</span>
-                          <button class="secondary" on:click={() => chooseAllLines(unit, 'server')}>Server</button>
-                          <button class="secondary" on:click={() => chooseAllLines(unit, 'device')}>Device</button>
+                          <button class="secondary" on:click={() => chooseAllLines(unit, 'server')}>{revertMode ? 'Keep current' : 'Server'}</button>
+                          <button class="secondary" on:click={() => chooseAllLines(unit, 'device')}>{revertMode ? 'Revert' : 'Device'}</button>
                           <button class="secondary" on:click={() => chooseAllLines(unit, 'both')}>Both</button>
                         </div>
                       {/if}
@@ -758,8 +873,8 @@
                   <section class:path-warning={hasDivergentFinalPaths(group)} class="path-review">
                     <div class="path-review-heading"><code>@@ path operation @@</code></div>
                     <div><span>Base</span><code>{group.base_path ?? '(absent)'}</code></div>
-                    <div><span>Server / {group.server_operation}</span><code>{group.server_path ?? '(deleted)'}</code></div>
-                    <div><span>Device / {group.device_operation}</span><code>{group.device_path ?? '(deleted)'}</code></div>
+                    <div><span>{revertMode ? 'Current' : 'Server'} / {group.server_operation}</span><code>{group.server_path ?? '(deleted)'}</code></div>
+                    <div><span>{revertMode ? 'Before' : 'Device'} / {group.device_operation}</span><code>{group.device_path ?? '(deleted)'}</code></div>
                   </section>
                 {/if}
 
@@ -767,9 +882,11 @@
                   <div class="binary-review">
                     <strong>{file.content_kind === 'binary' ? 'Binary preview unavailable' : 'Large text preview limited'}</strong>
                     <p>
-                      {file.content_kind === 'binary'
-                        ? 'Choose server, device, or keep both copies for this file. obts preserves the original bytes.'
-                        : 'This file exceeds the interactive diff limit. Choose server, device, keep both, or insert both so the dashboard does not freeze or truncate content.'}
+                      {revertMode
+                        ? `Choose ${choiceLabels.keepServer.toLowerCase()} or revert the whole file for this file. obts preserves the original bytes.`
+                        : file.content_kind === 'binary'
+                          ? 'Choose server, device, or keep both copies for this file. obts preserves the original bytes.'
+                          : 'This file exceeds the interactive diff limit. Choose server, device, keep both, or insert both so the dashboard does not freeze or truncate content.'}
                     </p>
                     <dl>
                       <div><dt>Base</dt><dd>{formatBytes(file.base_bytes)}</dd><dd><code title={file.base_sha256 ?? ''}>{formatDigest(file.base_sha256)}</code></dd></div>
@@ -782,7 +899,11 @@
                     <svg aria-hidden="true" viewBox="0 0 16 16" width="20" height="20"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.75.75 0 1 1 1.06-1.06L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z" /></svg>
                     <div>
                       <strong>No content delta</strong>
-                      <p>The server and device bytes are identical. This file remains in the review because it belongs to the conflict package.</p>
+                      <p>
+                        {revertMode
+                          ? 'Reverting does not change these bytes. This path stays in the review because the commit touched it.'
+                          : 'The server and device bytes are identical. This file remains in the review because it belongs to the conflict package.'}
+                      </p>
                     </div>
                   </div>
                 {:else}
@@ -814,7 +935,7 @@
                               <span class="line-number">{row.serverLine}</span>
                               <span class="line-number"></span>
                               <span class="diff-marker" aria-hidden="true">-</span>
-                              <code><span class="visually-hidden">Server main: </span>{#each row.serverTokens as token}<span class:word-change={token.changed}>{token.text}</span>{/each}</code>
+                              <code><span class="visually-hidden">{revertMode ? 'Current main' : 'Server main'}: </span>{#each row.serverTokens as token}<span class:word-change={token.changed}>{token.text}</span>{/each}</code>
                             </div>
                           {/if}
                           {#if row.deviceText !== null}
@@ -822,7 +943,7 @@
                               <span class="line-number"></span>
                               <span class="line-number">{row.deviceLine}</span>
                               <span class="diff-marker" aria-hidden="true">+</span>
-                              <code><span class="visually-hidden">Device {review.device_name}: </span>{#each row.deviceTokens as token}<span class:word-change={token.changed}>{token.text}</span>{/each}</code>
+                              <code><span class="visually-hidden">{revertMode ? beforeSideLabel : `Device ${review.device_name}`}: </span>{#each row.deviceTokens as token}<span class:word-change={token.changed}>{token.text}</span>{/each}</code>
                             </div>
                           {/if}
                           {#if showLineChoices}
@@ -830,15 +951,19 @@
                               <button
                                 class:active={lineChoices[file.path]?.[row.id] === 'server'}
                                 aria-pressed={lineChoices[file.path]?.[row.id] === 'server'}
-                                aria-label={`Use server for ${file.path}, server line ${row.serverLine ?? 'absent'}, device line ${row.deviceLine ?? 'absent'}`}
+                                aria-label={revertMode
+                                  ? `Keep current for ${file.path}, current main line ${row.serverLine ?? 'absent'}, before line ${row.deviceLine ?? 'absent'}`
+                                  : `Use server for ${file.path}, server line ${row.serverLine ?? 'absent'}, device line ${row.deviceLine ?? 'absent'}`}
                                 on:click={() => setLineChoice(file.path, row.id, 'server')}
-                              >Use server</button>
+                              >{revertMode ? 'Keep current' : 'Use server'}</button>
                               <button
                                 class:active={lineChoices[file.path]?.[row.id] === 'device'}
                                 aria-pressed={lineChoices[file.path]?.[row.id] === 'device'}
-                                aria-label={`Use device for ${file.path}, server line ${row.serverLine ?? 'absent'}, device line ${row.deviceLine ?? 'absent'}`}
+                                aria-label={revertMode
+                                  ? `Revert for ${file.path}, current main line ${row.serverLine ?? 'absent'}, before line ${row.deviceLine ?? 'absent'}`
+                                  : `Use device for ${file.path}, server line ${row.serverLine ?? 'absent'}, device line ${row.deviceLine ?? 'absent'}`}
                                 on:click={() => setLineChoice(file.path, row.id, 'device')}
-                              >Use device</button>
+                              >{revertMode ? 'Revert' : 'Use device'}</button>
                               <button
                                 class:active={lineChoices[file.path]?.[row.id] === 'both'}
                                 aria-pressed={lineChoices[file.path]?.[row.id] === 'both'}
@@ -850,7 +975,9 @@
                         </div>
                       {/if}
                     {:else}
-                      <p class="muted no-diff">The server and device text are identical; this conflict is structural.</p>
+                      <p class="muted no-diff">
+                        {revertMode ? 'These bytes are identical either way; the change is a path change.' : 'The server and device text are identical; this conflict is structural.'}
+                      </p>
                     {/each}
                   </div>
 
@@ -882,7 +1009,10 @@
               <p class="eyebrow">Reviewed result</p>
               <h3>{resultPolicyLabel()}</h3>
               {#if currentSubmission?.resolutionKind === 'per_file'}<p class="result-scope">{decisionSummary()}</p>{/if}
-              <p class="muted">Nothing is applied until you choose Apply resolution. This is the complete final state obts would commit.</p>
+              <p class="muted">
+                Nothing is applied until you choose {revertMode ? 'Apply revert' : 'Apply resolution'}. This is the complete
+                final state obts would commit.
+              </p>
             </div>
           </header>
 
@@ -893,7 +1023,7 @@
                   <header>
                     <code title={file.path}>{file.path}</code>
                     <span class="result-operation" data-operation={file.operation}>{previewOutcomeLabel(file)}</span>
-                    <span class="result-provenance">{previewProvenanceLabel(file, review.device_name)}</span>
+                    <span class="result-provenance">{previewProvenanceLabel(file, revertMode ? beforeSideLabel : review.device_name, revertMode ? 'revert' : 'conflict')}</span>
                   </header>
                   {#if file.operation === 'copied' && file.source_path}
                     <p class="result-detail">Copied from <code>{file.source_path}</code> so the server version stays at its original path.</p>

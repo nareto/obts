@@ -6,6 +6,9 @@ const errorResponse = (status, code, details = {}, headers = {}) => ({status, he
  * Scripted DELETE responses that mirror the server's real error envelope, codes and details. Pass them to
  * `scriptRemovalResponses`; `succeeds()` performs the real removal (optionally held back by a `gate` promise).
  */
+/** The commit the Commits-tab fixtures describe; browser scenarios link to it by this id. */
+export const sampleCommitSha = 'c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f60718293a';
+
 export const removalResponses = {
   succeeds: (extra = {}) => ({status: 200, ...extra}),
   notFound: () => errorResponse(404, 'not_found'),
@@ -53,6 +56,36 @@ export function createFixtures() {
     Object.assign(devices[2],{status_label:'Out of sync — file names need repair',local_status_label:'Out of sync — file names need repair',local_error_code:'unportable_target_paths',status_report_fresh:true,status_report_age_seconds:20,last_seen_at:ago(0),last_status_report_at:ago(0),offline:false,blocked:true,plugin_version:'0.3.25'});
   }
   const syncSettings = {vault_id:vault.vault_id,current_main:main,root_ignore_oid:null,root_ignore:null,metadata_conflict_rules:[]};
+  const commitSha = sampleCommitSha;
+  const commitFiles = [
+    {path:'Projects/Weekend plans.md',content_kind:'text',base_content:'# Weekend plans\n\n- Visit the market on Saturday\n',server_content:'# Weekend plans\n\n- Visit the market on Saturday\n- Read a book\n',device_content:'# Weekend plans\n\n- Visit the market\n',base_bytes:48,server_bytes:60,device_bytes:40,base_sha256:'1'.repeat(64),server_sha256:'2'.repeat(64),device_sha256:'3'.repeat(64),source_diff:'',rendered_markdown_diff:null},
+    {path:'Notes/Trip list.md',content_kind:'text',base_content:'# Trip list\n\n- Passport\n',server_content:'# Trip list\n\n- Passport\n',device_content:null,base_bytes:26,server_bytes:26,device_bytes:null,base_sha256:'4'.repeat(64),server_sha256:'5'.repeat(64),device_sha256:null,source_diff:'',rendered_markdown_diff:null}
+  ];
+  const commitChanges = [
+    {status:'modified',path:'Projects/Weekend plans.md',old_path:null},
+    {status:'added',path:'Notes/Trip list.md',old_path:null}
+  ];
+  const commitOrigin = {kind:'device',label:'Device: Travel laptop',device_id:devices[1].device_id,device_name:devices[1].device_name};
+  const commitSummary = {sha:commitSha,short_sha:commitSha.slice(0,12),tree:'t'.repeat(40),first_parent:main,committed_at:ago(35),author_name:'obts-merge',subject:'obts: merge device changes',changed_file_count:2,origin:commitOrigin};
+  const olderCommit = {...commitSummary,sha:'d'.repeat(40),short_sha:'d'.repeat(12),first_parent:'e'.repeat(40),committed_at:ago(300),subject:'obts: restore Notes/Inbox.md',changed_file_count:1,origin:{kind:'restore',label:'Note restore'}};
+  const commitDetail = {...commitSummary,current_main:main,changes:commitChanges,directory_outcomes:[{root:'Notes/Trip list',action:'remove'}],directory_outcomes_available:true,revert:{supported:true,reason:null}};
+  const revertReview = {
+    mode:'revert',
+    conflict:{conflict_id:`revert-${commitSha}`,vault_id:vault.vault_id,device_id:'',status:'open',base_commit:commitSha,current_main:main,device_commit:main,expected_main:main,affected_paths:commitFiles.map(file=>file.path),affected_path_count:2,merge_sequence:0,merge_policy_version:'phase2.commit-revert.v1',conflict_kind:'content',validator_results:{reason:'commit_revert'},validator_summary:{},created_at:ago(35)},
+    stale:false,
+    expected_main:main,
+    current_main:main,
+    device_name:`Before ${commitSha.slice(0,12)}`,
+    path_conflicts:commitFiles.map((file,i)=>({group_id:`revert-path-${i}`,kind:'same_path',base_path:file.path,server_path:file.path,device_path:file.path,server_operation:'modified',device_operation:'modified',affected_paths:[file.path]})),
+    files:commitFiles,
+    directory_conflicts:[],
+    choices:['keep_server','use_device','manual'],
+    revert:{sha:commitSha,short_sha:commitSha.slice(0,12),subject:commitSummary.subject,committed_at:commitSummary.committed_at,first_parent:main,changed_file_count:2,root_commit:false},
+    sides:{current:{label:'Current main',sha:main},before:{label:`Before ${commitSha.slice(0,12)}`,sha:main}},
+    directory_outcomes:[{root:'Notes/Trip list',action:'remove'}],
+    directory_outcomes_available:true,
+    sensitive_content_redacted:false
+  };
   const diagnostic = {event_id:'sample-diagnostic-0',plugin_version:'0.3.25',obsidian_version:'1.8.0',platform_family:'linux',flow:'sync',stage:'upload',failure_code:'sample_failure',error_class:'network',retryable:true,breadcrumbs:[{point:'request',outcome:'failed',value_kind:'none',size_bucket:'small',error_code:'timeout'}],received_at:now};
   const routes = {'/setup/status':{setup_complete:true},'/auth/session':{user_id:'sample-owner',csrf_token:'',recent_auth_expires_at:'2099-01-01T00:00:00Z'},'/vaults':{vaults:[vault,oldVault]},'/vault-deletions':{deletions:[]},'/diagnostic-events':{ingestion_enabled:false,retention_days:30,events:[diagnostic],next_cursor:null},'/vaults/sample-vault/dashboard':summary,'/vaults/old-test-vault/dashboard':oldSummary,'/vaults/sample-vault/sync-settings':syncSettings,'/vaults/old-test-vault/sync-settings':{...syncSettings,vault_id:oldVault.vault_id,current_main:oldVault.current_main},'/vaults/sample-vault/conflicts':{conflicts:[conflict]},'/vaults/old-test-vault/conflicts':{conflicts:[]},'/vaults/sample-vault/conflicts/sample-conflict':review};
   const requests = [];
@@ -120,6 +153,55 @@ export function createFixtures() {
         await route.fulfill({status:200,json:{vault_id:vault.vault_id,previous_main:previous,current_main:vault.current_main,renamed_count:nameRepair.preview.renames.length,link_updated_count:nameRepair.preview.link_updates.length}});return;
       }
       if(method==='POST'&&path==='/auth/reauthenticate'){await route.fulfill({status:200,json:routes['/auth/session']});return;}
+      const commitRoute = path.match(/^\/vaults\/([^/]+)\/history\/commits(?:\/.*)?$/u);
+      if(commitRoute && commitRoute[1] !== 'sample-vault'){
+        // The commit routes exist for every vault; these synthetic commits belong to the sample vault only.
+        await route.fulfill({status:404,json:{error:{code:'not_found',message:'Resource not found.'}}});return;
+      }
+      if(method==='GET'&&path==='/vaults/sample-vault/history/commits'){
+        const batch = new URL(request.url()).searchParams.get('batch');
+        if(batch){
+          const found = batch === 'batch-sample-1';
+          await route.fulfill({status:200,json:{current_main:vault.current_main,commits:found?[commitSummary]:[],next_cursor:null,batch:{batch,found,scanned:found?1:4,exhausted:!found}}});return;
+        }
+        await route.fulfill({status:200,json:{current_main:vault.current_main,commits:[commitSummary,olderCommit],next_cursor:null,batch:null}});return;
+      }
+      if(method==='GET'&&path===`/vaults/sample-vault/history/commits/${commitSha}`){
+        await route.fulfill({status:200,json:commitDetail});return;
+      }
+      if(method==='GET'&&path===`/vaults/sample-vault/history/commits/${olderCommit.sha}`){
+        await route.fulfill({status:404,json:{error:{code:'not_found',message:'Resource not found.'}}});return;
+      }
+      if(method==='GET'&&path===`/vaults/sample-vault/history/commits/${commitSha}/revert`){
+        await route.fulfill({status:200,json:revertReview});return;
+      }
+      if(method==='POST'&&path===`/vaults/sample-vault/history/commits/${commitSha}/revert/preview`){
+        const body = request.postDataJSON();
+        const tree = 'a'.repeat(40);
+        const files = commitFiles.map(file=>{
+          const entry = body.resolution_kind === 'per_file'
+            ? (body.per_file ?? []).find(candidate=>candidate.paths.includes(file.path))
+            : null;
+          const choice = entry ? entry.choice : body.resolution_kind;
+          const base = {path:file.path,source_path:null,content_kind:'text',bytes:null,sha256:null,content:null,provenance:'server',operation:'retained'};
+          if(choice==='use_device'){
+            if(file.device_content===null) return {...base,provenance:'device',operation:'deleted'};
+            return {...base,provenance:'device',operation:'updated',content:file.device_content,bytes:file.device_bytes,sha256:file.device_sha256};
+          }
+          return {...base,content:file.server_content,bytes:file.server_bytes,sha256:file.server_sha256};
+        });
+        await route.fulfill({status:200,json:{sha:commitSha,expected_main:body.expected_main,current_main:vault.current_main,tree,review_fingerprint:'f'.repeat(64),changes_main:true,files,directory_outcomes:[{root:'Notes/Trip list',action:'remove',outcome:'revert'}]}});return;
+      }
+      if(method==='POST'&&path===`/vaults/sample-vault/history/commits/${commitSha}/revert/apply`){
+        const body = request.postDataJSON();
+        if(body.expected_tree !== 'a'.repeat(40) || body.review_fingerprint !== 'f'.repeat(64)){
+          await route.fulfill({status:409,json:{error:{code:'stale_revert_preview',message:'The reviewed revert result changed; review the result again.'}}});return;
+        }
+        const previous = vault.current_main;
+        vault.current_main = '9'.repeat(40);
+        summary.vault.current_main = vault.current_main;
+        await route.fulfill({status:200,json:{status:'reverted',reverted_sha:commitSha,revert_commit:vault.current_main,previous_main:previous,main:vault.current_main,event_seq:120,idempotent:false}});return;
+      }
       if(method==='POST'&&path==='/vaults/sample-vault/history/query'){
         await route.fulfill({status:200,json:{path:'Notes/Sample.md',current_main:main,versions:[{commit:main,parent_commit:'1'.repeat(40),tree:'2'.repeat(40),path:'Notes/Sample.md',operation_type:'update',timestamp:now,author_name:'Sample owner',author_email:'',subject:'Sample note update'}]}});return;
       }
@@ -221,5 +303,5 @@ export function createFixtures() {
     holds.push({path,method,gate,markStarted,used:false});
     return {release,started};
   }
-  return {eventRequests,holdNext,nameRepair,enableNameRepair,vault,oldVault,devices,addRevokedDevices,summary,oldSummary,conflict,review,routes,requests,unexpected,install,setFailure(value){failure=value;},scriptRemovalResponses(responses){removalScript.push(...responses);},removalResponses,setDelay(value){delay=value;},setDeletionStatus(statuses){routes['/vault-deletions']={deletions:statuses};}};
+  return {eventRequests,holdNext,nameRepair,enableNameRepair,vault,oldVault,devices,addRevokedDevices,summary,oldSummary,conflict,review,commitSha,commitSummary,commitDetail,revertReview,routes,requests,unexpected,install,setFailure(value){failure=value;},scriptRemovalResponses(responses){removalScript.push(...responses);},removalResponses,setDelay(value){delay=value;},setDeletionStatus(statuses){routes['/vault-deletions']={deletions:statuses};}};
 }

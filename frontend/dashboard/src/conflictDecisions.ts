@@ -28,6 +28,28 @@ export type UnitStatus = {
   remainingLines: number;
 };
 
+/** Wording for the per-file choices. A revert names the second side by provenance, not by device. */
+export type FileChoiceLabels = {
+  keepServer: string;
+  useDevice: string;
+  lines: string;
+  manual: string;
+};
+
+export const CONFLICT_CHOICE_LABELS: FileChoiceLabels = {
+  keepServer: 'Server',
+  useDevice: 'Device',
+  lines: 'Line by line',
+  manual: 'Edited'
+};
+
+export const REVERT_CHOICE_LABELS: FileChoiceLabels = {
+  keepServer: 'Keep current',
+  useDevice: 'Revert',
+  lines: 'Line by line',
+  manual: 'Edited'
+};
+
 /**
  * Partitions the affected paths into the units the server accepts as one per-file decision: paths that a review
  * group links, or whose paths overlap as file and directory, are always decided together. A unit without content
@@ -86,7 +108,19 @@ export function buildDecisionUnits(
     .sort((left, right) => position(left.id) - position(right.id) || left.id.localeCompare(right.id));
 }
 
-export function decisionCapabilities(unit: DecisionUnit, diffs: Record<string, ConflictDiffRow[]>): DecisionCapabilities {
+export function decisionCapabilities(
+  unit: DecisionUnit,
+  diffs: Record<string, ConflictDiffRow[]>,
+  options: { redacted?: boolean } = {}
+): DecisionCapabilities {
+  if (options.redacted || unit.files.some((file) => file.content_redacted === true)) {
+    return {
+      lines: false,
+      insertBoth: false,
+      edit: false,
+      reason: 'Sensitive plugin content stays hidden until you reveal it, so only whole-file choices are offered.'
+    };
+  }
   const binary = unit.files.some((file) => file.content_kind === 'binary');
   const large = unit.files.some((file) => file.content_kind === 'large_text');
   const unlineable = unit.files.some(
@@ -127,14 +161,14 @@ export function unitStatus(
   return { choice, decided: remainingLines === 0, remainingLines };
 }
 
-export function fileChoiceLabel(choice: FileChoice | null): string {
+export function fileChoiceLabel(choice: FileChoice | null, labels: FileChoiceLabels = CONFLICT_CHOICE_LABELS): string {
   switch (choice) {
-    case 'keep_server': return 'Server';
-    case 'use_device': return 'Device';
-    case 'lines': return 'Line by line';
+    case 'keep_server': return labels.keepServer;
+    case 'use_device': return labels.useDevice;
+    case 'lines': return labels.lines;
     case 'keep_both_files': return 'Keep both copies';
     case 'insert_both_blocks': return 'Insert both blocks';
-    case 'manual': return 'Edited';
+    case 'manual': return labels.manual;
     case null: return 'Undecided';
   }
 }

@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 
 import { buildConflictDiff, changedRows } from '../frontend/dashboard/src/conflictDiff.js';
 import {
+  CONFLICT_CHOICE_LABELS,
+  REVERT_CHOICE_LABELS,
   buildDecisionUnits,
   decisionCapabilities,
+  fileChoiceLabel,
   perFileSubmission,
   unitStatus
 } from '../frontend/dashboard/src/conflictDecisions.js';
@@ -90,6 +93,39 @@ describe('per-file conflict decisions', () => {
         { paths: ['gone.md'], choice: 'keep_server' }
       ]
     });
+  });
+});
+
+describe('revert decisions reuse the conflict decision model', () => {
+  it('names the second side by provenance instead of by device', () => {
+    expect(fileChoiceLabel('keep_server', CONFLICT_CHOICE_LABELS)).toBe('Server');
+    expect(fileChoiceLabel('use_device', CONFLICT_CHOICE_LABELS)).toBe('Device');
+    expect(fileChoiceLabel('keep_server', REVERT_CHOICE_LABELS)).toBe('Keep current');
+    expect(fileChoiceLabel('use_device', REVERT_CHOICE_LABELS)).toBe('Revert');
+    expect(fileChoiceLabel('lines', REVERT_CHOICE_LABELS)).toBe('Line by line');
+    expect(fileChoiceLabel(null, REVERT_CHOICE_LABELS)).toBe('Undecided');
+    // Defaults are unchanged for the conflict workbench.
+    expect(fileChoiceLabel('use_device')).toBe('Device');
+  });
+
+  it('keeps only whole-file outcomes for redacted plugin content', () => {
+    const file = textFile('.obsidian/plugins/community/main.js', 'module.exports = 1;\n', null);
+    const redacted = { ...file, content_redacted: true, server_content: null };
+    const diffs = { [file.path]: buildConflictDiff(redacted) };
+    const [unit] = buildDecisionUnits([redacted], [], [redacted.path]);
+    expect(decisionCapabilities(unit!, diffs, { redacted: true })).toMatchObject({ lines: false, edit: false, insertBoth: false });
+    expect(decisionCapabilities(unit!, diffs, { redacted: true }).reason).toContain('reveal');
+    // The per-file flag alone is enough, even when the caller does not say so.
+    expect(decisionCapabilities(unit!, diffs).lines).toBe(false);
+  });
+
+  it('submits a revert decision through the same per-file request shape', () => {
+    expect(
+      perFileSubmission([
+        { paths: ['Areas/Old.md'], choice: 'use_device' },
+        { paths: ['Areas/Project.md'], choice: 'use_device' }
+      ])
+    ).toEqual({ resolutionKind: 'use_device' });
   });
 });
 

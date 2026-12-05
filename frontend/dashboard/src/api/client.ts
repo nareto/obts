@@ -1,4 +1,8 @@
 import type {
+  CommitDetailResponse,
+  CommitListQuery,
+  CommitListResponse,
+  CommitRevertPackage,
   ConflictResolutionPreview,
   ConflictReviewPackage,
   ConnectionReview,
@@ -12,6 +16,8 @@ import type {
   DiagnosticEventsResponse,
   NoteHistoryQueryResponse,
   NoteHistoryVersionResponse,
+  RevertApplyResponse,
+  RevertPreviewResponse,
   Session,
   VaultDeletionListResponse,
   VaultDeletionStatus,
@@ -313,6 +319,78 @@ export class DashboardApi {
         source_path: sourcePath,
         source_commit: sourceCommit,
         expected_main: expectedMain
+      }
+    });
+  }
+
+  async historyCommits(vaultId: string, query: CommitListQuery = {}): Promise<CommitListResponse> {
+    const search = new URLSearchParams();
+    if (query.cursor) search.set('cursor', query.cursor);
+    if (query.limit) search.set('limit', String(query.limit));
+    if (query.batch) search.set('batch', query.batch);
+    const suffix = search.toString();
+    return await this.request(`/vaults/${vaultId}/history/commits${suffix ? `?${suffix}` : ''}`);
+  }
+
+  async historyCommit(vaultId: string, sha: string): Promise<CommitDetailResponse> {
+    return await this.request(`/vaults/${vaultId}/history/commits/${sha}`);
+  }
+
+  async revertPackage(vaultId: string, sha: string): Promise<CommitRevertPackage> {
+    return await this.request(`/vaults/${vaultId}/history/commits/${sha}/revert`);
+  }
+
+  /** Reveals redacted plugin bodies inside a revert review; the server requires recent authentication. */
+  async revealRevertPackage(vaultId: string, sha: string): Promise<CommitRevertPackage> {
+    return await this.request(`/vaults/${vaultId}/history/commits/${sha}/revert/reveal`, {
+      method: 'POST',
+      csrf: true,
+      body: {}
+    });
+  }
+
+  async revertPreview(input: {
+    vaultId: string;
+    sha: string;
+    expectedMain: string;
+    submission: ConflictResolutionSubmission;
+    revealSensitive?: boolean;
+  }): Promise<RevertPreviewResponse> {
+    return await this.request(`/vaults/${input.vaultId}/history/commits/${input.sha}/revert/preview`, {
+      method: 'POST',
+      csrf: true,
+      body: {
+        expected_main: input.expectedMain,
+        resolution_kind: input.submission.resolutionKind,
+        ...(input.revealSensitive ? { reveal_sensitive: true } : {}),
+        ...(input.submission.manualFiles ? { manual_files: input.submission.manualFiles } : {}),
+        ...(input.submission.manualFilePlan ? { manual_file_plan: input.submission.manualFilePlan } : {}),
+        ...(input.submission.perFile ? { per_file: input.submission.perFile } : {})
+      }
+    });
+  }
+
+  async revertApply(input: {
+    vaultId: string;
+    sha: string;
+    expectedMain: string;
+    expectedTree: string;
+    reviewFingerprint: string;
+    submission: ConflictResolutionSubmission;
+    revealSensitive?: boolean;
+  }): Promise<RevertApplyResponse> {
+    return await this.request(`/vaults/${input.vaultId}/history/commits/${input.sha}/revert/apply`, {
+      method: 'POST',
+      csrf: true,
+      body: {
+        expected_main: input.expectedMain,
+        expected_tree: input.expectedTree,
+        review_fingerprint: input.reviewFingerprint,
+        resolution_kind: input.submission.resolutionKind,
+        ...(input.revealSensitive ? { reveal_sensitive: true } : {}),
+        ...(input.submission.manualFiles ? { manual_files: input.submission.manualFiles } : {}),
+        ...(input.submission.manualFilePlan ? { manual_file_plan: input.submission.manualFilePlan } : {}),
+        ...(input.submission.perFile ? { per_file: input.submission.perFile } : {})
       }
     });
   }

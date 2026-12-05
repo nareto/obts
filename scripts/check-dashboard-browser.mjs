@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { createFixtures } from '../tests/fixtures/dashboard.mjs';
+import { createFixtures, sampleCommitSha } from '../tests/fixtures/dashboard.mjs';
 
 const root = resolve(process.argv[2] ?? fileURLToPath(new URL('..', import.meta.url)));
 const require = createRequire(join(root, 'package.json'));
@@ -916,6 +916,63 @@ try {
     await restore.click();
     await expect(page.getByRole('status')).toContainText('Note restored.');
   });
+
+  for (const scheme of ['light', 'dark']) {
+    await scenario(`commit history reverts one canonical commit in one forward commit (${scheme})`, async ({page, navigate, capture, fixture}) => {
+      await navigate('History');
+      await page.getByRole('tab', {name: 'Commits', exact: true}).click();
+      await expect(page.getByRole('heading', {name: 'Commits', exact: true})).toBeVisible();
+      await expect(page.getByText('Device: Travel laptop', {exact: true}).first()).toBeVisible();
+      await expect(page.getByText('2 files changed', {exact: true}).first()).toBeVisible();
+      await capture(`commits-${scheme}`);
+
+      await page.getByRole('button', {name: `Revert ${sampleCommitSha.slice(0, 12)}`, exact: true}).click();
+      await expect(page.getByText('Revert review', {exact: true})).toBeVisible();
+      await expect(page.getByText('Current main', {exact: true}).first()).toBeVisible();
+      await expect(page.getByText(`Before ${sampleCommitSha.slice(0, 12)}`, {exact: true}).first()).toBeVisible();
+      const revertAll = page.getByRole('button', {name: `Revert every file to Before ${sampleCommitSha.slice(0, 12)}`, exact: true});
+      await expect(revertAll).toBeVisible();
+      await expect(page.getByText('Revert all', {exact: true})).toBeVisible();
+      // The diff lives inside the shell's own scroll container, so scroll it into view before capturing.
+      await page.locator('.conflict-file').first().scrollIntoViewIfNeeded();
+      await capture(`revert-workbench-${scheme}`);
+
+      await revertAll.click();
+      await page.getByRole('button', {name: 'Review result', exact: true}).click();
+      await expect(page.getByText('Reviewed result', {exact: true})).toBeVisible();
+      await expect(page.getByRole('button', {name: 'Apply revert', exact: true})).toBeVisible();
+      await page.locator('.conflict-result').scrollIntoViewIfNeeded();
+      await expect(page.getByText('2 reverted', {exact: true})).toBeVisible();
+      await capture(`revert-result-${scheme}`);
+
+      const appliedRequest = page.waitForRequest(request => request.url().endsWith(`/history/commits/${sampleCommitSha}/revert/apply`));
+      await page.getByRole('button', {name: 'Apply revert', exact: true}).click();
+      const body = (await appliedRequest).postDataJSON();
+      assert.equal(body.expected_main, fixture.revertReview.expected_main);
+      assert.equal(body.expected_tree, 'a'.repeat(40));
+      assert.equal(body.review_fingerprint, 'f'.repeat(64));
+      assert.equal(body.resolution_kind, 'use_device');
+      await expect(page.getByRole('status').first()).toContainText('Commit reverted');
+    }, {colorScheme: scheme});
+  }
+
+  await scenario('an account commit link opens the one vault that holds the commit', async ({page}) => {
+    await expect(page.getByText('Revert review', {exact: true})).toBeVisible();
+    assert.equal(new URL(page.url()).pathname, `/dashboard/vaults/sample-vault/history/commits/${sampleCommitSha}`);
+    await expect(page.getByText(`Revert ${sampleCommitSha.slice(0, 12)}`, {exact: true}).first()).toBeVisible();
+  }, {initialPath: `/dashboard/history/commits/${sampleCommitSha}`});
+
+  await scenario('a batch link finds the commit carrying that batch trailer', async ({page}) => {
+    await page.waitForURL(url => new URL(url).pathname === `/dashboard/vaults/sample-vault/history/commits/${sampleCommitSha}`);
+    await expect(page.getByText('batch-sample-1', {exact: true}).first()).toBeVisible();
+    await expect(page.getByText('Revert review', {exact: true})).toBeVisible();
+  }, {initialPath: '/dashboard/history/commits?batch=batch-sample-1'});
+
+  await scenario('a batch link admits that the commit may still be syncing', async ({page}) => {
+    await expect(page.getByRole('heading', {name: 'Commit not found', exact: true})).toBeVisible();
+    await expect(page.getByText('it may still be syncing', {exact: false})).toBeVisible();
+    await expect(page.getByRole('button', {name: 'Check again', exact: true})).toBeVisible();
+  }, {initialPath: '/dashboard/history/commits?batch=batch-not-yet'});
 
   await scenario('history controls remain keyboard reachable on mobile', async ({page, navigate}) => {
     await navigate('History');

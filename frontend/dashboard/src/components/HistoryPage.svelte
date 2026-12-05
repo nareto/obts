@@ -1,7 +1,37 @@
 <script lang="ts">
-  import type { NoteHistoryQueryResponse, NoteHistoryVersion, NoteHistoryVersionResponse } from '../api/types';
+  import CommitDetail from './CommitDetail.svelte';
+  import CommitList from './CommitList.svelte';
+  import type {
+    CommitDetailResponse,
+    CommitListResponse,
+    CommitRevertPackage,
+    ConflictResolutionPreview,
+    ConflictResolutionSubmission,
+    NoteHistoryQueryResponse,
+    NoteHistoryVersion,
+    NoteHistoryVersionResponse
+  } from '../api/types';
+  import type { HistoryTab } from '../router';
   import { exactTime, shortId } from '../presentation';
 
+  export let tab: HistoryTab = 'files';
+  export let commitList: CommitListResponse | null = null;
+  export let commitDetail: CommitDetailResponse | null = null;
+  export let revertReview: CommitRevertPackage | null = null;
+  export let commitLoading = false;
+  export let commitError = '';
+  export let commitBatch: { batch: string; found: boolean; exhausted: boolean } | null = null;
+  export let onSelectTab: (tab: HistoryTab) => void | Promise<void> = () => {};
+  export let onSelectCommit: (sha: string) => void | Promise<void> = () => {};
+  export let onLoadMoreCommits: () => void | Promise<void> = () => {};
+  export let onClearBatch: () => void | Promise<void> = () => {};
+  export let onRefreshRevert: () => Promise<void> = async () => {};
+  export let onRevealRevert: () => Promise<void> = async () => {};
+  export let onSubmitRevert: (submission: ConflictResolutionSubmission, expectedTree?: string) => Promise<void> = async () => {};
+  export let onPreviewRevert: (submission: ConflictResolutionSubmission) => Promise<ConflictResolutionPreview> = async () => {
+    throw new Error('Revert preview is unavailable.');
+  };
+  export let onRevertDirtyChange: (dirty: boolean) => void = () => {};
   export let historyPath = '';
   export let history: NoteHistoryQueryResponse | null = null;
   export let selectedHistory: NoteHistoryVersion | null = null;
@@ -21,10 +51,45 @@
     <div>
       <p class="eyebrow">Vault provenance</p>
       <h2>History</h2>
-      <p class="muted">Inspect canonical versions for one vault path. Restore creates a new history entry.</p>
+      <p class="muted">
+        {tab === 'files'
+          ? 'Inspect canonical versions for one vault path. Restore creates a new history entry.'
+          : 'Review canonical commits and revert one. A revert is a new commit; published history is never rewritten.'}
+      </p>
     </div>
-    {#if history}<div class="history-current"><span>Current main</span><code title={history.current_main}>{shortId(history.current_main)}</code></div>{/if}
+    {#if history || commitList}<div class="history-current"><span>Current main</span><code title={(history ?? commitList)?.current_main}>{shortId((history ?? commitList)?.current_main ?? '')}</code></div>{/if}
   </section>
+
+  <div class="tabs history-tabs" role="tablist" aria-label="History views">
+    <button type="button" role="tab" aria-selected={tab === 'files'} class:active={tab === 'files'} on:click={() => onSelectTab('files')}>Files</button>
+    <button type="button" role="tab" aria-selected={tab === 'commits'} class:active={tab === 'commits'} on:click={() => onSelectTab('commits')}>Commits</button>
+  </div>
+
+  {#if tab === 'commits'}
+    <div class="history-columns commit-history-columns">
+      <CommitList
+        list={commitList}
+        loading={commitLoading}
+        error={commitError}
+        selectedSha={commitDetail?.sha ?? ''}
+        batchState={commitBatch}
+        onSelect={onSelectCommit}
+        onLoadMore={onLoadMoreCommits}
+        onClearBatch={onClearBatch}
+      />
+      <CommitDetail
+        detail={commitDetail}
+        review={revertReview}
+        loading={commitLoading}
+        error={commitError}
+        onSubmit={onSubmitRevert}
+        onPreview={onPreviewRevert}
+        onRefresh={onRefreshRevert}
+        onRevealSensitive={onRevealRevert}
+        onDirtyChange={onRevertDirtyChange}
+      />
+    </div>
+  {:else}
 
   <section class="panel history-search" aria-labelledby="history-search-title">
     <div class="section-heading">
@@ -122,4 +187,5 @@
       {/if}
     </section>
   </div>
+  {/if}
 </main>

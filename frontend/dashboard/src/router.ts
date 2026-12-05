@@ -1,6 +1,7 @@
 export const SECTIONS = ['overview', 'devices', 'conflicts', 'history', 'maintenance', 'settings'] as const;
 export type Section = (typeof SECTIONS)[number];
 export type DevicesView = 'active' | 'revoked';
+export type HistoryTab = 'files' | 'commits';
 
 export type VaultRoute = {
   kind: 'vault';
@@ -8,10 +9,17 @@ export type VaultRoute = {
   section: Section;
   conflictId?: string;
   devicesView?: DevicesView;
+  /** Absent means the Files tab, which keeps the bare `/history` URL canonical. */
+  historyTab?: HistoryTab;
+  commitSha?: string;
+  /** `Obts-Batch` trailer the opened commit was found by, so the note survives a reload of the link. */
+  batch?: string;
 };
 
 export type Route =
   | VaultRoute
+  /** Account-level commit link: resolve to the one accessible vault that holds it. */
+  | { kind: 'commit-link'; sha: string | null; batch: string | null }
   | { kind: 'account-settings' }
   | { kind: 'root'; legacyVault?: string }
   | { kind: 'connect'; connectionId: string }
@@ -21,6 +29,8 @@ export type NavigationSource = 'push' | 'replace' | 'popstate';
 export type RouteListener = (route: Route, source: NavigationSource) => void;
 
 const MAX_NOT_FOUND_PATH = 200;
+const COMMIT_ID = /^[0-9a-f]{40}$/u;
+const BATCH_ID = /^[A-Za-z0-9_.:-]{1,80}$/u;
 
 function decodeSegment(segment: string): string | null {
   if (segment === '') return null;
@@ -34,6 +44,11 @@ function decodeSegment(segment: string): string | null {
 
 function notFound(pathname: string): Route {
   return { kind: 'not-found', path: pathname.slice(0, MAX_NOT_FOUND_PATH) };
+}
+
+function readBatch(search: string): string | null {
+  const batch = new URLSearchParams(search).get('batch');
+  return batch && BATCH_ID.test(batch) ? batch : null;
 }
 
 function isSection(value: string): value is Section {
@@ -60,16 +75,40 @@ export function parseLocation(pathname: string, search = ''): Route {
   }
   if (segments[0] !== 'dashboard') return notFound(pathname);
   if (segments.length === 2 && segments[1] === 'settings') return { kind: 'account-settings' };
-  if (segments[1] !== 'vaults' || segments.length < 3 || segments.length > 5) return notFound(pathname);
+  if (segments[1] === 'history' && segments[2] === 'commits') {
+    if (segments.length === 3) {
+      const batch = new URLSearchParams(search).get('batch');
+      return batch && BATCH_ID.test(batch) ? { kind: 'commit-link', sha: null, batch } : notFound(pathname);
+    }
+    if (segments.length === 4) {
+      const sha = decodeSegment(segments[3] ?? '');
+      return sha && COMMIT_ID.test(sha) ? { kind: 'commit-link', sha, batch: null } : notFound(pathname);
+    }
+    return notFound(pathname);
+  }
+  if (segments[1] !== 'vaults' || segments.length < 3 || segments.length > 6) return notFound(pathname);
   const vaultId = decodeSegment(segments[2] ?? '');
   if (!vaultId) return notFound(pathname);
   if (segments.length === 3) return { kind: 'vault', vaultId, section: 'overview' };
   const section = segments[3] ?? '';
   if (!isSection(section)) return notFound(pathname);
   if (segments.length === 5) {
-    if (section !== 'conflicts') return notFound(pathname);
-    const conflictId = decodeSegment(segments[4] ?? '');
-    return conflictId ? { kind: 'vault', vaultId, section, conflictId } : notFound(pathname);
+    if (section === 'conflicts') {
+      const conflictId = decodeSegment(segments[4] ?? '');
+      return conflictId ? { kind: 'vault', vaultId, section, conflictId } : notFound(pathname);
+    }
+    if (section === 'history' && segments[4] === 'commits') {
+      const batch = readBatch(search);
+      return { kind: 'vault', vaultId, section, historyTab: 'commits', ...(batch ? { batch } : {}) };
+    }
+    return notFound(pathname);
+  }
+  if (segments.length === 6) {
+    if (section !== 'history' || segments[4] !== 'commits') return notFound(pathname);
+    const sha = decodeSegment(segments[5] ?? '');
+    if (!sha || !COMMIT_ID.test(sha)) return notFound(pathname);
+    const batch = readBatch(search);
+    return { kind: 'vault', vaultId, section, historyTab: 'commits', commitSha: sha, ...(batch ? { batch } : {}) };
   }
   if (section === 'devices' && new URLSearchParams(search).get('devices') === 'revoked') {
     return { kind: 'vault', vaultId, section, devicesView: 'revoked' };
@@ -88,19 +127,36 @@ export function routeHref(route: Route): string {
       return `/connect/${encodeURIComponent(route.connectionId)}`;
     case 'not-found':
       return route.path;
+    case 'commit-link':
+      return route.sha
+        ? `/dashboard/history/commits/${encodeURIComponent(route.sha)}`
+        : `/dashboard/history/commits?batch=${encodeURIComponent(route.batch ?? '')}`;
     case 'vault': {
       const base = `/dashboard/vaults/${encodeURIComponent(route.vaultId)}/${route.section}`;
       if (route.section === 'conflicts' && route.conflictId) return `${base}/${encodeURIComponent(route.conflictId)}`;
+      if (route.section === 'history' && route.historyTab === 'commits') {
+        const commits = route.commitSha ? `${base}/commits/${encodeURIComponent(route.commitSha)}` : `${base}/commits`;
+        return route.batch ? `${commits}?batch=${encodeURIComponent(route.batch)}` : commits;
+      }
       if (route.section === 'devices' && route.devicesView === 'revoked') return `${base}?devices=revoked`;
       return base;
     }
   }
 }
 
-export function vaultRoute(vaultId: string, section: Section, extra: { conflictId?: string; devicesView?: DevicesView } = {}): VaultRoute {
+export function vaultRoute(
+  vaultId: string,
+  section: Section,
+  extra: { conflictId?: string; devicesView?: DevicesView; historyTab?: HistoryTab; commitSha?: string; batch?: string } = {}
+): VaultRoute {
   const route: VaultRoute = { kind: 'vault', vaultId, section };
   if (extra.conflictId && section === 'conflicts') route.conflictId = extra.conflictId;
   if (extra.devicesView && section === 'devices') route.devicesView = extra.devicesView;
+  if (section === 'history' && extra.historyTab === 'commits') {
+    route.historyTab = 'commits';
+    if (extra.commitSha) route.commitSha = extra.commitSha;
+    if (extra.batch && BATCH_ID.test(extra.batch)) route.batch = extra.batch;
+  }
   return route;
 }
 
