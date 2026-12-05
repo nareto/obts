@@ -3681,6 +3681,65 @@ mod relocation_tests {
     }
 
     #[tokio::test]
+    async fn a_tag_rule_protects_its_own_preserve_tags() {
+        // The protection is declared on the `tag` rule itself, not on an `edit`
+        // rule: a `**` grant may add tags but never strip a pinned one.
+        let fixture = tag_fixture(AccessPolicy {
+            tag: vec![AccessRule {
+                allow: Some(AccessMatcher {
+                    tag_patterns: vec!["**".to_string()],
+                    ..AccessMatcher::default()
+                }),
+                preserve_tags: vec!["pinned".to_string()],
+                ..AccessRule::default()
+            }],
+            edit: Vec::new(),
+            ..tag_policy()
+        })
+        .await;
+        add_file(
+            &fixture,
+            "Notes/Pinned.md",
+            "---\ntags:\n  - pinned\n---\n\nPinned\n",
+        )
+        .await;
+        let revision = revision_of(&fixture, "Notes/Pinned.md").await;
+
+        let error = fixture
+            .service
+            .update_vault_file_tags(
+                &fixture.auth,
+                tag_request("Notes/Pinned.md", &[], &["pinned"], Some(&revision)),
+            )
+            .await
+            .expect_err("the tag rule protects pinned");
+        assert!(
+            matches!(
+                error,
+                ServiceError::Write(WriteError::PolicyDenied {
+                    operation: "tag",
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+
+        // Adding a different tag through the same rule still works and keeps it.
+        let revision = revision_of(&fixture, "Notes/Pinned.md").await;
+        fixture
+            .service
+            .update_vault_file_tags(
+                &fixture.auth,
+                tag_request("Notes/Pinned.md", &["space/work"], &[], Some(&revision)),
+            )
+            .await
+            .expect("adding a tag is allowed");
+        let content = std::fs::read_to_string(fixture.root.path().join("Notes/Pinned.md")).unwrap();
+        assert!(content.contains("pinned"), "{content}");
+        assert!(content.contains("space/work"), "{content}");
+    }
+
+    #[tokio::test]
     async fn canvas_tags_are_updated_in_metadata_frontmatter() {
         let fixture = tag_fixture(tag_policy()).await;
         add_file(
