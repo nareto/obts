@@ -2737,16 +2737,17 @@ async function classifyHistoryOperation(
     return current === null ? null : { operationType: 'create', path, previousPath: null };
   }
   const changes = await git.changedPaths(vaultId, parentCommit, commit);
+  const pathChange = changes.find((entry) => entry.path === path);
+  // A revert that restores a rename is a revert first: the trailer outranks the rename shape it undoes.
+  if (pathChange && /^revert_of=[0-9a-f]{40}$/mu.test(body)) {
+    return { operationType: 'revert', path, previousPath: null };
+  }
   const rename = changes.find((entry) => entry.status.startsWith('R') && entry.path === path);
   if (rename?.oldPath) {
     return { operationType: 'rename', path: rename.path, previousPath: rename.oldPath };
   }
-  const pathChange = changes.find((entry) => entry.path === path);
   if (!pathChange) {
     return null;
-  }
-  if (/^revert_of=[0-9a-f]{40}$/mu.test(body)) {
-    return { operationType: 'revert', path, previousPath: null };
   }
   if (body.includes('conflict_id=') || subject.includes('resolve conflict')) {
     return { operationType: 'conflict_resolution', path, previousPath: null };

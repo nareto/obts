@@ -527,6 +527,8 @@ export type ConflictPreviewFile = {
   provenance: 'server' | 'device' | 'both' | 'manual';
   source_path: string | null;
   content_kind: 'text' | 'large_text' | 'binary';
+  /** True when sensitive plugin content stays hidden until the owner reveals it. */
+  content_redacted?: boolean;
   content: string | null;
   bytes: number | null;
   sha256: string | null;

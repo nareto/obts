@@ -86,6 +86,54 @@ async function seedVaultWithABatch(): Promise<{ client: ObtsPluginClient; device
   return { client, deviceRoot };
 }
 
+/** The paired device's advertised root-ignore capability; the vault settings save and revert admission both read it. */
+async function setRootIgnoreCapability(capable: boolean) {
+  await server.store.mutate((db) => {
+    const device = db.devices.find((candidate) => candidate.vault_id === vaultId);
+    if (device) device.path_capabilities = capable ? { root_ignore: true } : null;
+  });
+}
+
+async function vaultSettings() {
+  const result = await request('GET', `/api/v1/vaults/${vaultId}/sync-settings`);
+  expect(result.status).toBe(200);
+  return result.json as {
+    current_main: string; root_ignore_oid: string | null; root_ignore: string | null;
+    metadata_conflict_rules: Array<{ field: string; strategy: 'latest_timestamp' }>;
+  };
+}
+
+/** Saves one root `.gitignore` value through the reviewed dashboard settings path. */
+async function saveRootIgnore(rootIgnore: string | null) {
+  const before = await vaultSettings();
+  const preview = await request('POST', `/api/v1/vaults/${vaultId}/sync-settings/preview`, {
+    expected_main: before.current_main,
+    expected_root_ignore_oid: before.root_ignore_oid,
+    root_ignore: rootIgnore,
+    metadata_conflict_rules: before.metadata_conflict_rules
+  });
+  expect(preview.status, JSON.stringify(preview.json)).toBe(200);
+  const saved = await request('PUT', `/api/v1/vaults/${vaultId}/sync-settings`, {
+    expected_main: before.current_main,
+    expected_root_ignore_oid: before.root_ignore_oid,
+    preview_tree: preview.json.preview_tree,
+    review_fingerprint: preview.json.review_fingerprint,
+    root_ignore: rootIgnore,
+    metadata_conflict_rules: before.metadata_conflict_rules,
+    expected_metadata_conflict_rules: before.metadata_conflict_rules
+  });
+  expect(saved.status, JSON.stringify(saved.json)).toBe(200);
+  return saved.json;
+}
+
+/** The newest commit whose origin the server derives from the sync-settings author. */
+async function settingsCommit() {
+  const page = await commits('?limit=10');
+  const commit = page.commits.find((candidate: { origin: { kind: string } }) => candidate.origin.kind === 'sync_settings');
+  expect(commit).toBeDefined();
+  return commit as { sha: string; first_parent: string };
+}
+
 async function commits(query = '') {
   const result = await request('GET', `/api/v1/vaults/${vaultId}/history/commits${query}`);
   expect(result.status).toBe(200);
@@ -422,33 +470,186 @@ describe('OBTS-SYNC-REVERT-001 revert review and apply', () => {
     expect((await server.git.listTreePaths(vaultId, applied.revert_commit))).toEqual([]);
   }, 120_000);
 
-  it('keeps sensitive plugin bodies redacted until the owner reveals them', async () => {
-    const { deviceRoot } = await seedVaultWithABatch();
-    const client = new ObtsPluginClient(deviceRoot, { serverUrl: url, deviceName: 'studio laptop' });
+  it('keeps sensitive plugin bodies out of the package, the preview and the reveal gate', async () => {
+    const { client, deviceRoot } = await seedVaultWithABatch();
     await mkdir(join(deviceRoot, '.obsidian', 'plugins', 'community'), { recursive: true });
     await writeFile(join(deviceRoot, '.obsidian', 'plugins', 'community', 'main.js'), 'module.exports = 1;\n');
     await client.syncOnce();
+    // A second, matching commit is what makes the revert *restore* hidden bytes instead of deleting them.
+    await writeFile(join(deviceRoot, '.obsidian', 'plugins', 'community', 'main.js'), 'module.exports = 2;\n');
+    await client.syncOnce();
     const page = await commits('?limit=1');
     const target = page.commits[0];
+
     const review = await request('GET', `/api/v1/vaults/${vaultId}/history/commits/${target.sha}/revert`);
     expect(review.status).toBe(200);
     expect(review.json.sensitive_content_redacted).toBe(true);
     const pluginFile = review.json.files.find((file: { path: string }) => file.path === '.obsidian/plugins/community/main.js');
-    expect(pluginFile).toMatchObject({ content_redacted: true, device_content: null, server_content: null });
+    expect(pluginFile).toMatchObject({
+      content_redacted: true,
+      content_kind: 'text',
+      base_content: null,
+      server_content: null,
+      device_content: null,
+      base_bytes: null,
+      server_bytes: null,
+      device_bytes: null,
+      base_sha256: null,
+      server_sha256: null,
+      device_sha256: null
+    });
     expect(pluginFile.source_diff).toContain('Sensitive plugin content');
+
+    // The whole-file preview is the reviewed result; it must not hand out the hidden bytes either.
+    const preview = await request('POST', `/api/v1/vaults/${vaultId}/history/commits/${target.sha}/revert/preview`, {
+      expected_main: review.json.expected_main, resolution_kind: 'use_device'
+    });
+    expect(preview.status, JSON.stringify(preview.json)).toBe(200);
+    const previewedPlugin = preview.json.files.find(
+      (file: { path: string }) => file.path === '.obsidian/plugins/community/main.js'
+    );
+    expect(previewedPlugin).toMatchObject({
+      path: '.obsidian/plugins/community/main.js',
+      operation: 'updated',
+      content_redacted: true,
+      content_kind: 'text',
+      content: null,
+      bytes: null,
+      sha256: null
+    });
+    expect(JSON.stringify(preview.json)).not.toContain('module.exports = 1;');
+    expect(JSON.stringify(preview.json)).not.toContain('module.exports = 2;');
+
     const manual = await request('POST', `/api/v1/vaults/${vaultId}/history/commits/${target.sha}/revert/preview`, {
       expected_main: review.json.expected_main, resolution_kind: 'manual', reveal_sensitive: false, manual_files: { '.obsidian/plugins/community/main.js': 'edited\n' }
     });
     expect(manual.status).toBe(400);
     expect(manual.json.error.code).toBe('invalid_revert');
+
     const reveal = await request('POST', `/api/v1/vaults/${vaultId}/history/commits/${target.sha}/revert/reveal`, {});
     expect(reveal.status).toBe(200);
     expect(reveal.json.sensitive_content_redacted).toBe(false);
     const revealedFile = reveal.json.files.find((file: { path: string }) => file.path === '.obsidian/plugins/community/main.js');
-    expect(revealedFile).toMatchObject({ device_content: null, server_content: 'module.exports = 1;\n' });
+    expect(revealedFile).toMatchObject({ server_content: 'module.exports = 2;\n', device_content: 'module.exports = 1;\n' });
+    expect(revealedFile.content_redacted).toBeUndefined();
+
+    // Revealing is what unlocks the reviewed result's bytes.
+    const revealedPreview = await request('POST', `/api/v1/vaults/${vaultId}/history/commits/${target.sha}/revert/preview`, {
+      expected_main: reveal.json.expected_main, resolution_kind: 'use_device', reveal_sensitive: true
+    });
+    expect(revealedPreview.status, JSON.stringify(revealedPreview.json)).toBe(200);
+    const revealedPreviewFile = revealedPreview.json.files.find(
+      (file: { path: string }) => file.path === '.obsidian/plugins/community/main.js'
+    );
+    expect(revealedPreviewFile.content).toBe('module.exports = 1;\n');
+    expect(revealedPreviewFile.content_redacted).toBeUndefined();
+    expect(revealedPreviewFile.sha256).toMatch(/^[0-9a-f]{64}$/u);
+
     const audit = (await server.store.snapshot()).audit_log.filter((row) => row.action === 'revert_plugin_content_revealed');
     expect(audit).toHaveLength(1);
-  }, 90_000);
+  }, 120_000);
+
+  it('reverts a binary file as a whole file and restores its exact bytes', async () => {
+    const { client, deviceRoot } = await seedVaultWithABatch();
+    const binaryPath = join(deviceRoot, 'Assets', 'Diagram.png');
+    const original = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x00, 0x01, 0x80]);
+    const replacement = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe, 0x02, 0x81, 0x7f]);
+    await mkdir(join(deviceRoot, 'Assets'), { recursive: true });
+    await writeFile(binaryPath, original);
+    await client.syncOnce();
+    await writeFile(binaryPath, replacement);
+    await client.syncOnce();
+
+    const page = await commits('?limit=1');
+    const target = page.commits[0];
+    const review = await request('GET', `/api/v1/vaults/${vaultId}/history/commits/${target.sha}/revert`);
+    expect(review.status).toBe(200);
+    const binaryFile = review.json.files.find((file: { path: string }) => file.path === 'Assets/Diagram.png');
+    expect(binaryFile).toMatchObject({ content_kind: 'binary', server_content: null, device_content: null });
+    expect(binaryFile.server_bytes).toBe(replacement.byteLength);
+
+    const preview = await post(`/api/v1/vaults/${vaultId}/history/commits/${target.sha}/revert/preview`, {
+      expected_main: review.json.expected_main, resolution_kind: 'use_device'
+    });
+    const previewedBinary = preview.files.find((file: { path: string }) => file.path === 'Assets/Diagram.png');
+    expect(previewedBinary).toMatchObject({ operation: 'updated', content_kind: 'binary', content: null });
+    expect(previewedBinary.sha256).toMatch(/^[0-9a-f]{64}$/u);
+
+    const applied = await post(`/api/v1/vaults/${vaultId}/history/commits/${target.sha}/revert/apply`, {
+      expected_main: review.json.expected_main,
+      expected_tree: preview.tree,
+      review_fingerprint: preview.review_fingerprint,
+      resolution_kind: 'use_device'
+    });
+    expect(await server.git.readBlobAtPath(vaultId, applied.revert_commit, 'Assets/Diagram.png')).toEqual(original);
+  }, 120_000);
+
+  it('refuses a revert that changes the root ignore policy when a paired device cannot attest it', async () => {
+    await seedVaultWithABatch();
+    await setRootIgnoreCapability(true);
+    await saveRootIgnore('private/\n');
+    const target = await settingsCommit();
+
+    // While every paired device is capable the revert reviews normally.
+    const capablePreview = await post(`/api/v1/vaults/${vaultId}/history/commits/${target.sha}/revert/preview`, {
+      expected_main: (await commits('?limit=1')).current_main, resolution_kind: 'use_device'
+    });
+    expect(capablePreview.tree).toMatch(/^[0-9a-f]{40}$/u);
+
+    await setRootIgnoreCapability(false);
+    const preview = await request('POST', `/api/v1/vaults/${vaultId}/history/commits/${target.sha}/revert/preview`, {
+      expected_main: (await commits('?limit=1')).current_main, resolution_kind: 'use_device'
+    });
+    expect(preview.status).toBe(409);
+    expect(preview.json.error.code).toBe('root_ignore_capability_required');
+
+    // A reviewed candidate cannot be applied while a paired device lacks the capability either.
+    const apply = await request('POST', `/api/v1/vaults/${vaultId}/history/commits/${target.sha}/revert/apply`, {
+      expected_main: (await commits('?limit=1')).current_main,
+      expected_tree: capablePreview.tree,
+      review_fingerprint: capablePreview.review_fingerprint,
+      resolution_kind: 'use_device'
+    });
+    expect(apply.status).toBe(409);
+    expect(apply.json.error.code).toBe('root_ignore_capability_required');
+    expect((await server.store.snapshot()).sync_operations.filter((operation) => operation.operation_type === 'commit_revert')).toEqual([]);
+    expect((await server.store.snapshot()).vaults.find((vault) => vault.vault_id === vaultId)?.status).toBe('active');
+  }, 120_000);
+
+  it('refuses a revert whose result would contain a path the resulting root policy excludes', async () => {
+    const { client, deviceRoot } = await seedVaultWithABatch();
+    await mkdir(join(deviceRoot, 'Archive'), { recursive: true });
+    await writeFile(join(deviceRoot, 'Archive', 'Old.md'), 'moved away\n');
+    await client.syncOnce();
+    // A rename out of the folder keeps the old path in history but not in canonical main.
+    await rename(join(deviceRoot, 'Archive', 'Old.md'), join(deviceRoot, 'Notes', 'Moved.md'));
+    await client.syncOnce();
+    const renameCommit = (await commits('?limit=1')).commits[0];
+    expect(renameCommit.changed_file_count).toBe(1);
+
+    await setRootIgnoreCapability(true);
+    await saveRootIgnore('Archive/\n');
+    expect(await server.git.listTreePaths(vaultId, (await commits('?limit=1')).current_main)).not.toContain('Archive/Old.md');
+
+    // Reverting the rename would restore the old path, which the resulting root policy excludes.
+    const preview = await request('POST', `/api/v1/vaults/${vaultId}/history/commits/${renameCommit.sha}/revert/preview`, {
+      expected_main: (await commits('?limit=1')).current_main, resolution_kind: 'use_device'
+    });
+    expect(preview.status).toBe(409);
+    expect(preview.json.error.code).toBe('revert_excluded_path');
+    expect(preview.json.error.details).toMatchObject({ path: 'Archive/Old.md' });
+
+    // No reviewed candidate can exist for this commit, so an apply is refused and nothing is written.
+    const apply = await request('POST', `/api/v1/vaults/${vaultId}/history/commits/${renameCommit.sha}/revert/apply`, {
+      expected_main: (await commits('?limit=1')).current_main,
+      expected_tree: 'a'.repeat(40),
+      review_fingerprint: 'b'.repeat(64),
+      resolution_kind: 'use_device'
+    });
+    expect(apply.status).toBe(409);
+    expect((await server.store.snapshot()).sync_operations.filter((operation) => operation.operation_type === 'commit_revert')).toEqual([]);
+    expect(await server.git.listTreePaths(vaultId, (await commits('?limit=1')).current_main)).not.toContain('Archive/Old.md');
+  }, 180_000);
 
   it('rolls a prepared revert forward after main moved but metadata was not committed', async () => {
     await seedVaultWithABatch();

@@ -1227,17 +1227,19 @@ export class SyncService {
       ]);
       if (baseBlob === null && serverBlob === null && deviceBlob === null) continue;
       const redacted = isRedacted(path);
-      const baseContent = redacted ? null : decodeReviewText(baseBlob);
-      const serverContent = redacted ? null : decodeReviewText(serverBlob);
-      const deviceContent = redacted ? null : decodeReviewText(deviceBlob);
+      // Classify from the real bytes first: redaction hides content, it does not change what kind of file this is.
       const blobs = [baseBlob, serverBlob, deviceBlob];
+      const decoded = blobs.map(decodeReviewText);
       const contentKind: ConflictReviewFile['content_kind'] = !blobs.every(
-        (blob, index) => blob === null || [baseContent, serverContent, deviceContent][index] !== null
+        (blob, index) => blob === null || decoded[index] !== null
       )
         ? 'binary'
         : blobs.some((blob) => blob !== null && blob.byteLength > MAX_INTERACTIVE_REVIEW_BYTES)
           ? 'large_text'
           : 'text';
+      const baseContent = redacted ? null : decoded[0] ?? null;
+      const serverContent = redacted ? null : decoded[1] ?? null;
+      const deviceContent = redacted ? null : decoded[2] ?? null;
       files.push({
         path,
         content_kind: contentKind,
@@ -1245,12 +1247,13 @@ export class SyncService {
         base_content: contentKind === 'text' ? baseContent : null,
         server_content: contentKind === 'text' ? serverContent : null,
         device_content: contentKind === 'text' ? deviceContent : null,
-        base_bytes: baseBlob?.byteLength ?? null,
-        server_bytes: serverBlob?.byteLength ?? null,
-        device_bytes: deviceBlob?.byteLength ?? null,
-        base_sha256: baseBlob === null ? null : sha256Hex(baseBlob),
-        server_sha256: serverBlob === null ? null : sha256Hex(serverBlob),
-        device_sha256: deviceBlob === null ? null : sha256Hex(deviceBlob),
+        // A digest of hidden bytes is still a fingerprint of them, so redacted entries expose no size or digest.
+        base_bytes: redacted ? null : baseBlob?.byteLength ?? null,
+        server_bytes: redacted ? null : serverBlob?.byteLength ?? null,
+        device_bytes: redacted ? null : deviceBlob?.byteLength ?? null,
+        base_sha256: redacted || baseBlob === null ? null : sha256Hex(baseBlob),
+        server_sha256: redacted || serverBlob === null ? null : sha256Hex(serverBlob),
+        device_sha256: redacted || deviceBlob === null ? null : sha256Hex(deviceBlob),
         source_diff: redacted
           ? 'Sensitive plugin content stays hidden until you reveal it.'
           : contentKind === 'text'
@@ -1991,6 +1994,8 @@ export class SyncService {
       const directories = this.revertDirectoryOutcomesFor(db, input.vaultId, input.sha);
       const candidate = await this.buildRevertCandidate(record, vault.current_main, input);
       await this.validateRevertTree(input.vaultId, candidate.appliedTree);
+      // Tell the owner about a capability gate while reviewing, not only when they apply.
+      await this.requireRevertRootIgnoreAdmission(input.vaultId, candidate.appliedTree, vault.current_main);
       const reviewedTree = candidate.reviewed.tree;
       const [reviewedBaseTree, currentTree] = await Promise.all([
         this.git.treeHash(input.vaultId, input.expectedMain),
@@ -2011,7 +2016,12 @@ export class SyncService {
           directory_outcomes: directories.outcomes
         }),
         changes_main: reviewedTree !== currentTree,
-        files: await this.describeResolutionPreview(record, input.resolutionKind, candidate.reviewed),
+        files: await this.describeResolutionPreview(
+          record,
+          input.resolutionKind,
+          candidate.reviewed,
+          (path) => !input.revealSensitive && isSensitiveHistoryPath(path)
+        ),
         directory_outcomes: directories.outcomes.map((outcome) => ({ ...outcome, outcome: 'revert' as const }))
       };
     });
@@ -3597,10 +3607,15 @@ export class SyncService {
     }
   }
 
+  /**
+   * The complete reviewed result. `isRedacted` names sensitive plugin paths whose final bytes must stay hidden
+   * until the owner reveals them; their kind is still reported so the dashboard can present them truthfully.
+   */
   private async describeResolutionPreview(
     conflict: DeepReadonly<ConflictRecord>,
     resolutionKind: ConflictResolutionKind,
-    artifacts: ResolutionArtifacts
+    artifacts: ResolutionArtifacts,
+    isRedacted: (path: string) => boolean = () => false
   ): Promise<ConflictPreviewFile[]> {
     const deleted = new Set(artifacts.deletes);
     const copySources = artifacts.copySources ?? new Map<string, string>();
@@ -3613,15 +3628,17 @@ export class SyncService {
       const contentKind: ConflictPreviewFile['content_kind'] =
         blob !== null && text === null ? 'binary' : blob !== null && blob.byteLength > MAX_INTERACTIVE_REVIEW_BYTES ? 'large_text' : 'text';
       const choice = resolutionKind === 'per_file' ? artifacts.choiceByPath?.get(path) ?? 'keep_server' : resolutionKind;
+      const redacted = isRedacted(path);
       files.push({
         path,
         operation: previewOperation(path, blob, sourceBlob, deleted, copySources),
         provenance: previewProvenance(choice, artifacts.writes.has(path), copySources.has(path)),
         source_path: copySources.get(path) ?? null,
         content_kind: contentKind,
-        content: contentKind === 'text' ? text : null,
-        bytes: blob?.byteLength ?? null,
-        sha256: blob === null ? null : sha256Hex(blob)
+        ...(redacted ? { content_redacted: true } : {}),
+        content: contentKind === 'text' && !redacted ? text : null,
+        bytes: redacted ? null : blob?.byteLength ?? null,
+        sha256: redacted || blob === null ? null : sha256Hex(blob)
       });
     }
     return files;
