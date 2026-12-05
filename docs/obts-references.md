@@ -35,7 +35,9 @@ A note or canvas gains its uid in one of four ways:
 - the owner runs **Add missing uids to notes and canvases**, which covers files that predate the plugin,
   including files in folders or under tags that an agent context cannot read, and lands as one commit;
 - **Copy obts reference** assigns one on the spot when the file it copies a reference for has none,
-  because a `path` reference dies at the next rename.
+  because a `path` reference dies at the next rename. It does not do that when an editor holds unsaved
+  text for the file: a uid written behind that buffer would be lost at the editor's next save, so the
+  reference names the path instead and says so.
 
 Reads return the uid the file carries: every Markdown and vault-file read, and every row of a listing
 or graph read (`query_notes`, recents, Base rows, neighbors and backlinks), so a listed note can be

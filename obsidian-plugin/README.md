@@ -75,7 +75,9 @@ blocks it, because its writes would land in a second commit.
 `&lines=<start>-<end>` for the selected lines of a note and `&nodes=<id>,<id>`
 for the selected nodes of a canvas. It is available from the command palette,
 the editor context menu and the file menu, and it assigns a uid on the spot
-when the file has none. Clicking such a link opens the file and selects the
+when the file has none. A note whose editor holds unsaved text is copied as a
+path reference instead, with a notice: a uid written behind that buffer would be
+lost at its next save. Clicking such a link opens the file and selects the
 lines or nodes; a node the canvas no longer has is reported instead of failing
 the reference. The grammar, the uid format and every error case are described in
 [`docs/obts-references.md`](../docs/obts-references.md).
