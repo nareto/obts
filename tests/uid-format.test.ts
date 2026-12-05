@@ -257,6 +257,19 @@ describe('obsidian://obts references', () => {
     expect(parseObtsReference(`obsidian://obts?uid=${UID}&lines=7`).lines).toEqual({ start: 7, end: 7 });
   });
 
+  it('percent-decodes the line range like the node ids', () => {
+    expect(parseObtsReference(`obsidian://obts?uid=${UID}&lines=12%2D18`).lines).toEqual({ start: 12, end: 18 });
+    expect(codeOf(() => parseObtsReference(`obsidian://obts?uid=${UID}&lines=18%2D12`))).toBe('invalid_lines');
+    expect(codeOf(() => parseObtsReference(`obsidian://obts?uid=${UID}&lines=1%2D2&nodes=a1`))).toBe('conflicting_selection');
+  });
+
+  it('refuses to build a link with two selections', () => {
+    expect(codeOf(() => buildObtsReference({ uid: UID, lines: { start: 1, end: 2 }, nodes: ['a1'] }))).toBe('conflicting_selection');
+    expect(codeOf(() => buildObtsReference({ path: 'Notes/Plan.md', lines: { start: 1, end: 2 }, nodes: ['a1'] }))).toBe('conflicting_selection');
+    // An empty node list is not a selection, so it cannot conflict with one.
+    expect(buildObtsReference({ uid: UID, lines: { start: 1, end: 2 }, nodes: [] })).toBe(`obsidian://obts?uid=${UID}&lines=1-2`);
+  });
+
   it('rejects a link the bridge cannot resolve', () => {
     const cases: Array<[string, string]> = [
       [`https://example.com/obts?uid=${UID}`, 'not_obts_reference'],
@@ -270,6 +283,10 @@ describe('obsidian://obts references', () => {
       [`obsidian://obts?uid=${UID}&nodes=a1,..%2Fescape`, 'invalid_nodes'],
       [`obsidian://obts?uid=${UID}&lines=1-2&nodes=a1`, 'conflicting_selection'],
       [`obsidian://obts?uid=${UID}&limit=10`, 'unknown_parameter'],
+      // Names every object inherits are unknown parameters, not duplicates.
+      [`obsidian://obts?uid=${UID}&constructor=1`, 'unknown_parameter'],
+      [`obsidian://obts?uid=${UID}&toString=1`, 'unknown_parameter'],
+      [`obsidian://obts?uid=${UID}&__proto__=1`, 'unknown_parameter'],
       [`obsidian://obts?uid=${UID}&uid=${UID}`, 'duplicate_parameter'],
       [`obsidian://obts?uid=${UID}&vault=`, 'invalid_vault'],
       ['obsidian://obts?path=%E0%A4%A', 'invalid_encoding'],
@@ -326,6 +343,15 @@ describe('duplicate uids', () => {
     expect(plan.keep.get(UID)).toBe('Notes/a.md');
     expect(plan.reassign.map((entry) => entry.path)).toEqual(['Notes/b-copy.md', 'Notes/b.md']);
     expect(plan.keep.get('01JF8Z3T9K4Q7X2V6MB1NC5RTB')).toBe('Notes/unique.md');
+  });
+
+  it('keeps the uid on the file that states when it was created', () => {
+    const plan = planDuplicateUids([
+      { path: 'Notes/undated.md', uid: UID, mtime: 1 },
+      { path: 'Notes/dated.md', uid: UID, created: '2026-12-02T09:00:00+00:00', mtime: 500 }
+    ]);
+    expect(plan.keep.get(UID)).toBe('Notes/dated.md');
+    expect(plan.reassign).toEqual([{ path: 'Notes/undated.md', uid: UID }]);
   });
 
   it('falls back to modification time, then to case-insensitive path order', () => {

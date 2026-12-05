@@ -23581,6 +23581,10 @@ var require_uid = __commonJS({
     }
     function buildObtsReference2(reference) {
       const params = [];
+      const nodes = reference.nodes && reference.nodes.length > 0 ? reference.nodes : null;
+      if (reference.lines && nodes) {
+        throw new ObtsReferenceError("conflicting_selection", "A reference selects lines or canvas nodes, not both.");
+      }
       if (isUid2(reference.uid)) params.push(`uid=${encodeURIComponent(reference.uid)}`);
       else if (typeof reference.path === "string" && reference.path.trim()) params.push(`path=${encodeURIComponent(reference.path)}`);
       else throw new ObtsReferenceError("missing_target", "A reference needs a uid or a vault path.");
@@ -23591,9 +23595,9 @@ var require_uid = __commonJS({
         }
         params.push(`lines=${start}-${end}`);
       }
-      if (reference.nodes && reference.nodes.length > 0) {
-        validateNodeIds(reference.nodes);
-        params.push(`nodes=${reference.nodes.map((id) => encodeURIComponent(id)).join(",")}`);
+      if (nodes) {
+        validateNodeIds(nodes);
+        params.push(`nodes=${nodes.map((id) => encodeURIComponent(id)).join(",")}`);
       }
       if (typeof reference.vault === "string" && reference.vault.trim()) params.push(`vault=${encodeURIComponent(reference.vault)}`);
       return `obsidian://obts?${params.join("&")}`;
@@ -23603,16 +23607,16 @@ var require_uid = __commonJS({
       const match = /^obsidian:\/\/([^/?#]+)(?:[?#](.*))?$/iu.exec(link.trim());
       if (!match) throw new ObtsReferenceError("not_obts_reference", "Not an obsidian:// link.");
       if (match[1].toLowerCase() !== "obts") throw new ObtsReferenceError("not_obts_reference", `obsidian://${match[1]} is not an obts reference.`);
-      const params = {};
+      const params = /* @__PURE__ */ new Map();
       for (const pair of (match[2] || "").split("&")) {
         if (!pair) continue;
         const separator = pair.indexOf("=");
         const name = (separator === -1 ? pair : pair.slice(0, separator)).toLowerCase();
         const raw = separator === -1 ? "" : pair.slice(separator + 1);
-        if (name in params) throw new ObtsReferenceError("duplicate_parameter", `"${name}" appears twice in the reference.`);
-        params[name] = raw;
+        if (params.has(name)) throw new ObtsReferenceError("duplicate_parameter", `"${name}" appears twice in the reference.`);
+        params.set(name, raw);
       }
-      return parseObtsParams2(params, { decode: true });
+      return parseObtsParams2(Object.fromEntries(params), { decode: true });
     }
     function parseObtsParams2(params, options = {}) {
       const known = /* @__PURE__ */ new Set(["uid", "path", "lines", "nodes", "vault"]);
@@ -23632,7 +23636,7 @@ var require_uid = __commonJS({
       if (uid && path2) throw new ObtsReferenceError("ambiguous_target", "A reference names either a uid or a path, not both.");
       if (!uid && !path2) throw new ObtsReferenceError("missing_target", "A reference needs a uid or a path.");
       if (uid && !isUid2(uid)) throw new ObtsReferenceError("invalid_uid", `"${uid}" is not a uid.`);
-      const lines = typeof params.lines === "string" ? parseLineRange(params.lines) : null;
+      const lines = typeof params.lines === "string" ? parseLineRange(decode(params.lines)) : null;
       const nodes = typeof params.nodes === "string" ? parseNodeIds(params.nodes, decode) : null;
       if (lines && nodes) throw new ObtsReferenceError("conflicting_selection", "A reference selects lines or canvas nodes, not both.");
       const vault = typeof params.vault === "string" ? decode(params.vault).trim() : null;
@@ -23694,10 +23698,12 @@ var require_uid = __commonJS({
       return { keep, reassign };
     }
     function compareDuplicateKeeper(left, right) {
-      const createdDiff = orderKey(left.created) - orderKey(right.created);
-      if (createdDiff !== 0 && Number.isFinite(createdDiff)) return createdDiff;
-      const mtimeDiff = orderKey(left.mtime) - orderKey(right.mtime);
-      if (mtimeDiff !== 0 && Number.isFinite(mtimeDiff)) return mtimeDiff;
+      const created = orderKey(left.created);
+      const peerCreated = orderKey(right.created);
+      if (created !== peerCreated) return created < peerCreated ? -1 : 1;
+      const mtime = orderKey(left.mtime);
+      const peerMtime = orderKey(right.mtime);
+      if (mtime !== peerMtime) return mtime < peerMtime ? -1 : 1;
       const lowerDiff = left.path.toLowerCase().localeCompare(right.path.toLowerCase());
       if (lowerDiff !== 0) return lowerDiff;
       return left.path < right.path ? -1 : left.path > right.path ? 1 : 0;
