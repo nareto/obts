@@ -20,8 +20,9 @@ Every note and canvas carries a stable `uid`: a 26-character uppercase ULID over
   and canvas that lacks one as a single history entry.
 - The Bridge assigns a uid to every Markdown or canvas file it creates unless the submitted content
   already carries one, and reports the resulting uid in the create receipt.
-- Reads return the uid the file carries. Nothing stores a second copy: the uid is the file's own
-  frontmatter.
+- Reads return the uid the file carries. The file's own frontmatter is authoritative; the SQL backend
+  keeps a derived `vault_files.uid` for canvases only because a canvas body is not retained there, and
+  that column is rebuilt from the file.
 
 ## Link grammar
 

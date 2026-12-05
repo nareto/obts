@@ -310,7 +310,7 @@ impl VaultStore {
     /// Readable Markdown notes carrying `uid` in frontmatter.
     async fn sql_uid_note_targets(&self, auth: &AuthContext, uid: &str) -> Vec<NoteId> {
         let ids = match sqlx::query_scalar::<_, String>(
-            "SELECT id FROM notes WHERE frontmatter->>'uid'=$1 ORDER BY id COLLATE \"C\"",
+            "SELECT id FROM notes WHERE trim(frontmatter->>'uid')=$1 ORDER BY id COLLATE \"C\"",
         )
         .bind(uid)
         .fetch_all(&self.db().pool)

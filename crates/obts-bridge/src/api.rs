@@ -1154,6 +1154,11 @@ async fn get_vault_file_endpoint(
                     .to_string(),
             ));
         }
+        if resolved.selection.is_some() {
+            return Err(ApiError::BadRequest(
+                "an image is read whole; drop lines= or nodes= from the reference".to_string(),
+            ));
+        }
         let asset = state
             .service
             .get_vault_asset(&auth, &resolved)
@@ -2764,6 +2769,30 @@ mod reference_api_tests {
         assert!(body.get("content").is_none(), "{body}");
         assert_eq!(body["images"][0]["path"], "Attachments/Diagram.png");
         assert_eq!(body["images"][0]["mime_type"], "image/png");
+    }
+
+    #[tokio::test]
+    async fn image_reads_reject_a_selection() {
+        let fixture = fixture().await;
+        for suffix in ["&lines=1", "&nodes=n1"] {
+            let (status, _, body) = get(
+                &fixture.app,
+                &format!(
+                    "/api/v1/vault-files/{}",
+                    urlencoding::encode(&format!(
+                        "obsidian://obts?path=Attachments%2FDiagram.png{suffix}"
+                    ))
+                ),
+                &[],
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{suffix}");
+            let body: Value = serde_json::from_slice(&body).expect("json body");
+            assert!(
+                body["description"].as_str().unwrap().contains("read whole"),
+                "{body}"
+            );
+        }
     }
 
     #[tokio::test]

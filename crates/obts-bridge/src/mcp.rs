@@ -1037,6 +1037,13 @@ async fn execute_tool_call(
                                 .to_string(),
                     });
                 }
+                if resolved.selection.is_some() {
+                    return Err(McpError::InvalidArguments {
+                        tool: tool_name.to_string(),
+                        message: "an image is read whole; drop lines= or nodes= from the reference"
+                            .to_string(),
+                    });
+                }
                 let asset = state
                     .service
                     .get_vault_asset(auth, &resolved)
@@ -1293,6 +1300,10 @@ where
 #[serde(deny_unknown_fields)]
 struct GetVaultFileArguments {
     id: String,
+    /// Accepted here so the documented toggle survives argument validation; the
+    /// sanitizer reads it from the raw arguments when the response is finished.
+    #[serde(default, rename = "raw")]
+    _raw: bool,
     #[serde(default)]
     include_images: bool,
     #[serde(default)]
@@ -3049,6 +3060,202 @@ mod body_ownership_tests {
             !String::from_utf8(bytes.to_vec())
                 .unwrap()
                 .contains("_body_lease")
+        );
+    }
+}
+
+#[cfg(test)]
+mod vault_file_call_tests {
+    use std::collections::BTreeMap;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use serde_json::Value;
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+
+    use super::McpState;
+    use crate::authorization::AccessPolicy;
+    use crate::config::McpTokenConfig;
+    use crate::filesystem::FilesystemSource;
+    use crate::service::VaultBridgeService;
+    use crate::store::{RecoveredVaultFileState, VaultStore};
+
+    const EMBEDDED_DATA_URI_HEAD: &str = "data:image/png;base64,";
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            width,
+            height,
+            image::Rgba([7, 11, 13, 255]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        bytes
+    }
+
+    async fn state() -> McpState {
+        let store = VaultStore::new(10);
+        store
+            .set_authorization_config(BTreeMap::from([(
+                "admin".to_string(),
+                AccessPolicy::admin(),
+            )]))
+            .await;
+        let root = tempdir().unwrap();
+        let source = std::sync::Arc::new(FilesystemSource::new(root.path()).unwrap());
+        // A long base64 data URI is what the text sanitizer rewrites, so it
+        // proves whether `raw` reached the response builder.
+        let payload = "A".repeat(700);
+        let content = format!("# Note\n\n![inline]({EMBEDDED_DATA_URI_HEAD}{payload})\n\nBody\n");
+        let revision = source.create("Notes/Embedded.md", &content).await.unwrap();
+        store
+            .project_filesystem_file(RecoveredVaultFileState {
+                path: "Notes/Embedded.md".into(),
+                content: content.clone(),
+                file_type: crate::new_note::NewNoteFileType::Md,
+                couchdb_rev: revision,
+                created_at: Some(chrono::Utc::now()),
+                updated_at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+        // Keep the vault alive for the lifetime of the test process.
+        std::mem::forget(root);
+        // The token file name selects the configured token, so this needs no
+        // environment variable.
+        let token_dir = tempdir().unwrap();
+        let token_file = token_dir.path().join("admin");
+        std::fs::write(&token_file, "synthetic-token").unwrap();
+        std::mem::forget(token_dir);
+        McpState::new(
+            VaultBridgeService::new_with_filesystem(store, source, None),
+            None,
+            Some(token_file),
+            None,
+            BTreeMap::from([(
+                "admin".to_string(),
+                McpTokenConfig {
+                    context: "admin".to_string(),
+                },
+            )]),
+        )
+        .unwrap()
+    }
+
+    async fn call(state: McpState, arguments: &str) -> Value {
+        let app = super::app_router(state);
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"get_vault_file","arguments":{arguments}}}}}"#
+        );
+        let response = app
+            .oneshot(
+                Request::post("/mcp")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer synthetic-token")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn text_block(payload: &Value) -> &str {
+        payload["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no text block: {payload}"))
+    }
+
+    #[tokio::test]
+    async fn get_vault_file_accepts_the_raw_toggle_over_tools_call() {
+        let payload = call(state().await, r#"{"id":"Notes/Embedded.md","raw":true}"#).await;
+        assert_eq!(payload["result"]["isError"], false);
+        assert!(
+            text_block(&payload).contains(EMBEDDED_DATA_URI_HEAD),
+            "raw: true must return unsanitized content"
+        );
+        assert!(!text_block(&payload).contains("embedded image stripped"));
+
+        let payload = call(state().await, r#"{"id":"Notes/Embedded.md"}"#).await;
+        assert_eq!(payload["result"]["isError"], false);
+        assert!(
+            text_block(&payload).contains("embedded image stripped"),
+            "the default read still sanitizes embedded images"
+        );
+
+        let payload = call(
+            state().await,
+            r#"{"id":"Notes/Embedded.md","raw":true,"include_images":false}"#,
+        )
+        .await;
+        assert_eq!(payload["result"]["isError"], false);
+    }
+
+    #[tokio::test]
+    async fn get_vault_file_rejects_a_selection_on_an_image() {
+        let store = VaultStore::new(10);
+        store
+            .set_authorization_config(BTreeMap::from([(
+                "admin".to_string(),
+                AccessPolicy::admin(),
+            )]))
+            .await;
+        let root = tempdir().unwrap();
+        let source = std::sync::Arc::new(FilesystemSource::new(root.path()).unwrap());
+        let target = root.path().join("Attachments/Diagram.png");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, png_bytes(8, 8)).unwrap();
+        std::mem::forget(root);
+        let token_dir = tempdir().unwrap();
+        let token_file = token_dir.path().join("admin");
+        std::fs::write(&token_file, "synthetic-token").unwrap();
+        std::mem::forget(token_dir);
+        let state = McpState::new(
+            VaultBridgeService::new_with_filesystem(store, source, None),
+            None,
+            Some(token_file),
+            None,
+            BTreeMap::from([(
+                "admin".to_string(),
+                McpTokenConfig {
+                    context: "admin".to_string(),
+                },
+            )]),
+        )
+        .unwrap();
+        let payload = call(
+            state,
+            r#"{"id":"obsidian://obts?path=Attachments%2FDiagram.png&lines=1"}"#,
+        )
+        .await;
+        assert_eq!(payload["result"]["isError"], true);
+        assert!(
+            payload["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("read whole"),
+            "{payload}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_vault_file_rejects_an_unknown_argument_over_tools_call() {
+        let payload = call(state().await, r#"{"id":"Notes/Embedded.md","unknown":1}"#).await;
+        assert_eq!(payload["result"]["isError"], true);
+        assert!(
+            payload["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unknown field"),
+            "{payload}"
         );
     }
 }
