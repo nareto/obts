@@ -95,7 +95,7 @@ Per-file decisions are keep current, revert the whole file, line by line, and ed
 
 Revert is review-before-apply, with the same candidate discipline as conflict resolution: **Review result** is available once every file is decided, only a valid reviewed candidate enables **Apply revert**, and the apply submits exactly that candidate. Any change to a decision invalidates the reviewed candidate. A stale review makes refresh the primary action, and a live dashboard refresh never repaints an open revert draft. A revert that changes more than 200 files states the count prominently and requires an explicit confirmation naming the number of files; a long file list pages instead of freezing the page. Folder outcomes recorded with the commit are shown read-only, and a review whose folder record has been pruned says that the revert will change files only.
 
-Sensitive plugin content stays redacted in the review, with only keep current and revert offered for those paths, until the owner reveals it with recent authentication. The revert itself requires the authenticated session and CSRF token without password re-entry.
+Sensitive plugin content stays redacted in the review and in its reviewed result, with only keep current and revert offered for those paths, until the owner reveals it with recent authentication. A redacted path is presented as hidden rather than as binary, and its bytes, size and digest stay hidden too; revealing it is the only way to obtain its content, including from the preview that produces the reviewed result. The revert itself requires the authenticated session and CSRF token without password re-entry.
 
 ## Maintenance And Settings
 
