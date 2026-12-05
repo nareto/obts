@@ -46,6 +46,7 @@ export const pluginTests = [
   'tests/plugin-packaged-client.test.ts',
   'tests/plugin-root-ignore-scan.test.ts',
   'tests/plugin-uid-bulk.test.ts',
+  'tests/plugin-uid-reference.test.ts',
   'tests/plugin-root-ignore-apply.test.ts',
   'tests/managed-headless-ownership.test.ts',
   'tests/managed-headless-reporting.test.ts',

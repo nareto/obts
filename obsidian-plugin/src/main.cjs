@@ -17,12 +17,16 @@ const { blobSizeFromGit } = require("./blob-size-reader.cjs");
 const { createRootIgnorePolicy, MAX_ROOT_IGNORE_BYTES } = require("../../src/shared/rootIgnore.cjs");
 const { findUnportablePaths, isRestrictedNamePlatform, segmentHasReservedCharacters } = require("../../src/shared/namePortability.cjs");
 const {
+  buildObtsReference,
   canvasUid,
   fileUidMetadata,
   isUid,
   markdownUid,
   newUid,
+  parseObtsParams,
   planDuplicateUids,
+  readCanvasSelection,
+  selectionLines,
   uidAssignmentDecision,
   uidFileKind,
   withCanvasUid,
@@ -228,6 +232,8 @@ module.exports = class ObtsPlugin extends Plugin {
     this.pendingUidPaths = new Set();
     this.uidAssignmentTimer = null;
     this.uidDeferrals = new Map();
+    // uid -> path for obsidian://obts links resolved in this session.
+    this.uidIndex = new Map();
     this.pluginCompatibilityNoticeKey = null;
     this.pluginUpdateUrl = PLUGIN_UPDATE_URL;
     this.unloaded = false;
@@ -374,6 +380,30 @@ module.exports = class ObtsPlugin extends Plugin {
           await this.addMissingUids();
         }
       });
+
+      this.addCommand({
+        id: "obts-copy-reference",
+        name: "Copy obts reference",
+        callback: async () => {
+          await this.copyObtsReference();
+        }
+      });
+
+      // The same reference from the two menus a file is reached from: the text
+      // editor (with the selected lines) and the file explorer (file only).
+      this.registerEvent(this.app.workspace.on("editor-menu", (menu, editor, view) => {
+        menu.addItem((item) => item.setTitle("Copy obts reference").setIcon("links-coming-in").onClick(() => {
+          void this.copyObtsReference({ editor, view });
+        }));
+      }));
+      this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+        menu.addItem((item) => item.setTitle("Copy obts reference").setIcon("links-coming-in").onClick(() => {
+          void this.copyObtsReference({ file });
+        }));
+      }));
+      // obsidian://obts?uid=…&lines=… / &nodes=… / &path=… / &vault=…
+      // Obsidian ignores the return value; returning it lets tests await the work.
+      this.registerObsidianProtocolHandler("obts", (params) => this.handleObtsReference(params));
 
       this.addCommand({
         id: "obts-replace-local-with-server",
@@ -759,6 +789,220 @@ module.exports = class ObtsPlugin extends Plugin {
       this.setOperationProgress(`Adding uids ${index + 1}/${total}`, "local_snapshot");
     }
     return outcome;
+  }
+
+  /**
+   * obts#80: "Copy obts reference" builds the link that names this file, its
+   * selected lines or its selected canvas nodes, and puts it on the clipboard.
+   * A file without a uid gets one on the spot, because a path reference dies at
+   * the next rename.
+   */
+  async copyObtsReference(context = {}) {
+    const file = context.file || this.obtsReferenceFile(context);
+    if (!file || typeof file.path !== "string") {
+      new Notice("obts: open a note or a canvas first, so there is something to reference.");
+      return;
+    }
+    const kind = uidFileKind(file.path);
+    if (!kind) {
+      new Notice("obts: only notes and canvases have obts references.");
+      return;
+    }
+    let reference;
+    try {
+      reference = await this.obtsReferenceFor(file, kind, context);
+    } catch (error) {
+      new Notice(`obts: ${error instanceof Error ? error.message : "Could not read that file."}`, 10000);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(reference.link);
+    } catch {
+      new Notice(`obts: could not use the clipboard. The reference is ${reference.link}`, 15000);
+      return;
+    }
+    const selection = reference.lines ? ` (lines ${reference.lines.start}-${reference.lines.end})`
+      : reference.nodes && reference.nodes.length > 0 ? ` (${reference.nodes.length} node${reference.nodes.length === 1 ? "" : "s"})` : "";
+    new Notice(`obts: copied the reference to ${file.path}${selection}.`, 8000);
+  }
+
+  obtsReferenceFile(context) {
+    if (context.view && context.view.file) return context.view.file;
+    if (context.editor && context.editor.file) return context.editor.file;
+    const workspace = this.app && this.app.workspace;
+    const active = workspace && typeof workspace.getActiveFile === "function" ? workspace.getActiveFile() : null;
+    if (active) return active;
+    const leaf = workspace && workspace.activeLeaf;
+    return leaf && leaf.view && leaf.view.file ? leaf.view.file : null;
+  }
+
+  async obtsReferenceFor(file, kind, context) {
+    const content = await this.app.vault.read(file);
+    let uid = kind === "md" ? markdownUid(content) : canvasUid(content);
+    if (!isUid(uid)) {
+      const assigned = newUid();
+      uid = assigned;
+      await this.writeVaultFile(file, (data) => (
+        kind === "md" ? withMarkdownUid(data, assigned) : withCanvasUid(data, assigned)
+      ));
+      new Notice(`obts: added a uid to ${file.path}.`, 8000);
+    }
+    const lines = kind === "md" ? this.selectionLinesFor(context) : null;
+    const nodes = kind === "canvas" ? this.canvasSelectionFor(context.view || this.activeLeafView()) : null;
+    return {
+      uid,
+      lines,
+      nodes,
+      link: buildObtsReference({ uid, lines: lines || undefined, nodes: nodes && nodes.length > 0 ? nodes : undefined })
+    };
+  }
+
+  selectionLinesFor(context) {
+    const editor = context.editor || this.selectionEditor();
+    if (!editor || typeof editor.getCursor !== "function" || typeof editor.getSelection !== "function") return null;
+    if (!editor.getSelection()) return null;
+    return selectionLines(editor.getCursor("from"), editor.getCursor("to"));
+  }
+
+  selectionEditor() {
+    const view = this.activeLeafView();
+    const editor = view && view.editor;
+    return editor && typeof editor.getCursor === "function" ? editor : null;
+  }
+
+  activeLeafView() {
+    const workspace = this.app && this.app.workspace;
+    const leaf = workspace && workspace.activeLeaf;
+    return leaf && leaf.view ? leaf.view : null;
+  }
+
+  canvasSelectionFor(view) {
+    if (!view || typeof view.getViewType !== "function" || view.getViewType() !== "canvas") return null;
+    const nodes = readCanvasSelection(view);
+    if (nodes === null) {
+      // Obsidian exposes no canvas selection API; if the internal shape changes,
+      // copy the file reference and say so instead of quoting a wrong selection.
+      new Notice("obts: could not read the canvas selection, so the reference names the canvas only. Update the plugin.", 10000);
+      return null;
+    }
+    return nodes;
+  }
+
+  /** Opens the file a reference names, then its line range or canvas nodes. */
+  async handleObtsReference(params) {
+    let reference;
+    try {
+      reference = parseObtsParams(params || {});
+    } catch (error) {
+      new Notice(`obts: ${error instanceof Error ? error.message : "That obts reference is not valid."}`, 10000);
+      return;
+    }
+    const vaultName = this.app.vault.getName();
+    if (reference.vault && reference.vault !== vaultName) {
+      new Notice(`obts: that reference belongs to the vault "${reference.vault}", not "${vaultName}".`, 15000);
+      return;
+    }
+    const file = reference.uid ? await this.resolveUidTarget(reference.uid) : this.vaultFileByPath(reference.path);
+    if (!file) {
+      new Notice(reference.uid
+        ? `obts: no note or canvas in this vault has the uid ${reference.uid}.`
+        : `obts: no note or canvas is at ${reference.path} in this vault.`, 15000);
+      return;
+    }
+    const leaf = this.app.workspace.getLeaf(false);
+    await leaf.openFile(file);
+    if (reference.lines) await this.selectReferenceLines(leaf, reference.lines);
+    if (reference.nodes) await this.selectReferenceNodes(leaf, reference.nodes);
+  }
+
+  vaultFileByPath(filePath) {
+    if (typeof filePath !== "string" || !filePath) return null;
+    const vault = this.app.vault;
+    const direct = typeof vault.getAbstractFileByPath === "function" ? vault.getAbstractFileByPath(filePath) : null;
+    if (direct && !Array.isArray(direct.children)) return direct;
+    const cache = this.app.metadataCache;
+    if (cache && typeof cache.getFirstLinkpathDest === "function") {
+      const resolved = cache.getFirstLinkpathDest(filePath, "");
+      if (resolved) return resolved;
+    }
+    return null;
+  }
+
+  async resolveUidTarget(uid) {
+    const cached = this.uidIndex.get(uid);
+    const known = cached ? this.vaultFileByPath(cached) : null;
+    if (known) return known;
+    const matches = await this.findFilesByUid(uid);
+    if (matches.length === 0) return null;
+    if (matches.length > 1) new Notice(`obts: ${matches.length} files share that uid. Opening ${matches[0].path}.`, 10000);
+    this.uidIndex.set(uid, matches[0].path);
+    return matches[0];
+  }
+
+  async findFilesByUid(uid) {
+    const vault = this.app.vault;
+    const files = typeof vault.getFiles === "function" ? vault.getFiles() : [];
+    const cache = this.app.metadataCache;
+    const matches = [];
+    for (const file of files) {
+      if (!file || typeof file.path !== "string") continue;
+      const kind = uidFileKind(file.path);
+      if (!kind) continue;
+      if (kind === "md") {
+        const cached = typeof cache?.getFileCache === "function" ? cache.getFileCache(file)?.frontmatter?.uid : null;
+        if (typeof cached === "string" && cached.trim()) {
+          if (cached.trim() === uid) matches.push(file);
+          continue;
+        }
+        const content = await this.app.vault.read(file).catch(() => null);
+        if (content !== null && markdownUid(content) === uid) matches.push(file);
+        continue;
+      }
+      const content = await this.app.vault.read(file).catch(() => null);
+      if (content !== null && canvasUid(content) === uid) matches.push(file);
+    }
+    return matches.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
+  }
+
+  async selectReferenceLines(leaf, lines) {
+    const view = leaf && leaf.view;
+    const editor = view && view.editor;
+    if (!editor || typeof editor.setSelection !== "function") {
+      new Notice("obts: that reference selects lines, but the file is not open in an editor.", 15000);
+      return;
+    }
+    const lineCount = typeof editor.lineCount === "function" ? editor.lineCount() : null;
+    const lastLine = Number.isFinite(lineCount) && lineCount > 0 ? Math.min(lines.end, lineCount) - 1 : lines.end - 1;
+    const from = { line: Math.max(0, Math.min(lines.start - 1, lastLine)), ch: 0 };
+    const to = { line: Math.max(0, lastLine), ch: typeof editor.getLine === "function" ? (editor.getLine(Math.max(0, lastLine)) || "").length : 0 };
+    editor.setSelection(from, to);
+    if (typeof editor.scrollIntoView === "function") editor.scrollIntoView({ from, to }, true);
+    if (typeof view.focus === "function") view.focus();
+  }
+
+  async selectReferenceNodes(leaf, ids) {
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && !(leaf && leaf.view && leaf.view.canvas)) {
+      await new Promise((resolve) => window.setTimeout(resolve, 25));
+    }
+    const canvas = leaf && leaf.view && leaf.view.canvas;
+    if (!canvas || typeof canvas !== "object") {
+      new Notice("obts: that reference selects canvas nodes, but the canvas is not open.", 15000);
+      return;
+    }
+    const known = canvas.nodes instanceof Map ? [...canvas.nodes.keys()] : null;
+    const missing = known ? ids.filter((id) => !known.includes(id)) : [];
+    const found = known ? ids.filter((id) => known.includes(id)) : ids;
+    if (typeof canvas.selectOnly === "function") canvas.selectOnly(found);
+    else if (canvas.selection instanceof Set) {
+      canvas.selection.clear();
+      for (const id of found) canvas.selection.add(id);
+      if (typeof canvas.requestSave === "function") canvas.requestSave();
+    } else {
+      new Notice("obts: this Obsidian version does not let obts select canvas nodes.", 15000);
+      return;
+    }
+    if (missing.length > 0) new Notice(`obts: ${missing.length} of ${ids.length} selected nodes are not on this canvas.`, 15000);
   }
 
   retirePathMutationGate() {

@@ -68,6 +68,8 @@ export async function createObsidianVaultHarness(options: VaultHarnessOptions) {
   const timers = new Set<any>();
   const leaves: any[] = [];
   let markdownLeaves: any[] = [];
+  let activeFile: any = null;
+  let activeLeaf: any = null;
 
   const win: any = {
     open() {},
@@ -133,6 +135,18 @@ export async function createObsidianVaultHarness(options: VaultHarnessOptions) {
   }
 
   const fileFor = (path: string) => ({ path, name: path.split('/').at(-1) ?? path, basename: path.replace(/\.[^.]+$/u, ''), extension: path.split('.').at(-1) ?? '', stat: { mtime: Date.now(), ctime: Date.now(), size: 0 }, children: undefined });
+  let vaultFiles: any[] = [];
+  async function refreshFiles() {
+    const collected: any[] = [];
+    const walk = async (dir: string): Promise<void> => {
+      const listing = await adapter.list(dir);
+      for (const folder of listing.folders) await walk(folder);
+      for (const file of listing.files) collected.push(fileFor(file));
+    };
+    await walk('');
+    vaultFiles = collected.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
+  }
+  await refreshFiles();
 
   const vault: any = {
     adapter,
@@ -142,10 +156,13 @@ export async function createObsidianVaultHarness(options: VaultHarnessOptions) {
       vaultListeners.get(name)!.push(listener);
       return { name, unsubscribe: () => undefined };
     },
-    getAbstractFileByPath: (path: string) => fileFor(path),
+    getAbstractFileByPath: (path: string) => (vaultFiles.some((file) => file.path === path) ? fileFor(path) : null),
+    getFiles: () => vaultFiles,
+    getMarkdownFiles: () => vaultFiles.filter((file) => file.path.endsWith('.md')),
     async read(file: any) { return await adapter.read(file.path); },
     async modify(file: any, data: string) {
       await adapter.write(file.path, data);
+      await refreshFiles();
       emitVault('modify', fileFor(file.path));
     },
     async process(file: any, transform: (data: string) => string) {
@@ -164,7 +181,8 @@ export async function createObsidianVaultHarness(options: VaultHarnessOptions) {
     },
     onLayoutReady(callback: () => void) { layoutReadyCallbacks.push(callback); },
     getLeavesOfType(type: string) { return type === 'markdown' ? markdownLeaves : leaves; },
-    getActiveFile: () => null,
+    getActiveFile: () => activeFile,
+    get activeLeaf() { return activeLeaf; },
     getLeaf: (_newLeaf?: boolean) => {
       const leaf: any = {
         view: null,
@@ -220,6 +238,12 @@ export async function createObsidianVaultHarness(options: VaultHarnessOptions) {
     Headers,
     ArrayBuffer,
     Uint8Array,
+    // Obsidian's own canvas objects live in the same realm as the plugin, so the
+    // collection types it checks with instanceof must be this realm's types.
+    Set,
+    Map,
+    WeakMap,
+    WeakSet,
     setTimeout: win.setTimeout,
     clearTimeout: win.clearTimeout,
     setInterval: win.setInterval,
@@ -253,6 +277,28 @@ export async function createObsidianVaultHarness(options: VaultHarnessOptions) {
     emitVault,
     fileFor,
     setMarkdownLeaves(entries: any[]) { markdownLeaves = entries; leaves.length = 0; leaves.push(...entries); },
+    setActiveFile(file: any) { activeFile = file; },
+    refreshFiles,
+    setActiveLeaf(leaf: any) { activeLeaf = leaf; },
+    /** Fires a workspace menu event and returns the items the plugin added. */
+    fireMenu(name: 'editor-menu' | 'file-menu', ...args: any[]) {
+      const items: any[] = [];
+      const menu = {
+        addItem(configure: (item: any) => void) {
+          const item: any = {
+            title: '', icon: '',
+            setTitle(value: string) { item.title = value; return item; },
+            setIcon(value: string) { item.icon = value; return item; },
+            onClick(handler: () => void) { item.click = handler; return item; }
+          };
+          configure(item);
+          items.push(item);
+          return item;
+        }
+      };
+      for (const listener of workspaceListeners.get(name) || []) listener(menu, ...args);
+      return items;
+    },
     workspaceListeners,
     /** Runs the one layout-ready callback the plugin registered. */
     async layoutReady() {

@@ -1,66 +1,141 @@
-# OBTS References
+# OBTS references
 
-An OBTS reference names a note, a canvas, a line range or a set of canvas nodes with one string that
-works in Obsidian and in the OBTS Bridge. The normative behaviour lives in
-[`OBTS-BRG-REF-001`](../architecture/contracts/persistence.md); this page is the human-readable copy.
+An OBTS reference is one string that names a note, a canvas, a line range or a set of canvas nodes. It
+works as a clickable `obsidian://` link in Obsidian and is accepted by the OBTS Bridge wherever a tool
+takes a file id, alongside a vault path or a bare uid.
 
-## Uid
+The normative behaviour lives in [`OBTS-BRG-REF-001`](../architecture/contracts/persistence.md) for the
+reference and read semantics and in [`OBTS-BRG-IMG-001`](../architecture/contracts/persistence.md) for
+the images a reference can return. This page is the human-readable form of both, written so that the
+plugin, the bridge and agent code can be built against one description.
 
-Every note and canvas carries a stable `uid`: a 26-character uppercase ULID over the alphabet
-`0123456789ABCDEFGHJKMNPQRSTVWXYZ` (`^[0-9A-HJKMNP-TV-Z]{26}$`), for example
-`01JF8Z3T9K4Q7X2V6MB1NC5RTA`.
+## Uids
+
+A uid is a [ULID](https://github.com/ulid/spec): 26 characters of Crockford base32, uppercase, with a
+48-bit millisecond timestamp first and 80 random bits after it. It has no `I`, `L`, `O` or `U`:
+
+```
+^[0-9A-HJKMNP-TV-Z]{26}$
+```
+
+Example: `01JF8Z3T9K4Q7X2V6MB1NC5RTA`.
 
 | File | Where the uid lives | Notes |
 | --- | --- | --- |
-| Markdown `.md` | `uid` in YAML frontmatter | Read and written as ordinary frontmatter |
-| JSON Canvas `.canvas` | `metadata.frontmatter.uid` | Same place the canvas keeps its `tags` and `created_by` |
-| Bases `.base` | — | No frontmatter, so no uid |
+| Markdown note (`.md`) | YAML frontmatter key `uid` | Read and written as ordinary frontmatter |
+| JSON Canvas (`.canvas`) | `metadata.frontmatter.uid` | Same place the canvas keeps its `tags` and `created_by` |
+| Bases (`.base`) and every other file | none | No frontmatter, so no uid |
 
-- The Obsidian plugin assigns a uid to new notes and canvases, and one command adds uids to every note
-  and canvas that lacks one as a single history entry.
-- The Bridge assigns a uid to every Markdown or canvas file it creates unless the submitted content
-  already carries one, and reports the resulting uid in the create receipt.
-- Reads return the uid the file carries. The file's own frontmatter is authoritative; the SQL backend
-  keeps a derived `vault_files.uid` for canvases only because a canvas body is not retained there, and
-  that column is rebuilt from the file.
+A note or canvas gains its uid in one of four ways:
 
-## Link grammar
+- the Bridge assigns one when it creates the file, unless the submitted content already carries one
+  (a template may carry its own), and reports the resulting uid in the create receipt;
+- the plugin assigns one to a new note or canvas as soon as it appears in the vault, and never rewrites
+  a file it applied from the server;
+- the owner runs **Add missing uids to notes and canvases**, which covers files that predate the plugin,
+  including files in folders or under tags that an agent context cannot read, and lands as one commit;
+- **Copy obts reference** assigns one on the spot when the file it copies a reference for has none,
+  because a `path` reference dies at the next rename.
+
+Reads return the uid the file carries: every Markdown and vault-file read, and every row of a listing
+or graph read (`query_notes`, recents, Base rows, neighbors and backlinks), so a listed note can be
+named by its uid on the next call. The file's own frontmatter is authoritative; PostgreSQL keeps a
+derived `vault_files.uid` for non-Markdown files only because a canvas body is not retained there, and
+that column is rebuilt from the file.
+
+Uids are not enforced to be unique. A copied note keeps the uid of the original, and the owner resolves
+that at any time with the bulk command: the file with the earliest `created` frontmatter keeps the uid
+(falling back to modification time, then path order) and the others are re-assigned. Until then a
+reference to a shared uid is ambiguous, and the Bridge answers it with the readable candidate paths
+instead of picking one.
+
+## Grammar
 
 ```
-obsidian://obts?uid=<ulid>[&lines=<start>-<end>][&vault=<name>]
-obsidian://obts?path=<percent-encoded path>[&nodes=<id1>,<id2>][&vault=<name>]
+obsidian://obts?uid=<ULID>[&lines=<start>-<end>][&vault=<name>]
+obsidian://obts?path=<percent-encoded vault path>[&nodes=<id1>,<id2>][&vault=<name>]
 ```
 
 | Parameter | Required | Meaning |
 | --- | --- | --- |
 | `uid` | one of `uid`/`path` | The file's uid |
-| `path` | one of `uid`/`path` | Vault-relative path, for a file that has no uid yet |
-| `lines` | no | 1-based inclusive line range: `12` or `12-18` |
-| `nodes` | no | Comma-separated canvas node ids, at most 500 |
+| `path` | one of `uid`/`path` | Vault-relative path, for a file that has no uid yet and for tools that must not write to the vault |
+| `lines` | no | 1-based inclusive line range in a Markdown note: `18` or `12-18` |
+| `nodes` | no | Comma-separated canvas node ids, each `[A-Za-z0-9_-]{1,128}`, at most 500 |
 | `vault` | no | Vault name, when more than one vault is known |
 
 - Exactly one of `uid=` and `path=` is required; both together is an error.
-- `lines` and `nodes` are mutually exclusive: a selection is either a line range or a set of nodes.
-- Values are percent-encoded; `,` inside `nodes` may stay literal (`%2C` is accepted too).
-- Unknown, repeated or malformed parameters are rejected, not guessed.
-- A bare uid (26 characters, no `/` and no `.`) is accepted anywhere a file id is taken, alongside
-  paths.
-- Anything else that is not a link keeps its ordinary meaning: a vault-relative path, byte for byte.
+- `lines` and `nodes` are mutually exclusive: a reference carries at most one selection.
+- Percent-encoding applies to every value, `uid`, `path` and `vault` included. Each node id is encoded
+  separately and the ids are joined with `,`; a parser accepts `%2C` as the separator too, so a link
+  written by another tool still parses.
+- A `lines` range must start at 1 or above and must not end before it starts.
+- Unknown, repeated or malformed parameters are rejected rather than guessed, so a typo cannot silently
+  drop a selection.
+- A bare uid — 26 characters, no `/` and no `.` — is accepted anywhere a file id is taken. Anything
+  else that is not a link keeps its ordinary meaning: a vault-relative path, byte for byte.
+- A `path` is vault-relative and carries no leading slash. The Bridge tolerates one and strips it.
 
-## Line ranges
+Examples:
+
+```
+obsidian://obts?uid=01JF8Z3T9K4Q7X2V6MB1NC5RTA
+obsidian://obts?uid=01JF8Z3T9K4Q7X2V6MB1NC5RTA&lines=12-18
+obsidian://obts?uid=01JF8Z3T9K4Q7X2V6MB1NC5RTA&nodes=8f2a1c,b71e40
+obsidian://obts?path=Areas%2FProject%2Fbrief.md&lines=4
+obsidian://obts?uid=01JF8Z3T9K4Q7X2V6MB1NC5RTA&vault=Notes
+```
+
+### Line ranges
 
 Line numbers are **body** lines, 1-based and inclusive: Obsidian's editor hides frontmatter, so the
-plugin counts the lines the user sees. A range that extends past the end of the file is clamped to
-the last line rather than rejected, and the read reports `truncated: true`.
+plugin counts the lines the user sees. A range that runs past the end of the file is clamped to the
+last line rather than rejected, and a read reports `truncated: true`.
 
-## Reading a reference through the Bridge
+## Obsidian
 
-`get_vault_file` (MCP) and `GET /api/v1/vault-files/{id}` (REST) accept a path, a bare uid or a link.
+The `obsidian://obts` handler opens the file the reference names and then selects the line range or the
+canvas nodes.
 
+- A `vault` that is not the open vault is refused with a notice naming both vaults, instead of opening a
+  same-named file from another vault.
+- Node ids the canvas no longer carries are reported (`3 of 5 selected nodes are not on this canvas`)
+  instead of failing the whole reference, because a reference ages.
+- Only notes and canvases are opened, which is what a uid reference can point at; a `path` reference is
+  resolved literally, matching the Bridge, rather than through Obsidian's link resolution.
+
+**Copy obts reference** is a command, an editor context menu item (carrying the selected lines) and a
+file context menu item. It copies the `uid` form with `&lines=` or `&nodes=` for the current selection,
+and falls back to the `path` form — with a notice — when the note has an editor holding unsaved text,
+because assigning a uid there would be dropped by that editor's next save. The canvas selection is read
+from the internal `view.canvas.selection`, which Obsidian exposes no public API for; when that shape is
+unavailable the command degrades to a file reference plus a notice.
+
+The plugin omits `vault` from the links it builds, because Obsidian exposes no list of open vaults and a
+link built there cannot know whether it is ambiguous. The parameter is accepted and honoured by the
+handler and by the Bridge, which is what other producers (an agent, for example) use it for.
+
+## Bridge reads
+
+`get_vault_file` (MCP) and `GET /api/v1/vault-files/{id}` (REST) accept a path, a bare uid or a link;
+so do `get_neighbors`, `edit_vault_file`, the `obts-bridge://files/{id}` resource, and the REST note,
+notes/get, neighbor, backlink, vault-file, context-seed and create-template surfaces.
+
+- A reference is resolved before the existing admission, policy and write code and changes none of it: a
+  uid resolves to the single file the caller's context may read, so a file in a denied folder or with a
+  denied tag is refused exactly as it is by path. No readable target is a `404` for a read and the
+  ordinary policy denial for a write. Several readable targets are a `409` that lists only the readable
+  candidate paths, so a duplicate uid can neither silently select a file nor disclose an unreadable one.
+- A `vault` value the Bridge cannot confirm as its own is refused rather than resolved against the wrong
+  vault.
 - Without a selection the response is the file: `id`, `path`, `uid`, `revision`, `content`,
   `content_sha256`, `file_type`, timestamps and `size_bytes`.
-- With `lines` or `nodes` the response adds a `selection` block and omits `content`, unless the caller
-  passes `include_content` (`?include_content=true` on REST). `revision` stays the whole-file revision.
+- With `lines` or `nodes` the response adds a `selection` block and **omits** `content`, unless the
+  caller passes `include_content` (`?include_content=true` on REST). `revision` and `content_sha256`
+  stay whole-file: a partial body beside a whole-file revision would invite a destructive whole-file
+  replace.
+- A write tool refuses a reference that carries a selection, and a line selection on a canvas, a node
+  selection on a note, or any selection on a surface that takes or writes the whole file is a `400`.
 
 `selection` for a line range:
 
@@ -75,28 +150,63 @@ the last line rather than rejected, and the read reports `truncated: true`.
  "edges": [], "missing_nodes": ["n9"]}
 ```
 
-`edges` holds the edges whose two endpoints are both selected; node ids the canvas no longer carries
-are reported in `missing_nodes` instead of failing the read, because references age.
-
-## Error cases
-
-| Situation | MCP | REST |
-| --- | --- | --- |
-| Malformed link, both `uid` and `path`, both `lines` and `nodes`, unknown parameter | `isError` | `400` |
-| `lines` on a canvas, `nodes` on a note | `isError` | `400` |
-| A selection on a surface that reads or writes the whole file | `isError` | `400` |
-| No readable file carries the uid | not found | `404` |
-| Several readable files carry the uid | ambiguity listing the readable candidates | `409` |
-| The reference belongs to another vault | rejected | `400` |
-
-Policy applies exactly as it does to a path: a reference to a file in a denied folder, or to a note
-carrying a denied tag, is refused like any other access to it, and an ambiguity never lists a file the
-caller cannot read.
+`edges` holds the edges whose two endpoints are both selected; node ids the canvas no longer carries are
+reported in `missing_nodes` instead of failing the read, because references age.
 
 ## Images
 
-An image attachment (`png`, `jpg`, `jpeg`, `gif`, `webp`) can be named by the same reference. Reading
-it returns the bytes and their MIME type on REST, and an MCP `image` content block after the metadata
-text block. `include_images` on a note or canvas read also returns the images the file displays, in
-document order and capped by configuration. An image is unreadable when a note or canvas the caller's
-context cannot read embeds or links it. See [`OBTS-BRG-IMG-001`](../architecture/contracts/persistence.md).
+An image attachment (`png`, `jpg`, `jpeg`, `gif`, `webp`; `svg` is not an image type here) can be named
+by the same reference. Reading it returns the bytes and their MIME type on REST, with an `ETag` and a
+conditional `304`, and an MCP `image` content block after the metadata text block — never base64 inside
+`structuredContent`. `include_images` on a note or canvas read also returns the images the file displays,
+in document order: canvas image file nodes, and `![[image.png]]`, `![](image.png)` and image wikilinks
+in a note, resolved the way Obsidian resolves them. `nodes=` scopes both the selection and the images to
+the selected nodes.
+
+Images are never projected, indexed or written through the Bridge, and are hashed per read in their own
+revision domain, so an image revision can never be accepted as a text revision. Their policy is path
+policy — no frontmatter, no tags — plus one derived check: an image embedded or linked by a note or
+canvas the caller's context cannot read is unreadable even when its own path is allowed. That check
+reads a rebuildable attachment index and fails closed, and its denial is the ordinary non-disclosing
+`404`. The per-call count, the downscaled long side, the per-image byte budget and the maximum decoded
+source size are configuration (`images:`); a hit cap is reported as `images_truncated` and
+`images_omitted`, a resize as `downscaled`, a budget that survives the resize attempts as
+`byte_cap_exceeded`, and an animated GIF's first frame as `animated_truncated`.
+
+## Error cases
+
+The plugin names each of these to the user; the Bridge answers with its own status and message.
+
+| Situation | Plugin | Bridge |
+| --- | --- | --- |
+| Not an `obsidian://obts` link, or another host | `not_obts_reference` | `400` |
+| Neither `uid` nor `path` | `missing_target` | `400` |
+| Both `uid` and `path` | `ambiguous_target` | `400` |
+| A `uid` that is not a ULID | `invalid_uid` | `400` |
+| `lines` that is not a number or `start-end`, starts below 1, or ends before it starts | `invalid_lines` | `400` |
+| `lines` and `nodes` together | `conflicting_selection` | `400` |
+| A node id outside `[A-Za-z0-9_-]{1,128}`, or more than 500 of them | `invalid_nodes` | `400` |
+| A parameter the grammar does not define | `unknown_parameter` | `400` |
+| The same parameter twice | `duplicate_parameter` | `400` |
+| An empty `vault` | `invalid_vault` | `400` |
+| A percent-encoded value that does not decode | `invalid_encoding` | `400` |
+| A selection on a surface that reads or writes the whole file | — | `400` |
+| No readable file carries the uid | not found | `404` |
+| Several readable files carry the uid | ambiguity listing the readable candidates | `409` |
+| A `vault` that is not the reader's vault | refused, naming both vaults | `400` |
+| A line range past the end of the note | clamped | clamped, `truncated: true` |
+| Canvas node ids the canvas no longer has | reported to the user | `missing_nodes` |
+
+An ambiguity never lists a file the caller cannot read, and a denial is never distinguishable from a
+missing file.
+
+## Where the two implementations differ
+
+Both sides implement this grammar; three cosmetic differences remain and are not contract:
+
+- the Bridge de-duplicates repeated node ids in `nodes=`, the plugin keeps the repeats (they select the
+  same nodes);
+- the Bridge strips a leading `/` from `path=` and the plugin resolves the path literally, so the
+  documented no-leading-slash form is the one that works in both;
+- an empty `vault=` is refused by the Bridge with its generic missing-target message and by the plugin
+  as `invalid_vault`; both refuse it.

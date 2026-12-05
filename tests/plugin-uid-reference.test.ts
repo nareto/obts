@@ -1,0 +1,187 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { createObsidianVaultHarness, waitUntil, type VaultHarness } from './helpers/obsidianVaultHarness.js';
+
+// obts#80: "Copy obts reference" turns what is open into one link, and the
+// obsidian://obts handler turns that link back into the same file, line range or
+// canvas selection. Both run against the built plugin artifact and a real vault.
+
+const UID = '01JF8Z3T9K4Q7X2V6MB1NC5RTA';
+const CANVAS_UID = '01JF8Z3T9K4Q7X2V6MB1NC5RTB';
+
+const roots: string[] = [];
+const harnesses: VaultHarness[] = [];
+
+afterEach(async () => {
+  for (const harness of harnesses.splice(0)) await harness.dispose();
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })));
+});
+
+const NOTE = '---\ntitle: Call notes\n---\nline one\nline two\nline three\nline four\n';
+
+async function fixture(options: { leafViewFor?: (path: string) => any } = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'obts-plugin-uid-reference-'));
+  roots.push(root);
+  await mkdir(join(root, 'Notes'), { recursive: true });
+  await mkdir(join(root, 'Boards'), { recursive: true });
+  await writeFile(join(root, 'Notes', 'Plan.md'), NOTE);
+  await writeFile(join(root, 'Notes', 'Addressed.md'), `---\nuid: ${UID}\n---\nbody\n`);
+  await writeFile(join(root, 'Boards', 'Board.canvas'), JSON.stringify({
+    nodes: [{ id: 'a1', type: 'text', text: 'A', x: 0, y: 0, width: 200, height: 60 }],
+    edges: [],
+    metadata: { version: '1.0-1.0', frontmatter: { uid: CANVAS_UID } }
+  }));
+  // The plugin is not paired here: these commands never talk to a server.
+  const harness = await createObsidianVaultHarness({ root, serverUrl: 'http://127.0.0.1:1', vaultName: 'Reference vault', ...options });
+  harnesses.push(harness);
+  await harness.layoutReady();
+  return { root, harness, plugin: harness.plugin as any };
+}
+
+const lineEditor = (value: string, selection: { from: { line: number; ch: number }; to: { line: number; ch: number } } | null) => {
+  const calls: Array<{ from: any; to: any }> = [];
+  const editor: any = {
+    getValue: () => value,
+    getSelection: () => (selection ? 'selected text' : ''),
+    getCursor: (which: string) => (which === 'from' ? selection!.from : selection!.to),
+    lineCount: () => value.split('\n').length,
+    getLine: (line: number) => value.split('\n')[line] ?? '',
+    setSelection: (from: any, to: any) => { calls.push({ from, to }); },
+    scrollIntoView: () => undefined
+  };
+  return { editor, calls };
+};
+
+describe('copy obts reference', () => {
+  it('assigns a uid to a note that has none and copies the uid link', async () => {
+    const { root, harness } = await fixture();
+    harness.setActiveFile({ path: 'Notes/Plan.md' });
+    await harness.runCommand('obts-copy-reference');
+    expect(harness.clips).toHaveLength(1);
+    const link = harness.clips[0]!;
+    expect(link).toMatch(/^obsidian:\/\/obts\?uid=[0-9A-HJKMNP-TV-Z]{26}$/u);
+    expect(harness.notices).toContain('obts: added a uid to Notes/Plan.md.');
+    const content = await readFile(join(root, 'Notes', 'Plan.md'), 'utf8');
+    expect(content).toContain(`uid: ${link.split('uid=')[1]}`);
+    expect(content.endsWith('line four\n')).toBe(true);
+  });
+
+  it('adds the selected lines from the editor menu', async () => {
+    const { harness } = await fixture();
+    const { editor } = lineEditor(NOTE, { from: { line: 3, ch: 0 }, to: { line: 5, ch: 4 } });
+    const [item] = harness.fireMenu('editor-menu', editor, { file: { path: 'Notes/Addressed.md' } });
+    expect(item.title).toBe('Copy obts reference');
+    item.click();
+    await waitUntil(() => harness.clips.length === 1);
+    expect(harness.clips[0]).toBe(`obsidian://obts?uid=${UID}&lines=4-6`);
+  });
+
+  it('adds the selected canvas nodes from the internal canvas selection', async () => {
+    const { harness } = await fixture();
+    const view = {
+      getViewType: () => 'canvas',
+      file: { path: 'Boards/Board.canvas' },
+      canvas: { selection: new Set(['a1', 'b2']), nodes: new Map(), edges: new Map() }
+    };
+    harness.setActiveLeaf({ view });
+    await harness.runCommand('obts-copy-reference');
+    expect(harness.clips[0]).toBe(`obsidian://obts?uid=${CANVAS_UID}&nodes=a1,b2`);
+  });
+
+  it('names the canvas only when the internal selection shape is not recognised', async () => {
+    const { harness } = await fixture();
+    harness.setActiveLeaf({ view: { getViewType: () => 'canvas', file: { path: 'Boards/Board.canvas' }, canvas: { selection: ['a1'] } } });
+    await harness.runCommand('obts-copy-reference');
+    expect(harness.clips[0]).toBe(`obsidian://obts?uid=${CANVAS_UID}`);
+    expect(harness.notices.some((notice) => notice.includes('could not read the canvas selection'))).toBe(true);
+  });
+
+  it('references the file from the file menu, without a selection', async () => {
+    const { harness } = await fixture();
+    const [item] = harness.fireMenu('file-menu', { path: 'Notes/Addressed.md' });
+    item.click();
+    await waitUntil(() => harness.clips.length === 1);
+    expect(harness.clips[0]).toBe(`obsidian://obts?uid=${UID}`);
+  });
+});
+
+describe('obsidian://obts handler', () => {
+  it('opens the note a uid names and selects its lines', async () => {
+    const calls: Array<{ from: any; to: any }> = [];
+    const editor: any = {
+      lineCount: () => 6,
+      getLine: () => 'line four',
+      setSelection: (from: any, to: any) => calls.push({ from, to }),
+      scrollIntoView: () => undefined
+    };
+    const { harness } = await fixture({
+      leafViewFor: (path) => ({ getViewType: () => 'markdown', file: { path }, editor, focus: () => undefined })
+    });
+    const handler = harness.protocolHandlers.get('obts')!;
+    await handler({ uid: UID, lines: '4-6' });
+    expect(harness.openedFiles).toEqual(['Notes/Addressed.md']);
+    // 1-based inclusive lines become a 0-based editor selection.
+    expect(calls).toEqual([{ from: { line: 3, ch: 0 }, to: { line: 5, ch: 'line four'.length } }]);
+  });
+
+  it('clamps a line range that runs past the end of the note', async () => {
+    const calls: Array<{ from: any; to: any }> = [];
+    const editor: any = { lineCount: () => 3, getLine: () => 'body', setSelection: (from: any, to: any) => calls.push({ from, to }) };
+    const { harness } = await fixture({ leafViewFor: (path) => ({ getViewType: () => 'markdown', file: { path }, editor }) });
+    await harness.protocolHandlers.get('obts')!({ uid: UID, lines: '2-99' });
+    expect(calls).toEqual([{ from: { line: 1, ch: 0 }, to: { line: 2, ch: 4 } }]);
+  });
+
+  it('opens the canvas a uid names and selects its nodes', async () => {
+    const selected: string[][] = [];
+    const canvas = {
+      nodes: new Map([['a1', {}], ['b2', {}]]),
+      selectOnly: (ids: string[]) => selected.push(ids)
+    };
+    const { harness } = await fixture({
+      leafViewFor: (path) => ({ getViewType: () => 'canvas', file: { path }, canvas })
+    });
+    await harness.protocolHandlers.get('obts')!({ uid: CANVAS_UID, nodes: 'a1,b2' });
+    expect(harness.openedFiles).toEqual(['Boards/Board.canvas']);
+    expect(selected).toEqual([['a1', 'b2']]);
+  });
+
+  it('reports the nodes a reference names that the canvas no longer has', async () => {
+    const canvas = { nodes: new Map([['a1', {}]]), selection: new Set<string>(), requestSave: () => undefined };
+    const { harness } = await fixture({ leafViewFor: (path) => ({ getViewType: () => 'canvas', file: { path }, canvas }) });
+    await harness.protocolHandlers.get('obts')!({ uid: CANVAS_UID, nodes: 'a1,gone' });
+    expect([...canvas.selection]).toEqual(['a1']);
+    expect(harness.notices).toContain('obts: 1 of 2 selected nodes are not on this canvas.');
+  });
+
+  it('opens a path reference for a file that has no uid yet', async () => {
+    const { harness } = await fixture();
+    await harness.protocolHandlers.get('obts')!({ path: 'Notes/Plan.md' });
+    expect(harness.openedFiles).toEqual(['Notes/Plan.md']);
+  });
+
+  it('refuses a uid that this vault does not have', async () => {
+    const { harness } = await fixture();
+    await harness.protocolHandlers.get('obts')!({ uid: '01JF8Z3T9K4Q7X2V6MB1NC5RTZ' });
+    expect(harness.openedFiles).toEqual([]);
+    expect(harness.notices.at(-1)).toBe('obts: no note or canvas in this vault has the uid 01JF8Z3T9K4Q7X2V6MB1NC5RTZ.');
+  });
+
+  it('refuses a reference that belongs to another vault', async () => {
+    const { harness } = await fixture();
+    await harness.protocolHandlers.get('obts')!({ uid: UID, vault: 'Someone else' });
+    expect(harness.openedFiles).toEqual([]);
+    expect(harness.notices.at(-1)).toBe('obts: that reference belongs to the vault "Someone else", not "Reference vault".');
+  });
+
+  it('refuses a link the grammar does not allow', async () => {
+    const { harness } = await fixture();
+    await harness.protocolHandlers.get('obts')!({ uid: UID, path: 'Notes/Addressed.md' });
+    expect(harness.openedFiles).toEqual([]);
+    expect(harness.notices.at(-1)).toContain('not both');
+  });
+});

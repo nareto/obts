@@ -56,6 +56,29 @@ Commands:
 - `Verify local vault contents`
 - `Replace local with server state`
 - `Rebuild from server main`
+- `Add missing uids to notes and canvases`
+- `Copy obts reference`
+
+### UIDs and OBTS references
+
+Every note and canvas carries a uid: frontmatter `uid` for a note,
+`metadata.frontmatter.uid` for a canvas. The plugin assigns one to a note or
+canvas as it appears in the vault and never rewrites the bytes of a file it
+applied from the server. **Add missing uids to notes and canvases** covers
+files that predate the plugin, including notes in folders or under tags that an
+agent context cannot read, because it runs in the owner's plugin. It writes
+every candidate in one pass and syncs once afterwards, so the whole run lands as
+a single commit in history; a local proposal that is still waiting to sync
+blocks it, because its writes would land in a second commit.
+
+**Copy obts reference** puts `obsidian://obts?uid=…` on the clipboard, with
+`&lines=<start>-<end>` for the selected lines of a note and `&nodes=<id>,<id>`
+for the selected nodes of a canvas. It is available from the command palette,
+the editor context menu and the file menu, and it assigns a uid on the spot
+when the file has none. Clicking such a link opens the file and selects the
+lines or nodes; a node the canvas no longer has is reported instead of failing
+the reference. The grammar, the uid format and every error case are described in
+[`docs/obts-references.md`](../docs/obts-references.md).
 
 Troubleshooting diagnostics are optional and off by default. The **Share sanitized troubleshooting diagnostics** toggle sends failures, stalled startup checkpoints, and stale-block reconciliation snapshots only to the configured backend using fixed sanitized schemas. Reports can include plugin/platform versions, fixed error codes, coarse queue/journal/lease states, and cursor relationships without cursor values; they exclude note content, vault and file names, paths, credentials, commit IDs, Git objects, packfiles, stacks, and raw logs. Changing the backend URL or expanding the diagnostic schema turns sharing off until consent is renewed. Use **Send troubleshooting snapshot now** to report the current classifications without starting or interrupting sync.
 
