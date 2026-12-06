@@ -2082,11 +2082,9 @@ impl VaultBridgeService {
                 };
                 let write = match existing {
                     Some(file) => {
-                        if let Some(expected) = expected_revision.as_deref()
-                            && whole_file_revision_bytes(&file.bytes) != expected
-                        {
-                            return Err(ServiceError::Write(WriteError::RevisionMismatch));
-                        }
+                        // An unreadable file is not editable, and it is answered
+                        // as missing so a write cannot probe paths the context
+                        // may not read.
                         if !self
                             .store
                             .opaque_file_readable(auth, &path, file.created_at, file.updated_at)
@@ -2104,6 +2102,17 @@ impl VaultBridgeService {
                             )
                             .await
                             .map_err(ServiceError::Write)?;
+                        // Replacing an existing file is the same compare-and-swap
+                        // as every other existing-file mutation, so it needs the
+                        // revision the caller read. A create needs none.
+                        let expected = expected_revision
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .ok_or(ServiceError::Write(WriteError::PreconditionRequired))?;
+                        if whole_file_revision_bytes(&file.bytes) != expected {
+                            return Err(ServiceError::Write(WriteError::RevisionMismatch));
+                        }
                         if file.bytes == bytes {
                             // Identical bytes are not a change: nothing is
                             // written and the batch can stay a no-op.
@@ -7996,5 +8005,243 @@ mod opaque_file_tests {
             panic!("expected a batch failure, got {error}");
         };
         assert!(failures[0].reason.contains("does not exist"));
+    }
+
+    /// Naming extensions keeps an agent right on those files even when the rule
+    /// also says `default: true`: the extension condition is what stops the same
+    /// rule from writing a plugin bundle.
+    #[tokio::test]
+    async fn default_and_extensions_still_keep_create_and_edit_on_those_files() {
+        let narrowed = || {
+            vec![AccessRule::allow(AccessMatcher {
+                default: Some(true),
+                extensions: vec!["md".to_string(), "base".to_string(), "canvas".to_string()],
+                ..AccessMatcher::default()
+            })]
+        };
+        let policy = AccessPolicy {
+            read: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            create: narrowed(),
+            edit: narrowed(),
+            ..AccessPolicy::default()
+        };
+        let fixture = fixture(policy).await;
+        plugin_dir(&fixture);
+        let now = chrono::Utc::now();
+        let allowed = ["Notes/Note.md", "Board.canvas"];
+        let refused = [
+            "Notes/data.json",
+            ".obsidian/plugins/wingman/main.js",
+            "plugin.json",
+        ];
+        for path in allowed {
+            assert!(
+                fixture
+                    .store
+                    .authorize_opaque_create(&fixture.auth, path, now)
+                    .await
+                    .is_ok(),
+                "create {path}"
+            );
+            assert!(
+                fixture
+                    .store
+                    .authorize_opaque_edit(&fixture.auth, path, None, now, now)
+                    .await
+                    .is_ok(),
+                "edit {path}"
+            );
+        }
+        for path in refused {
+            assert!(
+                fixture
+                    .store
+                    .authorize_opaque_create(&fixture.auth, path, now)
+                    .await
+                    .is_err(),
+                "create {path}"
+            );
+            assert!(
+                fixture
+                    .store
+                    .authorize_opaque_edit(&fixture.auth, path, None, now, now)
+                    .await
+                    .is_err(),
+                "edit {path}"
+            );
+        }
+
+        // The same rule decides the real create path, so a plugin bundle is
+        // refused before anything reaches the disk.
+        let error = fixture
+            .service
+            .create_vault_file(
+                &fixture.auth,
+                write_request(".obsidian/plugins/wingman/main.js", "x"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ServiceError::Write(crate::new_note::WriteError::PolicyDenied { .. })
+        ));
+        assert!(
+            !fixture
+                .root
+                .path()
+                .join(".obsidian/plugins/wingman/main.js")
+                .exists()
+        );
+    }
+
+    /// An agent read rule that names the note kinds and the image kinds keeps
+    /// today's reach: notes and image attachments stay readable, and a file
+    /// whose extension the rule does not name is not.
+    #[tokio::test]
+    async fn a_read_right_with_extensions_keeps_notes_and_images_readable() {
+        let policy = AccessPolicy {
+            read: vec![AccessRule::allow(AccessMatcher {
+                default: Some(true),
+                extensions: ["md", "base", "canvas", "png", "jpg", "jpeg", "gif", "webp"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                ..AccessMatcher::default()
+            })],
+            create: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            edit: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            ..AccessPolicy::default()
+        };
+        let fixture = fixture(policy).await;
+        fixture
+            .service
+            .create_vault_file(&fixture.auth, write_request("Notes/Note.md", "# Note\n"))
+            .await
+            .unwrap();
+        let note = fixture
+            .service
+            .get_vault_file(&fixture.auth, &crate::model::NoteId::new("Notes/Note.md"))
+            .await
+            .unwrap();
+        assert_eq!(note.file_type, NewNoteFileType::Md);
+
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([1, 2, 3, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+        std::fs::create_dir_all(fixture.root.path().join("Attachments")).unwrap();
+        std::fs::write(fixture.root.path().join("Attachments/Diagram.png"), &png).unwrap();
+        let asset = fixture
+            .service
+            .get_vault_asset(
+                &fixture.auth,
+                &ResolvedFileReference {
+                    id: crate::model::NoteId::new("Attachments/Diagram.png"),
+                    selection: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(asset.mime_type, "image/png");
+
+        // The same read right does not reach an extension it does not name.
+        fixture
+            .service
+            .create_vault_file(&fixture.auth, write_request("Notes/data.json", "{}\n"))
+            .await
+            .unwrap();
+        let error = fixture
+            .service
+            .get_vault_file(&fixture.auth, &crate::model::NoteId::new("Notes/data.json"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ServiceError::NotFound));
+    }
+
+    /// Replacing an existing file in a batch is the same compare-and-swap as
+    /// every other existing-file mutation, so it needs the revision the caller
+    /// read; a create needs none.
+    #[tokio::test]
+    async fn a_batch_replace_requires_the_expected_revision() {
+        let fixture = fixture(full_policy()).await;
+        std::fs::create_dir_all(fixture.root.path().join(".obsidian/plugins/wingman")).unwrap();
+        let path = ".obsidian/plugins/wingman/main.js";
+        let created = fixture
+            .service
+            .create_vault_file(&fixture.auth, write_request(path, "old\n"))
+            .await
+            .unwrap();
+
+        let missing = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                ApplyVaultChangesRequest {
+                    dry_run: false,
+                    items: vec![VaultChangeItem::WriteFile {
+                        path: path.to_string(),
+                        content: "new\n".to_string(),
+                        content_encoding: ContentEncoding::Text,
+                        expected_revision: None,
+                    }],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            missing,
+            ServiceError::Write(crate::new_note::WriteError::PreconditionRequired)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join(path)).unwrap(),
+            "old\n"
+        );
+
+        let replaced = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                ApplyVaultChangesRequest {
+                    dry_run: false,
+                    items: vec![VaultChangeItem::WriteFile {
+                        path: path.to_string(),
+                        content: "new\n".to_string(),
+                        content_encoding: ContentEncoding::Text,
+                        expected_revision: Some(created.revision),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(replaced.summary.written_files, vec![path.to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join(path)).unwrap(),
+            "new\n"
+        );
+    }
+
+    /// An upper-case extension is the managed file it is parsed as, so it is
+    /// created, projected and read back like its lower-case spelling.
+    #[tokio::test]
+    async fn an_upper_case_extension_is_the_managed_file_it_names() {
+        let fixture = fixture(full_policy()).await;
+        let created = fixture
+            .service
+            .create_vault_file(&fixture.auth, write_request("Notes/Upper.MD", "# Upper\n"))
+            .await
+            .unwrap();
+        assert_eq!(created.file_type, NewNoteFileType::Md);
+        assert!(created.indexed_as_note);
+        let read = fixture
+            .service
+            .get_vault_file(&fixture.auth, &crate::model::NoteId::new("Notes/Upper.MD"))
+            .await
+            .unwrap();
+        assert_eq!(read.file_type, NewNoteFileType::Md);
+        assert!(read.content.contains("# Upper"));
     }
 }

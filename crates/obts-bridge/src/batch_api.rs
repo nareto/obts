@@ -29,6 +29,8 @@ pub enum VaultChangeItem {
     },
     /// Create-or-replace one whole file at an exact path. Only a file the bridge
     /// does not parse (not `md`, `base` or `canvas`) may be written this way.
+    /// A replace carries the revision it replaces, like every other
+    /// existing-file mutation; a create needs none.
     WriteFile {
         path: String,
         content: String,

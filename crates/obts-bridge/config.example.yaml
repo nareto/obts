@@ -121,7 +121,9 @@ contexts:
           default: true
           # Agents keep the reach they had: notes, Bases and canvases. Without
           # this condition the same rule would also allow writing any other
-          # file type, plugin bundles included.
+          # file type, plugin bundles included. An extension condition narrows
+          # the rule even next to `default: true`, so this pair means every
+          # path whose extension is one of these three.
           extensions: [md, base, canvas]
         add_tags: ["ai-created"]
         set_owner: true

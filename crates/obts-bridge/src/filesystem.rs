@@ -2453,9 +2453,9 @@ fn projectable_attestation(path: &str, content: &[u8]) -> Option<AttestedFile> {
 }
 
 fn is_supported_path(path: &str) -> bool {
-    NewNoteFileType::ALL
-        .into_iter()
-        .any(|file_type| path.ends_with(&format!(".{}", file_type.extension())))
+    // The same case-insensitive extension matching that decides the file type,
+    // so an upper-case `.MD` is the Markdown file it is parsed and reported as.
+    NewNoteFileType::from_path(path).is_some()
 }
 
 fn is_asset_path(path: &str) -> bool {
@@ -2699,6 +2699,16 @@ mod tests {
         assert_eq!(
             source.ensure_supported_path("Notes/Note.md").unwrap(),
             "Notes/Note.md"
+        );
+        // Extension matching is case-insensitive, the same way the file type of
+        // a path is decided, so an upper-case spelling is the same file kind.
+        assert_eq!(
+            source.ensure_supported_path("Notes/Note.MD").unwrap(),
+            "Notes/Note.MD"
+        );
+        assert_eq!(
+            source.ensure_supported_path("Board.Canvas").unwrap(),
+            "Board.Canvas"
         );
         assert!(matches!(
             source.ensure_supported_path("/absolute/Note.md"),

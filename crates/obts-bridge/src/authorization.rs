@@ -233,6 +233,13 @@ impl AccessMatcher {
         principal: &str,
         now: DateTime<Utc>,
     ) -> bool {
+        // The extension condition narrows the rule before anything else: naming
+        // extensions always keeps a rule to those files, so `default: true`
+        // together with `extensions` means every path that carries one of them.
+        if !self.matches_target_extension(target) {
+            return false;
+        }
+
         if self.default.unwrap_or(false) {
             return true;
         }
@@ -244,6 +251,15 @@ impl AccessMatcher {
         }
 
         self.matches_path_target(target, principal, now)
+    }
+
+    /// Whether the rule's extension condition admits `target`. A folder target
+    /// carries no extension, so a rule that names extensions never matches one.
+    fn matches_target_extension(&self, target: PolicyTarget<'_>) -> bool {
+        match target {
+            PolicyTarget::File(note) => self.matches_extension(&note.path),
+            PolicyTarget::Folder { .. } => self.extensions.is_empty(),
+        }
     }
 
     /// Matches a tag-only write of `tag` on `note`: the note and path conditions
@@ -806,6 +822,28 @@ mod tests {
         // matches a folder target.
         assert!(!markdown_only.matches_target(folder("Notes"), "agent", Utc::now()));
         assert!(!markdown_only.matches_target(folder("Areas.md"), "agent", Utc::now()));
+    }
+
+    #[test]
+    fn extensions_narrow_a_default_true_rule() {
+        // `default: true` says "everything this rule is asked about"; naming
+        // extensions still keeps it to those files, so the pair means every
+        // path that carries one of the named extensions.
+        let matcher = AccessMatcher {
+            default: Some(true),
+            extensions: vec!["md".to_string(), "canvas".to_string()],
+            ..AccessMatcher::default()
+        };
+
+        assert!(matcher.matches(&note("Notes/Note.md"), "agent", Utc::now()));
+        assert!(matcher.matches(&note("Notes/Board.canvas"), "agent", Utc::now()));
+        assert!(!matcher.matches(&note("Notes/main.js"), "agent", Utc::now()));
+        assert!(!matcher.matches(
+            &note(".obsidian/community-plugins.json"),
+            "agent",
+            Utc::now()
+        ));
+        assert!(!matcher.matches_target(folder("Notes"), "agent", Utc::now()));
     }
 
     #[test]

@@ -594,7 +594,7 @@ pub(crate) fn openapi_spec() -> Value {
                                 "path": {"type": "string", "description": "Exact vault-relative file path; its parent folder must exist or be created earlier in the same batch."},
                                 "content": {"type": "string", "description": "Whole file content."},
                                 "content_encoding": {"type": "string", "enum": ["text", "base64"], "default": "text", "description": "How `content` carries the bytes. `base64` writes bytes that are not valid UTF-8."},
-                                "expected_revision": {"type": "string", "description": "Revision of the bytes being replaced; absent for a create, and stale is the ordinary 412."}
+                                "expected_revision": {"type": "string", "description": "Absent for a create. Required when `path` already exists: the revision of the bytes being replaced, 428 when absent and 412 when stale."}
                             }
                         },
                         {
@@ -1481,7 +1481,7 @@ pub(crate) fn openapi_spec() -> Value {
                 "get": {
                     "tags": ["obts_bridge"],
                     "summary": "Read a raw vault file or an image attachment",
-                    "description": "`id` is a percent-encoded vault path, a bare 26-character uid, or an `obsidian://obts?uid=...|path=...&lines=...|nodes=...` reference. Any file the bridge does not parse is readable too, as `file_type: other` with `encoding: base64` and `content_base64` when its bytes are not valid UTF-8. A `png`/`jpg`/`jpeg`/`gif`/`webp` attachment returns its bytes with the matching `Content-Type` and an `ETag`.",
+                    "description": "`id` is a percent-encoded vault path, a bare 26-character uid, or an `obsidian://obts?uid=...|path=...&lines=...|nodes=...` reference. Any file the bridge does not parse is readable too, as `file_type: other` with `encoding: base64` and `content_base64` when its bytes are not valid UTF-8; its `revision` is the whole-file revision a later replace sends back as `expected_revision`, and a path that is not there is the ordinary `404`. A `png`/`jpg`/`jpeg`/`gif`/`webp` attachment returns its bytes with the matching `Content-Type` and an `ETag`.",
                     "security": [{"api_key": []}],
                     "parameters": [
                         {
@@ -1651,6 +1651,7 @@ pub(crate) fn openapi_spec() -> Value {
                         "409": json_response("#/components/schemas/ApiError", "An item collides with an existing path"),
                         "412": json_response("#/components/schemas/ApiError", "An item's expected_revision is stale"),
                         "413": json_response("#/components/schemas/ApiError", "The request body or a written file body is above the configured write limit"),
+                        "428": json_response("#/components/schemas/ApiError", "An item replaces an existing file and carries no expected_revision"),
                         "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")
                     }
                 }

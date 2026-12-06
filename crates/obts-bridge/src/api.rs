@@ -2854,6 +2854,40 @@ mod reference_api_tests {
     }
 
     #[tokio::test]
+    async fn opaque_vault_file_reads_return_the_revision_a_replace_needs() {
+        let fixture = fixture().await;
+        let content = "module.exports = {};\n";
+        let target = fixture
+            ._root
+            .path()
+            .join(".obsidian/plugins/wingman/main.js");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, content).unwrap();
+
+        let (status, _, body) = get(
+            &fixture.app,
+            "/api/v1/vault-files/.obsidian/plugins/wingman/main.js",
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(body["file_type"], "other");
+        assert_eq!(body["encoding"], "text");
+        assert_eq!(body["content"], content);
+        // The revision is what a replace sends back as `expected_revision`.
+        assert_eq!(body["revision"], crate::store::whole_file_revision(content));
+
+        let (status, _, _) = get(
+            &fixture.app,
+            "/api/v1/vault-files/.obsidian/plugins/wingman/missing.js",
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn vault_file_endpoint_returns_a_selection_and_includes_images() {
         let fixture = fixture().await;
         let (status, _, body) = get(

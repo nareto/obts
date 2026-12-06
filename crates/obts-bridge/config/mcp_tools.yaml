@@ -433,7 +433,7 @@ tools:
 
   - id: apply_vault_changes
     name: apply_vault_changes
-    description: "Apply many changes as one all-or-nothing commit: folder create, whole-file `write_file`, file move/rename, folder rename/move, tag change, folder delete. Each item is checked against the same right as its single tool; one failing item fails the batch and names it. Items apply in a fixed order (folder create, file write, move/rename, folder rename/move, tags, folder delete), so a folder created here can receive a file in the same call. `write_file` is `{op, path, content, content_encoding?, expected_revision?}` and only accepts a file the bridge does not parse (not `md`, `base`, `canvas`); identical bytes are a no-op. Example: `{ \"items\": [{\"op\": \"create_folder\", \"path\": \"Areas/Project\"}] }`."
+    description: "Apply many changes as one all-or-nothing commit: folder create, whole-file `write_file`, move/rename, folder rename/move, tag change, folder delete. Each item is checked against the same right as its single tool; one failing item fails the batch and names it. Items apply in a fixed order, folder create first, so a folder created here can receive a file. `write_file` is `{op, path, content, content_encoding?, expected_revision?}` and only writes a file the bridge does not parse; a replace needs its `revision` as `expected_revision` (428 absent, 412 stale), a create does not, and identical bytes are a no-op. Example: `{ \"items\": [{\"op\": \"create_folder\", \"path\": \"Areas/Project\"}] }`."
     inputSchema:
       type: object
       additionalProperties: false
@@ -445,5 +445,5 @@ tools:
           type: array
           items:
             type: object
-          description: "Items with an `op` of create_folder, write_file, move_file, rename_file, rename_folder, move_folder, update_tags or delete_folder. A write_file item is `{op, path, content, content_encoding?, expected_revision?}`. A move_file, rename_file or update_tags `id` is a file ID: a vault-relative path, a bare uid, or an `obsidian://obts` reference without a selection, resolved against the vault as it stands before this batch."
+          description: "Items with an `op` of create_folder, write_file, move_file, rename_file, rename_folder, move_folder, update_tags or delete_folder. A write_file item is `{op, path, content, content_encoding?, expected_revision?}`, where `expected_revision` is required when `path` already exists. A move_file, rename_file or update_tags `id` is a file ID: a vault-relative path, a bare uid, or an `obsidian://obts` reference without a selection, resolved against the vault as it stands before this batch."
       required: [items]
