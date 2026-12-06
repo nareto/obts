@@ -105,6 +105,34 @@ describe('mobile DataAdapter filesystem', () => {
     expect(await fs.promises.readFile('/.obts/state.json', 'utf8')).toBe('old');
   });
 
+  it('never lets a reader observe the gap inside a replacement', async () => {
+    const adapter = new MemoryDataAdapter();
+    const fs = createDataAdapterFs(adapter);
+    await fs.promises.mkdir('/.obts', { recursive: true });
+    await fs.promises.writeFile('/.obts/state.json', 'old');
+    await fs.promises.writeFile('/.obts/state.json.tmp-a-1', 'new');
+
+    // Hold the destination aside, as a slow native rename would, and read it
+    // from a concurrent task meanwhile.
+    const rename = adapter.rename.bind(adapter);
+    let reads: Promise<unknown[]> | null = null;
+    adapter.rename = async (from: string, to: string) => {
+      await rename(from, to);
+      if (from === '.obts/state.json' && to.includes('.obts-replace-backup')) {
+        expect(await adapter.exists('.obts/state.json')).toBe(false);
+        reads = Promise.all([
+          fs.promises.readFile('/.obts/state.json', 'utf8'),
+          fs.promises.stat('/.obts/state.json').then((stats: { size: number }) => stats.size),
+          fs.promises.lstat('/.obts/state.json').then((stats: { size: number }) => stats.size)
+        ]);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    };
+    await fs.promises.rename('/.obts/state.json.tmp-a-1', '/.obts/state.json');
+    expect(reads).not.toBeNull();
+    expect(await reads).toEqual(['new', 3, 3]);
+  });
+
   it('bounds replacement recovery and stops when plugin unload aborts it', async () => {
     const adapter = new MemoryDataAdapter();
     const fs = createDataAdapterFs(adapter);

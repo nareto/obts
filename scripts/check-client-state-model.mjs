@@ -31,9 +31,11 @@ const checks = [
   ['settled-proposal-restore', 'restore-settled', 'ApplyKeepsRefWithState', 'PreserveEdits'],
   ['state-follows-ref', 'state-follows-ref', 'ProposalOnResolution', 'Repair'],
   ['unverified-ref-repair', 'unverified-repair', 'NoAncestorRevertProposal', 'Repair'],
-  ['missing-ref-repair', 'no-repair', 'Safety', 'liveness']
+  ['missing-ref-repair', 'no-repair', 'Safety', 'liveness'],
+  ['ack-trusts-lagging-state', 'trust-state', 'Safety', 'liveness'],
+  ['ack-repairs-unapplied-target', 'repair-unapplied', 'AckStateApplied', 'SettleAck']
 ];
-const properties = 'PROPERTY EventuallyRead\nPROPERTY EventuallyProposedOrPreserved\n';
+const properties = 'PROPERTY EventuallyRead\nPROPERTY EventuallyProposedOrPreserved\nPROPERTY EventuallyAckSettled\n';
 for (const [id, mutation, invariant, witness] of checks) {
   const cfg = join(run, `${id}.cfg`);
   const fair = id === 'liveness' || witness === 'liveness';

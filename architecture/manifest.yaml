@@ -1,7 +1,7 @@
 schema_version: 1
-revision: 78
+revision: 79
 status: current
-updated: 2026-12-05
+updated: 2026-12-06
 authoritative_artifacts:
   - architecture/manifest.yaml
   - architecture/README.md
@@ -122,11 +122,12 @@ formal_models:
   - id: OBTS-FM-008
     status: accepted
     path: architecture/models/formal/OBTSClientStateRecovery.tla
-    architecture_revision: 41
+    architecture_revision: 79
     trace_map: architecture/models/formal/trace/fm007-fm008-map.json
     refines:
       - OBTS-PER-CLIENT-001
       - OBTS-SYNC-IMM-001
+      - OBTS-SYNC-ACK-001
   - id: OBTS-FM-009
     status: focused bounded model
     path: architecture/models/formal/OBTSVaultSettings.tla

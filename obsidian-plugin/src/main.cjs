@@ -3002,6 +3002,7 @@ class ObtsObsidianClient {
     if (!journal && !(await exists(this.fsp, this.applyLockPath))) state = await this.clearApplyJournalLatch(state);
     if (journal) await this.retainApplyProvenance(journal);
     if (!journal) state = await this.repairLocalStateIfNeeded(state);
+    if (!journal) state = await this.repairLaggingAppliedMainLatch(state);
     if (!journal) await this.recoverStaleProposalIntent();
     if (journal) this.plugin.setInitializationStage("Recovering an interrupted apply", "recovery_journal");
     const validationReason = journal && (await this.applyRecoveryValidationReason(journal, state) ||
@@ -4497,11 +4498,16 @@ class ObtsObsidianClient {
       changed_paths: Array.from(new Set([...(current.changed_paths || []), ...changedPaths])).sort(),
       updated_at: nowIso()
     }));
-    if (state.last_error_code && !isTerminalSyncError(state.last_error_code)) return;
+    // Watcher hints run beside sync, and the queue update can wait behind its
+    // queue writes. Publish only the status over the state as it is now: the
+    // snapshot read above can predate an apply that moved local_main.
+    const latest = await this.readState();
+    if (latest.vault_id !== state.vault_id || latest.device_id !== state.device_id) return;
+    if (latest.last_error_code && !isTerminalSyncError(latest.last_error_code)) return;
     const hasCommittedLocal = Boolean(
-      queue.pending_commit || (state.local_head && state.local_head !== state.local_main)
+      queue.pending_commit || (latest.local_head && latest.local_head !== latest.local_main)
     );
-    await this.writeState(Object.assign({}, state, {
+    await this.writeState(Object.assign({}, latest, {
       status_label: hasCommittedLocal ? "Ahead" : "Checking",
       updated_at: nowIso()
     }));
@@ -5999,10 +6005,6 @@ class ObtsObsidianClient {
     // the retry needs and permanently block the acknowledgement.
     const pendingAck = await this.readPendingAppliedAcknowledgement();
     if (pendingAck) {
-      state = await this.readState();
-      if (state.local_main !== pendingAck.target_main) {
-        throw new ObtsBlockedError("applied_main_acknowledgement_failed", "Local state does not match the pending applied main acknowledgement.");
-      }
       await this.retryPendingAppliedAcknowledgement();
       state = await this.readState();
     }
@@ -11315,10 +11317,54 @@ class ObtsObsidianClient {
     return pending;
   }
 
+  // OBTS-PER-CLIENT-001: every apply moves the local refs before it publishes
+  // local_main and records the acknowledgement after both. A pending target the
+  // main ref holds, with no apply journal and local_head agreeing with the local
+  // ref, therefore committed; a recorded local_main behind it is a lost state
+  // update (a concurrent writer republishing a state it read before the apply).
+  // Roll that cursor forward. Any other mismatch keeps its evidence and blocks.
+  async repairLaggingAppliedMain(state, pending) {
+    const target = pending.target_main;
+    if (!state.local_main || state.local_main === target || !state.local_head) return state;
+    if (await readApplyJournalStrict(this.fsp, this.applyJournalPath).catch(() => true)) return state;
+    const [mainRef, localRef] = await Promise.all([
+      this.resolveRefPointer("refs/heads/main"),
+      this.resolveRefPointer("refs/heads/local")
+    ]);
+    if (mainRef !== target || localRef !== state.local_head) return state;
+    if (!(await this.commitExists(target)) || !(await this.commitExists(localRef))) return state;
+    if (localRef !== target && !(await this.isAncestor(target, localRef))) return state;
+    if (!(await this.commitExists(state.local_main)) || !(await this.isAncestor(state.local_main, target))) return state;
+    // Publish over the state as it is now, and only if the cursors just proven
+    // are still the recorded ones: this repair must not be a stale write itself.
+    const latest = await this.readState();
+    if (latest.local_main !== state.local_main || latest.local_head !== state.local_head) return latest;
+    const latched = latest.last_error_code === "applied_main_acknowledgement_failed";
+    await this.writeState(Object.assign({}, latest, {
+      local_main: target,
+      ...(latched ? { status_label: "Checking", last_error_code: null, last_error_details: null } : {}),
+      updated_at: nowIso()
+    }));
+    return await this.readState();
+  }
+
+  // A device that latched on the lagging cursor before this repair existed
+  // never runs an automatic sync again, so startup settles it.
+  async repairLaggingAppliedMainLatch(state) {
+    if (state.last_error_code !== "applied_main_acknowledgement_failed") return state;
+    let pending;
+    try {
+      pending = await this.readPendingAppliedAcknowledgement();
+    } catch {
+      return state;
+    }
+    return pending ? await this.repairLaggingAppliedMain(state, pending) : state;
+  }
+
   async retryPendingAppliedAcknowledgement() {
     const pending = await this.readPendingAppliedAcknowledgement();
     if (!pending) return false;
-    const state = await this.readState();
+    const state = await this.repairLaggingAppliedMain(await this.readState(), pending);
     if (state.local_main !== pending.target_main) {
       throw new ObtsBlockedError("applied_main_acknowledgement_failed", "Local state does not match the pending applied main acknowledgement.");
     }

@@ -36,16 +36,24 @@ function createDataAdapterFs(adapter, gate = null) {
     ? gate.withExclusive(keys, (raw) => withAdapterPathLocks(adapter, keys, () => operation(raw)))
     : withAdapterPathLocks(adapter, keys, () => operation(adapter));
 
+  // Replacing an existing file is two adapter renames (destination aside, then
+  // source in), so the destination is briefly missing. Readers wait on the same
+  // per-path queue as writers and see the old or the new bytes, never a gap: a
+  // gap read as "absent" makes state recovery fall back to an older generation.
+  const withReadLock = (normalized, operation) => withAdapterPathLocks(adapter, [normalized], operation);
+
   const promises = {
     async readFile(filePath, options) {
       const normalized = adapterPath(filePath);
-      try {
-        const data = Buffer.from(await adapter.readBinary(normalized));
-        const encoding = typeof options === "string" ? options : options && options.encoding;
-        return encoding ? data.toString(encoding) : data;
-      } catch (error) {
-        throw await translateError(adapter, normalized, error, "ENOENT");
-      }
+      return await withReadLock(normalized, async () => {
+        try {
+          const data = Buffer.from(await adapter.readBinary(normalized));
+          const encoding = typeof options === "string" ? options : options && options.encoding;
+          return encoding ? data.toString(encoding) : data;
+        } catch (error) {
+          throw await translateError(adapter, normalized, error, "ENOENT");
+        }
+      });
     },
 
     async readFileBounded(filePath, maxBytes, options) {
@@ -186,11 +194,13 @@ function createDataAdapterFs(adapter, gate = null) {
     },
 
     async stat(filePath) {
-      return await requiredStat(adapter, adapterPath(filePath));
+      const normalized = adapterPath(filePath);
+      return await withReadLock(normalized, () => requiredStat(adapter, normalized));
     },
 
     async lstat(filePath) {
-      return await requiredStat(adapter, adapterPath(filePath));
+      const normalized = adapterPath(filePath);
+      return await withReadLock(normalized, () => requiredStat(adapter, normalized));
     },
 
     async readlink(filePath) {
