@@ -217,6 +217,7 @@ async fn configure_store(store: &obts_bridge::store::VaultStore, config: &AppCon
     store
         .set_new_note_path_settings(NewNotePathSettings::from(&config.new_note))
         .await;
+    store.set_writes_settings(config.writes.clone()).await;
     store
         .set_audit_settings(config.audit.enabled, config.audit.retention_days)
         .await;

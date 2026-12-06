@@ -138,7 +138,7 @@ impl AccessPolicy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AccessRule {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow: Option<AccessMatcher>,
@@ -182,7 +182,7 @@ impl AccessRule {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AccessMatcher {
     pub default: Option<bool>,
     pub path_prefix: Option<String>,
@@ -207,6 +207,10 @@ pub struct AccessMatcher {
     /// Tag patterns a tag-only write may add or remove. Legal only on `tag`
     /// rules, and never sufficient to match a file or folder target.
     pub tag_patterns: Vec<String>,
+    /// File extensions this rule applies to, lowercase and without the dot. A
+    /// folder target has no extension, so a rule that names extensions never
+    /// matches a folder operation.
+    pub extensions: Vec<String>,
 }
 
 impl AccessMatcher {
@@ -297,8 +301,14 @@ impl AccessMatcher {
 
         let note = match target {
             PolicyTarget::File(note) => note,
-            PolicyTarget::Folder { .. } => return !self.requires_note_state(),
+            PolicyTarget::Folder { .. } => {
+                return self.extensions.is_empty() && !self.requires_note_state();
+            }
         };
+
+        if !self.matches_extension(&note.path) {
+            return false;
+        }
 
         if !self.tags_all.is_empty()
             && !self.tags_all.iter().all(|tag| {
@@ -414,6 +424,16 @@ impl AccessMatcher {
         true
     }
 
+    /// Whether this rule's extension condition selects a file path. A folder is
+    /// never selected, because a folder target carries no extension.
+    fn matches_extension(&self, path: &str) -> bool {
+        self.extensions.is_empty()
+            || self
+                .extensions
+                .iter()
+                .any(|extension| path_has_extension(path, extension))
+    }
+
     /// Conditions that can only be decided with note state, never with a path.
     fn requires_note_state(&self) -> bool {
         !self.tags_all.is_empty()
@@ -427,6 +447,16 @@ impl AccessMatcher {
             || self.updated_within_seconds.is_some()
             || self.owner.is_some()
             || self.title_regex.is_some()
+    }
+}
+
+/// Whether `path` names a file whose extension is `extension`, case-insensitively.
+/// A path without a dot in its last segment, such as a folder, has none.
+fn path_has_extension(path: &str, extension: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match name.rsplit_once('.') {
+        Some((_, actual)) => actual.eq_ignore_ascii_case(extension),
+        None => false,
     }
 }
 
@@ -759,6 +789,23 @@ mod tests {
         assert!(matcher.matches(&note("Notes/Inbox/Note.md"), "agent", Utc::now()));
         assert!(!matcher.matches(&note("Areas/Note.md"), "agent", Utc::now()));
         assert!(!matcher.matches(&note("Notes/Board.canvas"), "agent", Utc::now()));
+    }
+
+    #[test]
+    fn extensions_select_files_and_never_folders() {
+        let markdown_only = AccessMatcher {
+            extensions: vec!["md".to_string()],
+            ..AccessMatcher::default()
+        };
+
+        assert!(markdown_only.matches(&note("Notes/Note.md"), "agent", Utc::now()));
+        assert!(markdown_only.matches(&note("Notes/NOTE.MD"), "agent", Utc::now()));
+        assert!(!markdown_only.matches(&note("Notes/main.js"), "agent", Utc::now()));
+        assert!(!markdown_only.matches(&note("Notes/archive.md.bak"), "agent", Utc::now()));
+        // A folder path has no extension, so an extension condition never
+        // matches a folder target.
+        assert!(!markdown_only.matches_target(folder("Notes"), "agent", Utc::now()));
+        assert!(!markdown_only.matches_target(folder("Areas.md"), "agent", Utc::now()));
     }
 
     #[test]

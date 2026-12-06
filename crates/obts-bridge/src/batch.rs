@@ -13,9 +13,9 @@ use crate::new_note::WriteError;
 #[derive(Debug)]
 enum AppliedChange {
     CreatedFile { path: String },
-    UpdatedFile { path: String, original: String },
+    UpdatedFile { path: String, original: Vec<u8> },
     RenamedFile { from: String, to: String },
-    RemovedFile { path: String, original: String },
+    RemovedFile { path: String, original: Vec<u8> },
     CreatedDir { path: String },
     RemovedDir { path: String },
 }
@@ -47,7 +47,17 @@ impl VaultWriteBatch {
         path: &str,
         content: &str,
     ) -> Result<String, FilesystemError> {
-        let revision = source.create(path, content).await?;
+        self.create_raw_file(source, path, content.as_bytes()).await
+    }
+
+    /// Creates one file from exact bytes, for a file the bridge does not parse.
+    pub async fn create_raw_file(
+        &mut self,
+        source: &FilesystemSource,
+        path: &str,
+        content: &[u8],
+    ) -> Result<String, FilesystemError> {
+        let revision = source.create_bytes(path, content).await?;
         self.applied.push(AppliedChange::CreatedFile {
             path: path.to_string(),
         });
@@ -62,14 +72,25 @@ impl VaultWriteBatch {
         content: &str,
         expected_revision: Option<&str>,
     ) -> Result<String, FilesystemError> {
-        let original = source.read(path).await?;
-        let revision = source
-            .update(path, content, expected_revision)
+        self.update_raw_file(source, path, content.as_bytes(), expected_revision)
             .await
-            .map_err(|error| error)?;
+    }
+
+    /// Replaces one file with exact bytes under the same journal entry.
+    pub async fn update_raw_file(
+        &mut self,
+        source: &FilesystemSource,
+        path: &str,
+        content: &[u8],
+        expected_revision: Option<&str>,
+    ) -> Result<String, FilesystemError> {
+        let original = source.read_raw(path).await?;
+        let revision = source
+            .update_bytes(path, content, expected_revision)
+            .await?;
         self.applied.push(AppliedChange::UpdatedFile {
             path: path.to_string(),
-            original: original.content,
+            original: original.bytes,
         });
         self.record_path(path);
         Ok(revision)
@@ -96,11 +117,11 @@ impl VaultWriteBatch {
         source: &FilesystemSource,
         path: &str,
     ) -> Result<(), FilesystemError> {
-        let original = source.read(path).await?;
+        let original = source.read_raw(path).await?;
         source.remove_file(path).await?;
         self.applied.push(AppliedChange::RemovedFile {
             path: path.to_string(),
-            original: original.content,
+            original: original.bytes,
         });
         self.record_path(path);
         Ok(())
@@ -139,12 +160,13 @@ impl VaultWriteBatch {
         while let Some(change) = self.applied.pop() {
             let result = match change {
                 AppliedChange::CreatedFile { path } => source.remove_file(&path).await,
-                AppliedChange::UpdatedFile { path, original } => {
-                    source.update(&path, &original, None).await.map(|_| ())
-                }
+                AppliedChange::UpdatedFile { path, original } => source
+                    .update_bytes(&path, &original, None)
+                    .await
+                    .map(|_| ()),
                 AppliedChange::RenamedFile { from, to } => source.rename_file(&to, &from).await,
                 AppliedChange::RemovedFile { path, original } => {
-                    source.create(&path, &original).await.map(|_| ())
+                    source.create_bytes(&path, &original).await.map(|_| ())
                 }
                 AppliedChange::CreatedDir { path } => source.remove_empty_dir(&path).await,
                 AppliedChange::RemovedDir { path } => source.create_dir(&path).await,

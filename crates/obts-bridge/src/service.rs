@@ -17,15 +17,16 @@ use crate::headless::{HeadlessClient, HeadlessError, HeadlessFilesystemGuard};
 use crate::links::RenameMap;
 use crate::model::{Note, NoteId, SelectionResult, VaultFile, VaultFileRead, VaultImageSummary};
 use crate::new_note::{
-    NewNoteFileType, NewNoteRequest, PersistenceFailureKind, UpdateNoteRequest, WriteError,
-    created_file_title,
+    ContentEncoding, NewNoteFileType, NewNoteRequest, PersistenceFailureKind, UpdateNoteRequest,
+    WriteError, created_file_title,
 };
 use crate::search::{SearchMode, SearchResponse};
 use crate::store::{
     BacklinksResponse, LocalProjectionOutcome, NeighborDirection, NeighborsResponse,
     NewNoteResponse, NoteTimeFilter, NoteVisibility, PathResponse, PreparedVaultWrite,
     QueryNotesRequest, RecentNotesResponse, StatusResponse, TagsResponse, UpdateNoteResponse,
-    VaultFileVisibility, VaultStore, whole_file_revision,
+    VaultFileVisibility, VaultStore, is_opaque_path, whole_file_revision,
+    whole_file_revision_bytes, write_operation_id as store_write_operation_id,
 };
 use crate::vault_export::{
     MarkdownExportError, MarkdownExportResponse, export_markdown as build_markdown_export,
@@ -971,6 +972,11 @@ impl VaultBridgeService {
         auth: &AuthContext,
         request: NewNoteRequest,
     ) -> Result<NewNoteResponse, ServiceError> {
+        // A file the bridge does not parse takes the byte-oriented path: no
+        // metadata, no validation and no projection.
+        if request.effective_file_type().map_err(ServiceError::Write)? == NewNoteFileType::Other {
+            return self.create_opaque_vault_file(auth, request).await;
+        }
         let request = self.resolve_template_id(auth, request).await?;
         let deadline = self.write_deadline();
         let _vault_write_guard = self.write_guard(deadline).await?;
@@ -1060,6 +1066,9 @@ impl VaultBridgeService {
         file_id: &NoteId,
         request: UpdateNoteRequest,
     ) -> Result<UpdateNoteResponse, ServiceError> {
+        if self.filesystem.is_some() && is_opaque_path(file_id.as_str()) {
+            return self.edit_opaque_vault_file(auth, file_id, request).await;
+        }
         if self.store.uses_sql_backend() {
             return self.sql_update(auth, file_id, request, true).await;
         }
@@ -1128,6 +1137,184 @@ impl VaultBridgeService {
             local_projection: projection.state(),
             operation_id,
         })
+    }
+
+    /// Creates one vault file the bridge stores without parsing it: exact bytes
+    /// at an exact path, with no managed metadata, no content validation and no
+    /// projection into the query index.
+    async fn create_opaque_vault_file(
+        &self,
+        auth: &AuthContext,
+        request: NewNoteRequest,
+    ) -> Result<NewNoteResponse, ServiceError> {
+        let path = request
+            .exact_path()
+            .map_err(ServiceError::Write)?
+            .ok_or_else(|| {
+                ServiceError::Write(WriteError::InvalidCreate {
+                    reason:
+                        "a file the bridge does not parse is created at an exact path; add `path`"
+                            .to_string(),
+                })
+            })?;
+        if crate::images::is_image_path(&path) {
+            return Err(ServiceError::Write(WriteError::InvalidCreate {
+                reason: "image attachments are never written through the bridge".to_string(),
+            }));
+        }
+        if crate::filesystem::is_hard_excluded_path(&path) {
+            return Err(ServiceError::Write(WriteError::InvalidCreate {
+                reason: format!("'{path}' is excluded from bridge reads and writes"),
+            }));
+        }
+        let content = request.content_bytes().map_err(ServiceError::Write)?;
+        self.ensure_opaque_body_size(content.len()).await?;
+        let now = Utc::now();
+        let deadline = self.write_deadline();
+        let _vault_write_guard = self.write_guard(deadline).await?;
+        self.store
+            .authorize_opaque_create(auth, &path, now)
+            .await
+            .map_err(ServiceError::Write)?;
+        let filesystem = self.filesystem()?.clone();
+        // After authorization: a caller that may not write here learns that from
+        // the policy, never from whether the folder exists.
+        let parent = parent_of(&path);
+        if !parent.is_empty()
+            && !filesystem
+                .dir_exists(&parent)
+                .await
+                .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!("folder '{parent}' does not exist"),
+            }));
+        }
+        if filesystem
+            .dir_exists(&path)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::AlreadyExists { path }));
+        }
+        let mut headless_guard = self.lock_headless_write(deadline).await?;
+        let _projection_guard = filesystem.projection_lock.write().await;
+        filesystem
+            .create_bytes(&path, &content)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?;
+        self.notify_headless_write_locked(headless_guard.as_mut(), &path)
+            .await;
+        // Nothing is projected, so the local change is already visible as bytes.
+        filesystem.finish_local_projection(&path, true);
+        drop(headless_guard);
+        Ok(NewNoteResponse {
+            id: NoteId::new(path.clone()),
+            title: created_file_title(&path, NewNoteFileType::Other),
+            title_truncated: false,
+            uid: None,
+            revision: whole_file_revision_bytes(&content),
+            status: "created",
+            file_type: NewNoteFileType::Other,
+            indexed_as_note: false,
+            local_projection: "applied",
+            operation_id: store_write_operation_id(&path, &request.content, now),
+        })
+    }
+
+    /// Replaces the whole content of one vault file the bridge does not parse.
+    /// There is no patch, no tag and no metadata surface: those would each need a
+    /// parser the bridge deliberately does not run on such a file.
+    async fn edit_opaque_vault_file(
+        &self,
+        auth: &AuthContext,
+        file_id: &NoteId,
+        request: UpdateNoteRequest,
+    ) -> Result<UpdateNoteResponse, ServiceError> {
+        let path = file_id.as_str().to_string();
+        if request.content_patch.is_some() || request.tags.is_some() || request.metadata.is_some() {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: "a file the bridge does not parse (md, base, canvas) takes a whole-content replace only: drop content_patch, tags and metadata"
+                    .to_string(),
+            }));
+        }
+        let expected = request
+            .expected_revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(ServiceError::Write(WriteError::PreconditionRequired))?
+            .to_string();
+        let Some(content) = request.content.as_deref() else {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: "an edit of a file the bridge does not parse needs whole `content`"
+                    .to_string(),
+            }));
+        };
+        let bytes = request
+            .content_encoding
+            .decode_bytes(content)
+            .map_err(|reason| ServiceError::Write(WriteError::InvalidUpdate { reason }))?;
+        self.ensure_opaque_body_size(bytes.len()).await?;
+        let now = Utc::now();
+        let deadline = self.write_deadline();
+        let _vault_write_guard = self.write_guard(deadline).await?;
+        let filesystem = self.filesystem()?.clone();
+        let mut headless_guard = self.lock_headless_write(deadline).await?;
+        let _projection_guard = filesystem.projection_lock.write().await;
+        let current = filesystem
+            .read_raw(&path)
+            .await
+            .map_err(|error| match error {
+                FilesystemError::NotFound | FilesystemError::UnsupportedPath(_) => {
+                    ServiceError::NotFound
+                }
+                other => ServiceError::FilesystemWrite(other),
+            })?;
+        // An unreadable file is not editable, and it is answered as missing so a
+        // write cannot probe paths the context may not read.
+        if !self
+            .store
+            .opaque_file_readable(auth, &path, current.created_at, current.updated_at)
+            .await
+        {
+            return Err(ServiceError::NotFound);
+        }
+        self.store
+            .authorize_opaque_edit(auth, &path, current.created_at, current.updated_at, now)
+            .await
+            .map_err(ServiceError::Write)?;
+        if whole_file_revision_bytes(&current.bytes) != expected {
+            return Err(ServiceError::Write(WriteError::RevisionMismatch));
+        }
+        filesystem
+            .update_bytes(&path, &bytes, Some(&current.revision))
+            .await
+            .map_err(ServiceError::FilesystemWrite)?;
+        self.notify_headless_write_locked(headless_guard.as_mut(), &path)
+            .await;
+        filesystem.finish_local_projection(&path, true);
+        drop(headless_guard);
+        Ok(UpdateNoteResponse {
+            id: file_id.clone(),
+            revision: whole_file_revision_bytes(&bytes),
+            status: "updated",
+            local_projection: "applied",
+            operation_id: store_write_operation_id(&path, content, now),
+        })
+    }
+
+    /// Refuses an opaque body above the configured per-file cap.
+    async fn ensure_opaque_body_size(&self, bytes: usize) -> Result<(), ServiceError> {
+        let limit = self.store.max_opaque_file_bytes().await;
+        if bytes > limit {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!(
+                    "the file body is {bytes} bytes, above the configured writes.max_opaque_file_bytes limit of {limit}"
+                ),
+            }));
+        }
+        Ok(())
     }
 
     /// Creates one empty folder. An empty folder lives only as a directory
@@ -1476,6 +1663,14 @@ impl VaultBridgeService {
             .await
             .map_err(|_| ServiceError::Headless(HeadlessError::Busy))?;
         let _vault_write_guard = self.write_guard(deadline).await?;
+        if is_opaque_path(file_id.as_str()) {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!(
+                    "'{}' is not a note, Base or canvas; the bridge only moves and renames the files it parses",
+                    file_id.as_str()
+                ),
+            }));
+        }
         let file = SourceFileSnapshot::take(self.ensure_vault_file_available(auth, file_id).await?);
         if let Some(expected) = expected_revision
             && expected != file.revision
@@ -1659,6 +1854,7 @@ impl VaultBridgeService {
         let mut renames: crate::links::RenameMap = crate::links::RenameMap::new();
         let mut overrides: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
+        let mut direct_writes: Vec<crate::relocation::PlannedDirectWrite> = Vec::new();
         let mut directory_creates: Vec<String> = Vec::new();
         let mut directory_removes: Vec<String> = Vec::new();
         let mut summary = VaultChangeSummary::default();
@@ -1672,6 +1868,7 @@ impl VaultBridgeService {
         for (index, item) in ordered_items(&request.items) {
             let mut item_renames = renames.clone();
             let mut item_overrides = overrides.clone();
+            let mut item_direct_writes = direct_writes.clone();
             let mut item_directory_creates = directory_creates.clone();
             let mut item_directory_removes = directory_removes.clone();
             let mut item_summary = summary.clone();
@@ -1682,6 +1879,7 @@ impl VaultBridgeService {
                     &filesystem,
                     &mut item_renames,
                     &mut item_overrides,
+                    &mut item_direct_writes,
                     &mut item_directory_creates,
                     &mut item_directory_removes,
                     &mut item_summary,
@@ -1692,6 +1890,7 @@ impl VaultBridgeService {
                 Ok(()) => {
                     renames = item_renames;
                     overrides = item_overrides;
+                    direct_writes = item_direct_writes;
                     directory_creates = item_directory_creates;
                     directory_removes = item_directory_removes;
                     summary = item_summary;
@@ -1729,6 +1928,7 @@ impl VaultBridgeService {
         plan.directory_creates.extend(directory_creates);
         plan.directory_creates.sort();
         plan.directory_creates.dedup();
+        plan.direct_writes.extend(direct_writes);
         plan.directory_removes.extend(directory_removes);
         plan.directory_removes = deepest_first(plan.directory_removes);
         summary.readable_files = plan.rewritten.clone();
@@ -1786,6 +1986,7 @@ impl VaultBridgeService {
         filesystem: &Arc<FilesystemSource>,
         renames: &mut crate::links::RenameMap,
         overrides: &mut std::collections::BTreeMap<String, String>,
+        direct_writes: &mut Vec<crate::relocation::PlannedDirectWrite>,
         directory_creates: &mut Vec<String>,
         directory_removes: &mut Vec<String>,
         summary: &mut crate::batch_api::VaultChangeSummary,
@@ -1820,6 +2021,125 @@ impl VaultBridgeService {
                     return Err(ServiceError::Write(WriteError::AlreadyExists { path }));
                 }
                 directory_creates.push(path);
+                Ok(())
+            }
+            VaultChangeItem::WriteFile {
+                path,
+                content,
+                content_encoding,
+                expected_revision,
+            } => {
+                let path =
+                    crate::new_note::validate_file_path(path).map_err(ServiceError::Write)?;
+                // Notes, Bases and canvases have managed frontmatter, protected
+                // tags and a managed `updated` timestamp, so they keep the tools
+                // that preserve them.
+                if !is_opaque_path(&path) {
+                    return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                        reason: format!(
+                            "'{path}' is a note, Base or canvas; use create_vault_file or edit_vault_file, which keep managed frontmatter, protected tags and the updated timestamp"
+                        ),
+                    }));
+                }
+                if crate::images::is_image_path(&path) {
+                    return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                        reason: "image attachments are never written through the bridge"
+                            .to_string(),
+                    }));
+                }
+                if crate::filesystem::is_hard_excluded_path(&path) {
+                    return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                        reason: format!("'{path}' is excluded from bridge reads and writes"),
+                    }));
+                }
+                let bytes = content_encoding
+                    .decode_bytes(content)
+                    .map_err(|reason| ServiceError::Write(WriteError::InvalidUpdate { reason }))?;
+                self.ensure_opaque_body_size(bytes.len()).await?;
+                let parent = parent_of(&path);
+                if !parent.is_empty()
+                    && !directory_creates.contains(&parent)
+                    && !filesystem
+                        .dir_exists(&parent)
+                        .await
+                        .map_err(ServiceError::FilesystemWrite)?
+                {
+                    return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                        reason: format!("folder '{parent}' does not exist"),
+                    }));
+                }
+                if filesystem
+                    .dir_exists(&path)
+                    .await
+                    .map_err(ServiceError::FilesystemWrite)?
+                {
+                    return Err(ServiceError::Write(WriteError::AlreadyExists { path }));
+                }
+                let existing = match filesystem.read_raw(&path).await {
+                    Ok(file) => Some(file),
+                    Err(FilesystemError::NotFound | FilesystemError::UnsupportedPath(_)) => None,
+                    Err(error) => return Err(ServiceError::FilesystemWrite(error)),
+                };
+                let write = match existing {
+                    Some(file) => {
+                        if let Some(expected) = expected_revision.as_deref()
+                            && whole_file_revision_bytes(&file.bytes) != expected
+                        {
+                            return Err(ServiceError::Write(WriteError::RevisionMismatch));
+                        }
+                        if !self
+                            .store
+                            .opaque_file_readable(auth, &path, file.created_at, file.updated_at)
+                            .await
+                        {
+                            return Err(ServiceError::NotFound);
+                        }
+                        self.store
+                            .authorize_opaque_edit(
+                                auth,
+                                &path,
+                                file.created_at,
+                                file.updated_at,
+                                now,
+                            )
+                            .await
+                            .map_err(ServiceError::Write)?;
+                        if file.bytes == bytes {
+                            // Identical bytes are not a change: nothing is
+                            // written and the batch can stay a no-op.
+                            return Ok(());
+                        }
+                        crate::relocation::PlannedDirectWrite {
+                            path: path.clone(),
+                            content: bytes,
+                            expected_revision: Some(file.revision),
+                            created: false,
+                            created_at: file.created_at,
+                            updated_at: now,
+                        }
+                    }
+                    None => {
+                        if expected_revision.is_some() {
+                            // The caller believed the file was there, and it is
+                            // not: that is the ordinary stale precondition.
+                            return Err(ServiceError::Write(WriteError::RevisionMismatch));
+                        }
+                        self.store
+                            .authorize_opaque_create(auth, &path, now)
+                            .await
+                            .map_err(ServiceError::Write)?;
+                        crate::relocation::PlannedDirectWrite {
+                            path: path.clone(),
+                            content: bytes,
+                            expected_revision: None,
+                            created: true,
+                            created_at: Some(now),
+                            updated_at: now,
+                        }
+                    }
+                };
+                direct_writes.push(write);
+                summary.written_files.push(path);
                 Ok(())
             }
             VaultChangeItem::MoveFile {
@@ -2043,6 +2363,13 @@ impl VaultBridgeService {
         expected_revision: Option<&str>,
         now: chrono::DateTime<Utc>,
     ) -> Result<(), ServiceError> {
+        if is_opaque_path(source) {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!(
+                    "'{source}' is not a note, Base or canvas; the bridge only moves and renames the files it parses"
+                ),
+            }));
+        }
         let file = SourceFileSnapshot::take(
             self.ensure_vault_file_available(auth, &NoteId::new(source.to_string()))
                 .await?,
@@ -2282,6 +2609,12 @@ impl VaultBridgeService {
         }
         for path in &plan.removes {
             self.project_relocated_removal(path).await?;
+        }
+        // A file the bridge does not parse has no projection row to write; it
+        // only has to stop counting as an unpublished local write.
+        for write in &plan.direct_writes {
+            filesystem.finish_local_projection(&write.path, true);
+            self.store.clear_local_projection_pending(&write.path).await;
         }
         drop(guard);
         Ok(AppliedRelocation {
@@ -2536,6 +2869,8 @@ impl VaultBridgeService {
         };
         let resolved = self.resolve_file_id(auth, template_id.trim()).await?;
         Ok(NewNoteRequest {
+            path: None,
+            content_encoding: Default::default(),
             template_id: Some(resolved.as_str().to_string()),
             ..request
         })
@@ -2554,10 +2889,14 @@ impl VaultBridgeService {
         }
         let file = self.get_vault_file(auth, &resolved.id).await?;
         let selection = self.selection_result(&file, resolved.selection.as_ref())?;
-        let content = if selection.is_none() || options.include_content {
-            Some(file.content.clone())
-        } else {
-            None
+        // Base64 content is only ever the whole file, and a text body is omitted
+        // only when the caller asked for a selection without `include_content`.
+        let (content, content_base64) = match file.encoding {
+            ContentEncoding::Base64 => (None, Some(file.content.clone())),
+            ContentEncoding::Text => (
+                (selection.is_none() || options.include_content).then(|| file.content.clone()),
+                None,
+            ),
         };
         let mut read = VaultFileRead {
             _body_lease: file._body_lease.clone(),
@@ -2566,7 +2905,9 @@ impl VaultBridgeService {
             path: file.path.clone(),
             uid: file.uid.clone(),
             file_type: file.file_type,
+            encoding: file.encoding,
             content,
+            content_base64,
             content_sha256: Some(file.content_sha256.clone()),
             created_at: file.created_at,
             updated_at: file.updated_at,
@@ -2578,7 +2919,7 @@ impl VaultBridgeService {
             images_truncated: false,
         };
         let mut image_blocks = Vec::new();
-        if options.include_images {
+        if options.include_images && file.file_type.is_managed() {
             let collection = self
                 .collect_file_images(auth, &file, resolved.selection.as_ref())
                 .await;
@@ -2599,6 +2940,12 @@ impl VaultBridgeService {
         let Some(selection) = selection else {
             return Ok(None);
         };
+        if file.file_type == NewNoteFileType::Other {
+            return Err(ServiceError::BadRequest(
+                "a selection applies to Markdown, Bases and canvas files; a file the bridge does not parse is read whole"
+                    .to_string(),
+            ));
+        }
         match selection {
             ReferenceSelection::Lines(lines) => {
                 if file.file_type == NewNoteFileType::Canvas {
@@ -2996,11 +3343,81 @@ impl VaultBridgeService {
             .map_err(ServiceError::Write)
     }
 
+    /// Reads one vault file the bridge does not parse, straight from disk. Such
+    /// a file has no projection row, no uid and no parsed tags, and its bytes may
+    /// not be UTF-8; that is what `encoding` reports.
+    async fn read_opaque_vault_file(
+        &self,
+        source: &Arc<FilesystemSource>,
+        auth: &AuthContext,
+        file_id: &NoteId,
+    ) -> Result<VaultFile, ServiceError> {
+        if crate::images::is_image_path(file_id.as_str()) {
+            return Err(ServiceError::NotFound);
+        }
+        let _projection = source
+            .projection_lock
+            .try_read()
+            .map_err(|_| ServiceError::IndexCatchingUp)?;
+        if let Some(client) = self.headless.as_ref()
+            && (!client.is_paired() || !client.is_available())
+        {
+            return Err(ServiceError::Headless(client.availability_error()));
+        }
+        self.capture_read_sync_status();
+        let file = source
+            .read_raw(file_id.as_str())
+            .await
+            .map_err(|error| match error {
+                FilesystemError::NotFound | FilesystemError::UnsupportedPath(_) => {
+                    ServiceError::NotFound
+                }
+                other => ServiceError::FilesystemWrite(other),
+            })?;
+        if !self
+            .store
+            .opaque_file_readable(auth, &file.path, file.created_at, file.updated_at)
+            .await
+        {
+            return Err(ServiceError::NotFound);
+        }
+        let content_sha256 = hex::encode(Sha256::digest(&file.bytes));
+        let (encoding, content) = match String::from_utf8(file.bytes.clone()) {
+            Ok(text) => (ContentEncoding::Text, text),
+            Err(_) => {
+                use base64::Engine;
+                (
+                    ContentEncoding::Base64,
+                    base64::engine::general_purpose::STANDARD.encode(&file.bytes),
+                )
+            }
+        };
+        Ok(VaultFile {
+            _body_lease: file.lease.clone(),
+            id: file_id.clone(),
+            revision: whole_file_revision_bytes(&file.bytes),
+            path: file.path.clone(),
+            uid: None,
+            file_type: NewNoteFileType::Other,
+            encoding,
+            content,
+            content_sha256,
+            size_bytes: file.bytes.len(),
+            created_at: file.created_at,
+            updated_at: file.updated_at,
+        })
+    }
+
     async fn ensure_vault_file_available(
         &self,
         auth: &AuthContext,
         file_id: &NoteId,
     ) -> Result<VaultFile, ServiceError> {
+        if let Some(source) = self.filesystem.as_ref()
+            && is_opaque_path(file_id.as_str())
+        {
+            return self.read_opaque_vault_file(source, auth, file_id).await;
+        }
         if let Some(source) = self.filesystem.as_ref()
             && source
                 .is_path_ignored(file_id.as_str())
@@ -3040,6 +3457,7 @@ impl VaultBridgeService {
                 path: file.path.clone(),
                 uid: crate::store::uid_from_content(&file.path, &file.content),
                 file_type: crate::store::file_type_from_path(&file.path),
+                encoding: ContentEncoding::Text,
                 size_bytes: file.content.len(),
                 content_sha256,
                 content: file.content,
@@ -3079,6 +3497,7 @@ impl VaultBridgeService {
                     path: current.path.clone(),
                     uid: crate::store::uid_from_content(&current.path, &current.content),
                     file_type: crate::store::file_type_from_path(&current.path),
+                    encoding: ContentEncoding::Text,
                     size_bytes: current.content.len(),
                     content_sha256: current_sha256,
                     content: current.content,
@@ -4562,6 +4981,8 @@ mod relocation_tests {
             .create_vault_file(
                 &fixture.auth,
                 NewNoteRequest {
+                    path: None,
+                    content_encoding: Default::default(),
                     title: "From agent".to_string(),
                     content: "# New\n".to_string(),
                     template_id: None,
@@ -4582,6 +5003,8 @@ mod relocation_tests {
             .create_vault_file(
                 &fixture.auth,
                 NewNoteRequest {
+                    path: None,
+                    content_encoding: Default::default(),
                     title: "Note".to_string(),
                     content: "# New\n".to_string(),
                     template_id: None,
@@ -5093,6 +5516,8 @@ mod obts_tests {
         let auth = AuthContext::new(ContextName::new("admin"), "test:admin".into());
         std::fs::write(root.path().join(".gitignore"), "*.md\n*.base\n").unwrap();
         let new_request = |file_type| NewNoteRequest {
+            path: None,
+            content_encoding: Default::default(),
             title: "new".into(),
             content: if file_type == NewNoteFileType::Base {
                 "views: []\n"
@@ -5151,6 +5576,7 @@ mod obts_tests {
                     &reader,
                     &note.id,
                     UpdateNoteRequest {
+                        content_encoding: Default::default(),
                         content: Some("forbidden".into()),
                         content_patch: None,
                         tags: None,
@@ -5170,6 +5596,7 @@ mod obts_tests {
                 &auth,
                 &note.id,
                 UpdateNoteRequest {
+                    content_encoding: Default::default(),
                     content: Some("local edit".into()),
                     content_patch: None,
                     tags: None,
@@ -5185,6 +5612,7 @@ mod obts_tests {
                 &auth,
                 &file.id,
                 UpdateNoteRequest {
+                    content_encoding: Default::default(),
                     content: Some("views: []\nfilters: []\n".into()),
                     content_patch: None,
                     tags: None,
@@ -5214,6 +5642,7 @@ mod obts_tests {
         let note_revision =
             crate::store::whole_file_revision(&source.read("Note.md").await.unwrap().content);
         let edit = UpdateNoteRequest {
+            content_encoding: Default::default(),
             content: Some("changed".into()),
             content_patch: None,
             tags: None,
@@ -5404,6 +5833,7 @@ mod obts_tests {
         assert!(original.revision.starts_with("v1:sha256:"));
 
         let missing = UpdateNoteRequest {
+            content_encoding: Default::default(),
             content: Some("# Missing precondition\n".to_string()),
             content_patch: None,
             tags: None,
@@ -5421,6 +5851,7 @@ mod obts_tests {
                 &admin,
                 &id,
                 UpdateNoteRequest {
+                    content_encoding: Default::default(),
                     content: Some("# Updated\n".to_string()),
                     content_patch: None,
                     tags: None,
@@ -5438,6 +5869,7 @@ mod obts_tests {
                     &admin,
                     &id,
                     UpdateNoteRequest {
+                        content_encoding: Default::default(),
                         content: Some("# Stale overwrite\n".to_string()),
                         content_patch: None,
                         tags: None,
@@ -5603,6 +6035,8 @@ mod obts_tests {
         let service = VaultBridgeService::new_with_filesystem(store, source, None);
         let auth = AuthContext::new(ContextName::new("admin"), "test:admin".into());
         let new_request = |title: &str| NewNoteRequest {
+            path: None,
+            content_encoding: Default::default(),
             title: title.into(),
             content: "Body".into(),
             template_id: None,
@@ -5685,6 +6119,7 @@ mod obts_tests {
         let agent = AuthContext::new(ContextName::new("agent"), "mcp_token:planner".into());
         let other = AuthContext::new(ContextName::new("agent"), "mcp_token:other".into());
         let replace = |revision: &str, content: String| UpdateNoteRequest {
+            content_encoding: Default::default(),
             content: Some(content),
             content_patch: None,
             tags: None,
@@ -5697,6 +6132,8 @@ mod obts_tests {
                 .create_vault_file(
                     &agent,
                     NewNoteRequest {
+                        path: None,
+                        content_encoding: Default::default(),
                         title: "Broken".into(),
                         content: r#"{"nodes":[{"id":"a"}]}"#.into(),
                         template_id: None,
@@ -5711,6 +6148,8 @@ mod obts_tests {
             .create_vault_file(
                 &agent,
                 NewNoteRequest {
+                    path: None,
+                    content_encoding: Default::default(),
                     title: "Plan".into(),
                     content: r#"{"nodes":[{"id":"a1","type":"text","text":"Step one","x":0,"y":0,"width":200,"height":60}],"edges":[]}"#.into(),
                     template_id: None,
@@ -6302,6 +6741,7 @@ mod reference_tests {
                     &admin(),
                     &id,
                     UpdateNoteRequest {
+                        content_encoding: Default::default(),
                         content: Some(
                             "---\nuid: 01JF8Z3T9K4Q7X2V6MB1NC5RTA\n---\n\nEdited\n".into()
                         ),
@@ -6320,6 +6760,7 @@ mod reference_tests {
                 &admin(),
                 &id,
                 UpdateNoteRequest {
+                    content_encoding: Default::default(),
                     content: Some("---\nuid: 01JF8Z3T9K4Q7X2V6MB1NC5RTA\n---\n\nEdited\n".into()),
                     content_patch: None,
                     tags: None,
@@ -6834,5 +7275,726 @@ mod image_tests {
         assert_eq!((asset.original_width, asset.original_height), (1200, 600));
         assert!(asset.size_bytes < asset.original_size_bytes);
         assert_eq!(asset.summary().width, 300);
+    }
+}
+
+/// Files the bridge stores without parsing them: exact paths, exact bytes, no
+/// managed metadata and no projection.
+#[cfg(test)]
+mod opaque_file_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use tempfile::tempdir;
+
+    use super::{
+        ReferenceSelection, ResolvedFileReference, ServiceError, VaultBridgeService,
+        VaultFileReadOptions,
+    };
+    use crate::authorization::{AccessMatcher, AccessPolicy, AccessRule, AuthContext, ContextName};
+    use crate::batch_api::{ApplyVaultChangesRequest, VaultChangeItem};
+    use crate::filesystem::FilesystemSource;
+    use crate::new_note::{ContentEncoding, NewNoteFileType, NewNoteRequest, UpdateNoteRequest};
+    use crate::store::{VaultStore, whole_file_revision, whole_file_revision_bytes};
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        store: VaultStore,
+        service: VaultBridgeService,
+        auth: AuthContext,
+    }
+
+    async fn fixture(policy: AccessPolicy) -> Fixture {
+        let store = VaultStore::new(10);
+        store
+            .set_authorization_config(BTreeMap::from([("agent".to_string(), policy)]))
+            .await;
+        let root = tempdir().unwrap();
+        let source = Arc::new(FilesystemSource::new(root.path()).unwrap());
+        let service = VaultBridgeService::new_with_filesystem(store.clone(), source, None);
+        let auth = AuthContext::new(ContextName::new("agent"), "test:agent".into());
+        Fixture {
+            root,
+            store,
+            service,
+            auth,
+        }
+    }
+
+    fn full_policy() -> AccessPolicy {
+        AccessPolicy {
+            read: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            create: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            edit: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            folders: crate::authorization::FolderPolicy {
+                create: vec![AccessRule::allow(AccessMatcher::allow_all())],
+                rename: vec![AccessRule::allow(AccessMatcher::allow_all())],
+                r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+                delete: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            },
+            ..AccessPolicy::default()
+        }
+    }
+
+    fn write_request(path: &str, content: &str) -> NewNoteRequest {
+        NewNoteRequest {
+            title: String::new(),
+            content: content.to_string(),
+            template_id: None,
+            file_type: NewNoteFileType::Md,
+            folder: None,
+            path: Some(path.to_string()),
+            content_encoding: ContentEncoding::Text,
+        }
+    }
+
+    fn plugin_dir(fixture: &Fixture) {
+        std::fs::create_dir_all(fixture.root.path().join(".obsidian/plugins/wingman")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn creates_js_json_and_css_files_at_their_exact_paths() {
+        let fixture = fixture(full_policy()).await;
+        plugin_dir(&fixture);
+        for (path, content) in [
+            (
+                ".obsidian/plugins/wingman/main.js",
+                "module.exports = {};\n",
+            ),
+            (
+                ".obsidian/plugins/wingman/manifest.json",
+                "{\"id\":\"wingman\"}\n",
+            ),
+            (
+                ".obsidian/plugins/wingman/styles.css",
+                ".wingman { color: red; }\n",
+            ),
+        ] {
+            let response = fixture
+                .service
+                .create_vault_file(&fixture.auth, write_request(path, content))
+                .await
+                .unwrap();
+            assert_eq!(response.id.as_str(), path);
+            assert_eq!(response.file_type, NewNoteFileType::Other);
+            assert!(!response.indexed_as_note);
+            assert_eq!(response.revision, whole_file_revision(content));
+            assert_eq!(
+                std::fs::read_to_string(fixture.root.path().join(path)).unwrap(),
+                content
+            );
+        }
+        // Nothing opaque is projected: the file is only ever read from disk.
+        assert!(
+            fixture
+                .store
+                .get_vault_file_for_policy(
+                    &fixture.auth,
+                    &crate::model::NoteId::new(".obsidian/plugins/wingman/main.js")
+                )
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn creates_a_binary_file_from_base64() {
+        let fixture = fixture(full_policy()).await;
+        std::fs::create_dir_all(fixture.root.path().join("Attachments/fonts")).unwrap();
+        let bytes = [0x00u8, 0xff, 0x10, 0x80, b'o', b'b'];
+        let mut request = write_request("Attachments/fonts/glyphs.woff2", "");
+        request.content = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        };
+        request.content_encoding = ContentEncoding::Base64;
+        let response = fixture
+            .service
+            .create_vault_file(&fixture.auth, request)
+            .await
+            .unwrap();
+        assert_eq!(response.revision, whole_file_revision_bytes(&bytes));
+        assert_eq!(
+            std::fs::read(fixture.root.path().join("Attachments/fonts/glyphs.woff2")).unwrap(),
+            bytes
+        );
+        // The file type follows the path, not the requested managed kind.
+        assert_eq!(response.file_type, NewNoteFileType::Other);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_path_outside_the_create_right() {
+        let policy = AccessPolicy {
+            read: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            create: vec![AccessRule::allow(AccessMatcher {
+                path_prefix: Some("00New/".to_string()),
+                ..AccessMatcher::default()
+            })],
+            ..AccessPolicy::default()
+        };
+        let fixture = fixture(policy).await;
+        plugin_dir(&fixture);
+        let error = fixture
+            .service
+            .create_vault_file(
+                &fixture.auth,
+                write_request(".obsidian/plugins/wingman/main.js", "x"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ServiceError::Write(crate::new_note::WriteError::PolicyDenied { .. })
+        ));
+        assert!(
+            !fixture
+                .root
+                .path()
+                .join(".obsidian/plugins/wingman/main.js")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_an_extension_the_create_right_does_not_grant() {
+        let policy = AccessPolicy {
+            read: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            create: vec![AccessRule::allow(AccessMatcher {
+                extensions: vec!["md".to_string()],
+                ..AccessMatcher::default()
+            })],
+            ..AccessPolicy::default()
+        };
+        let fixture = fixture(policy).await;
+        plugin_dir(&fixture);
+        let error = fixture
+            .service
+            .create_vault_file(
+                &fixture.auth,
+                write_request(".obsidian/plugins/wingman/main.js", "x"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ServiceError::Write(crate::new_note::WriteError::PolicyDenied { .. })
+        ));
+        // The same right does allow the extension it names.
+        let created = fixture
+            .service
+            .create_vault_file(
+                &fixture.auth,
+                write_request(".obsidian/plugins/wingman/README.md", "# Wingman\n"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.file_type, NewNoteFileType::Md);
+    }
+
+    #[tokio::test]
+    async fn refuses_excluded_image_and_missing_parent_paths() {
+        let fixture = fixture(full_policy()).await;
+        for (path, expected) in [
+            (".obts/state.json", "excluded"),
+            (".git/config", "excluded"),
+            (".obsidian/plugins/obts/main.js", "excluded"),
+            ("Attachments/diagram.png", "never written"),
+            ("Missing/folder/main.js", "does not exist"),
+        ] {
+            let error = fixture
+                .service
+                .create_vault_file(&fixture.auth, write_request(path, "x"))
+                .await
+                .unwrap_err();
+            let message = match error {
+                ServiceError::Write(error) => error.to_string(),
+                other => other.to_string(),
+            };
+            assert!(
+                message.contains(expected),
+                "{path}: expected '{expected}' in '{message}'"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_back_text_and_base64_bodies() {
+        let fixture = fixture(full_policy()).await;
+        std::fs::create_dir_all(fixture.root.path().join(".obsidian/plugins/wingman")).unwrap();
+        let text = "module.exports = { ok: true };\n";
+        let created = fixture
+            .service
+            .create_vault_file(
+                &fixture.auth,
+                write_request(".obsidian/plugins/wingman/main.js", text),
+            )
+            .await
+            .unwrap();
+
+        let read = fixture
+            .service
+            .read_vault_file(
+                &fixture.auth,
+                ResolvedFileReference {
+                    id: created.id.clone(),
+                    selection: None,
+                },
+                VaultFileReadOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.read.encoding, ContentEncoding::Text);
+        assert_eq!(read.read.content.as_deref(), Some(text));
+        assert!(read.read.content_base64.is_none());
+        assert_eq!(read.read.file_type, NewNoteFileType::Other);
+
+        let bytes = [0x00u8, 0xfe, 0x7f, b'b', b'i', b'n'];
+        std::fs::create_dir_all(fixture.root.path().join("Attachments")).unwrap();
+        let mut request = write_request("Attachments/blob.bin", "");
+        request.content = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        };
+        request.content_encoding = ContentEncoding::Base64;
+        let created = fixture
+            .service
+            .create_vault_file(&fixture.auth, request)
+            .await
+            .unwrap();
+        let read = fixture
+            .service
+            .read_vault_file(
+                &fixture.auth,
+                super::ResolvedFileReference {
+                    id: created.id.clone(),
+                    selection: None,
+                },
+                VaultFileReadOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.read.encoding, ContentEncoding::Base64);
+        assert!(read.read.content.is_none());
+        let expected_base64 = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        };
+        assert_eq!(
+            read.read.content_base64.as_deref(),
+            Some(expected_base64.as_str())
+        );
+        assert_eq!(read.read.revision, whole_file_revision_bytes(&bytes));
+    }
+
+    #[tokio::test]
+    async fn an_opaque_read_refuses_a_selection() {
+        let fixture = fixture(full_policy()).await;
+        std::fs::create_dir_all(fixture.root.path().join(".obsidian/plugins/wingman")).unwrap();
+        fixture
+            .service
+            .create_vault_file(
+                &fixture.auth,
+                write_request(".obsidian/plugins/wingman/main.js", "one\ntwo\n"),
+            )
+            .await
+            .unwrap();
+        let error = fixture
+            .service
+            .read_vault_file(
+                &fixture.auth,
+                ResolvedFileReference {
+                    id: crate::model::NoteId::new(".obsidian/plugins/wingman/main.js"),
+                    selection: Some(ReferenceSelection::Lines(crate::reference::LineRange {
+                        start: 1,
+                        end: 1,
+                    })),
+                },
+                VaultFileReadOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ServiceError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn edits_an_opaque_file_with_the_expected_revision() {
+        let fixture = fixture(full_policy()).await;
+        std::fs::create_dir_all(fixture.root.path().join(".obsidian/plugins/wingman")).unwrap();
+        let created = fixture
+            .service
+            .create_vault_file(
+                &fixture.auth,
+                write_request(".obsidian/plugins/wingman/main.js", "v1\n"),
+            )
+            .await
+            .unwrap();
+
+        let missing = fixture
+            .service
+            .edit_vault_file(
+                &fixture.auth,
+                &created.id,
+                UpdateNoteRequest {
+                    content: Some("v2\n".to_string()),
+                    content_patch: None,
+                    tags: None,
+                    metadata: None,
+                    expected_revision: None,
+                    content_encoding: ContentEncoding::Text,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            missing,
+            ServiceError::Write(crate::new_note::WriteError::PreconditionRequired)
+        ));
+
+        let stale = fixture
+            .service
+            .edit_vault_file(
+                &fixture.auth,
+                &created.id,
+                UpdateNoteRequest {
+                    content: Some("v2\n".to_string()),
+                    content_patch: None,
+                    tags: None,
+                    metadata: None,
+                    expected_revision: Some(whole_file_revision("another body")),
+                    content_encoding: ContentEncoding::Text,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            stale,
+            ServiceError::Write(crate::new_note::WriteError::RevisionMismatch)
+        ));
+
+        let patched = fixture
+            .service
+            .edit_vault_file(
+                &fixture.auth,
+                &created.id,
+                UpdateNoteRequest {
+                    content: None,
+                    content_patch: Some(vec![crate::new_note::ContentPatchOperation::Append {
+                        text: "tail".to_string(),
+                    }]),
+                    tags: None,
+                    metadata: None,
+                    expected_revision: Some(created.revision.clone()),
+                    content_encoding: ContentEncoding::Text,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(patched, ServiceError::Write(_)));
+
+        let response = fixture
+            .service
+            .edit_vault_file(
+                &fixture.auth,
+                &created.id,
+                UpdateNoteRequest {
+                    content: Some("v2\n".to_string()),
+                    content_patch: None,
+                    tags: None,
+                    metadata: None,
+                    expected_revision: Some(created.revision.clone()),
+                    content_encoding: ContentEncoding::Text,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.revision, whole_file_revision("v2\n"));
+        assert_eq!(
+            std::fs::read_to_string(
+                fixture
+                    .root
+                    .path()
+                    .join(".obsidian/plugins/wingman/main.js")
+            )
+            .unwrap(),
+            "v2\n"
+        );
+        // Still not projected after the edit.
+        assert!(
+            fixture
+                .store
+                .get_vault_file_for_policy(
+                    &fixture.auth,
+                    &crate::model::NoteId::new(".obsidian/plugins/wingman/main.js")
+                )
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_refuses_an_opaque_file_this_context_cannot_read() {
+        let policy = AccessPolicy {
+            read: vec![AccessRule::allow(AccessMatcher {
+                path_prefix: Some("Notes/".to_string()),
+                ..AccessMatcher::default()
+            })],
+            create: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            edit: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            ..AccessPolicy::default()
+        };
+        let fixture = fixture(policy).await;
+        std::fs::create_dir_all(fixture.root.path().join(".obsidian/plugins/wingman")).unwrap();
+        let created = fixture
+            .service
+            .create_vault_file(
+                &fixture.auth,
+                write_request(".obsidian/plugins/wingman/main.js", "v1\n"),
+            )
+            .await
+            .unwrap();
+        let error = fixture
+            .service
+            .edit_vault_file(
+                &fixture.auth,
+                &created.id,
+                UpdateNoteRequest {
+                    content: Some("v2\n".to_string()),
+                    content_patch: None,
+                    tags: None,
+                    metadata: None,
+                    expected_revision: Some(created.revision.clone()),
+                    content_encoding: ContentEncoding::Text,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ServiceError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn a_batch_writes_three_files_as_one_commit() {
+        let fixture = fixture(full_policy()).await;
+        // A folder item creates one folder: its parent has to exist, exactly as
+        // it does in a real vault that already carries `.obsidian/`.
+        std::fs::create_dir_all(fixture.root.path().join(".obsidian/plugins")).unwrap();
+        let batch = ApplyVaultChangesRequest {
+            dry_run: false,
+            items: vec![
+                VaultChangeItem::CreateFolder {
+                    path: ".obsidian/plugins/lighttable".to_string(),
+                },
+                VaultChangeItem::WriteFile {
+                    path: ".obsidian/plugins/lighttable/main.js".to_string(),
+                    content: "module.exports = {};\n".to_string(),
+                    content_encoding: ContentEncoding::Text,
+                    expected_revision: None,
+                },
+                VaultChangeItem::WriteFile {
+                    path: ".obsidian/plugins/lighttable/manifest.json".to_string(),
+                    content: "{\"id\":\"lighttable\"}\n".to_string(),
+                    content_encoding: ContentEncoding::Text,
+                    expected_revision: None,
+                },
+                VaultChangeItem::WriteFile {
+                    path: ".obsidian/plugins/lighttable/styles.css".to_string(),
+                    content: ".lighttable {}\n".to_string(),
+                    content_encoding: ContentEncoding::Text,
+                    expected_revision: None,
+                },
+            ],
+        };
+        let response = fixture
+            .service
+            .apply_vault_changes(&fixture.auth, batch)
+            .await
+            .unwrap();
+        assert_eq!(response.status, "applied");
+        assert_eq!(response.items_applied, 4);
+        assert_eq!(
+            response.summary.written_files,
+            vec![
+                ".obsidian/plugins/lighttable/main.js".to_string(),
+                ".obsidian/plugins/lighttable/manifest.json".to_string(),
+                ".obsidian/plugins/lighttable/styles.css".to_string(),
+            ]
+        );
+        assert!(response.commit_trailers.iter().any(|trailer| {
+            trailer.key == crate::batch_api::BATCH_ORIGIN_TRAILER
+                && trailer.value == crate::batch_api::BATCH_ORIGIN_VALUE
+        }));
+        assert!(response.commit_trailers.iter().any(|trailer| {
+            trailer.key == crate::batch_api::BATCH_ID_TRAILER && trailer.value == response.batch_id
+        }));
+        for (path, content) in [
+            (
+                ".obsidian/plugins/lighttable/main.js",
+                "module.exports = {};\n",
+            ),
+            (
+                ".obsidian/plugins/lighttable/manifest.json",
+                "{\"id\":\"lighttable\"}\n",
+            ),
+            (
+                ".obsidian/plugins/lighttable/styles.css",
+                ".lighttable {}\n",
+            ),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(fixture.root.path().join(path)).unwrap(),
+                content,
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_write_of_identical_bytes_is_a_no_op() {
+        let fixture = fixture(full_policy()).await;
+        std::fs::create_dir_all(fixture.root.path().join(".obsidian/plugins/wingman")).unwrap();
+        let created = fixture
+            .service
+            .create_vault_file(
+                &fixture.auth,
+                write_request(".obsidian/plugins/wingman/main.js", "same\n"),
+            )
+            .await
+            .unwrap();
+        let response = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                ApplyVaultChangesRequest {
+                    dry_run: false,
+                    items: vec![VaultChangeItem::WriteFile {
+                        path: ".obsidian/plugins/wingman/main.js".to_string(),
+                        content: "same\n".to_string(),
+                        content_encoding: ContentEncoding::Text,
+                        expected_revision: Some(created.revision.clone()),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        assert!(response.summary.written_files.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(
+                fixture
+                    .root
+                    .path()
+                    .join(".obsidian/plugins/wingman/main.js")
+            )
+            .unwrap(),
+            "same\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_write_with_a_stale_revision_is_412() {
+        let fixture = fixture(full_policy()).await;
+        std::fs::create_dir_all(fixture.root.path().join(".obsidian/plugins/wingman")).unwrap();
+        fixture
+            .service
+            .create_vault_file(
+                &fixture.auth,
+                write_request(".obsidian/plugins/wingman/main.js", "old\n"),
+            )
+            .await
+            .unwrap();
+        let error = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                ApplyVaultChangesRequest {
+                    dry_run: false,
+                    items: vec![VaultChangeItem::WriteFile {
+                        path: ".obsidian/plugins/wingman/main.js".to_string(),
+                        content: "new\n".to_string(),
+                        content_encoding: ContentEncoding::Text,
+                        expected_revision: Some(whole_file_revision("stale")),
+                    }],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ServiceError::Write(crate::new_note::WriteError::RevisionMismatch)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(
+                fixture
+                    .root
+                    .path()
+                    .join(".obsidian/plugins/wingman/main.js")
+            )
+            .unwrap(),
+            "old\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_write_file_refuses_a_managed_path_and_an_excluded_path() {
+        let fixture = fixture(full_policy()).await;
+        for (path, expected) in [
+            ("Notes/Note.md", "use create_vault_file or edit_vault_file"),
+            ("Board.canvas", "use create_vault_file or edit_vault_file"),
+            (".obts/state.json", "excluded"),
+        ] {
+            let error = fixture
+                .service
+                .apply_vault_changes(
+                    &fixture.auth,
+                    ApplyVaultChangesRequest {
+                        dry_run: false,
+                        items: vec![VaultChangeItem::WriteFile {
+                            path: path.to_string(),
+                            content: "x".to_string(),
+                            content_encoding: ContentEncoding::Text,
+                            expected_revision: None,
+                        }],
+                    },
+                )
+                .await
+                .unwrap_err();
+            let ServiceError::Write(crate::new_note::WriteError::BatchItemsFailed {
+                failures, ..
+            }) = error
+            else {
+                panic!("expected a batch failure for {path}, got {error}");
+            };
+            assert!(
+                failures[0].reason.contains(expected),
+                "{path}: {}",
+                failures[0].reason
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_create_refuses_a_missing_parent_folder() {
+        let fixture = fixture(full_policy()).await;
+        let error = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                ApplyVaultChangesRequest {
+                    dry_run: false,
+                    items: vec![VaultChangeItem::WriteFile {
+                        path: "Plugins/nowhere/main.js".to_string(),
+                        content: "x".to_string(),
+                        content_encoding: ContentEncoding::Text,
+                        expected_revision: None,
+                    }],
+                },
+            )
+            .await
+            .unwrap_err();
+        let ServiceError::Write(crate::new_note::WriteError::BatchItemsFailed { failures, .. }) =
+            error
+        else {
+            panic!("expected a batch failure, got {error}");
+        };
+        assert!(failures[0].reason.contains("does not exist"));
     }
 }

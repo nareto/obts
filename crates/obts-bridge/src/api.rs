@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use axum::extract::DefaultBodyLimit;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
@@ -364,7 +365,7 @@ impl ApiError {
             Self::PayloadTooLarge(message) => ErrorMetadata::new(
                 ErrorCategory::Validation,
                 false,
-                "export limit exceeded",
+                "payload too large",
                 message,
             )
             .with_http_status(413),
@@ -528,6 +529,8 @@ pub async fn serve(state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
 
 pub fn app_router(state: AppState) -> Router {
     let mcp_state = state.mcp.clone();
+    let body_limit = state.runtime_config.writes_config().max_request_bytes;
+    let write_body_limit = DefaultBodyLimit::max(body_limit);
     let mut router = Router::new()
         .route("/api/v1/notes/recent", get(recent_notes))
         .route("/api/v1/notes/query", post(query_notes))
@@ -535,7 +538,10 @@ pub fn app_router(state: AppState) -> Router {
         .route("/api/v1/notes/get", post(get_note_lookup))
         .route("/api/v1/notes", post(create_note))
         .route("/api/v1/notes/{*id}", get(get_note).put(update_note))
-        .route("/api/v1/vault-files", post(create_vault_file_endpoint))
+        .route(
+            "/api/v1/vault-files",
+            post(create_vault_file_endpoint).layer(write_body_limit),
+        )
         .route("/api/v1/vault-files/move", post(move_vault_file_endpoint))
         .route(
             "/api/v1/vault-files/rename",
@@ -545,7 +551,10 @@ pub fn app_router(state: AppState) -> Router {
             "/api/v1/vault-files/tags",
             post(update_vault_file_tags_endpoint),
         )
-        .route("/api/v1/vault-changes", post(apply_vault_changes_endpoint))
+        .route(
+            "/api/v1/vault-changes",
+            post(apply_vault_changes_endpoint).layer(write_body_limit),
+        )
         .route("/api/v1/vault-folders", post(create_vault_folder_endpoint))
         .route(
             "/api/v1/vault-folders/rename",
@@ -565,7 +574,9 @@ pub fn app_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/vault-files/{*id}",
-            get(get_vault_file_endpoint).put(edit_vault_file_endpoint),
+            get(get_vault_file_endpoint)
+                .put(edit_vault_file_endpoint)
+                .layer(write_body_limit),
         )
         .route("/api/v1/search", get(search_notes))
         .route("/api/v1/neighbors/{*id}", get(get_neighbors))
@@ -619,7 +630,39 @@ async fn authorize_from_headers(
 }
 
 fn decode_json<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
-    let Json(payload) = payload.map_err(|rejection| ApiError::BadRequest(rejection.body_text()))?;
+    decode_json_body(payload, None)
+}
+
+/// Decodes a JSON body of a write route, naming the configured body limit in the
+/// 413 a caller gets when the body is too large.
+fn decode_write_json<T>(
+    state: &AppState,
+    payload: Result<Json<T>, JsonRejection>,
+) -> Result<T, ApiError> {
+    decode_json_body(
+        payload,
+        Some(state.runtime_config.writes_config().max_request_bytes),
+    )
+}
+
+fn decode_json_body<T>(
+    payload: Result<Json<T>, JsonRejection>,
+    body_limit_bytes: Option<usize>,
+) -> Result<T, ApiError> {
+    let Json(payload) = payload.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            let limit = match body_limit_bytes {
+                Some(limit) => {
+                    format!("the configured writes.max_request_bytes limit of {limit} bytes")
+                }
+                None => "the configured request body limit".to_string(),
+            };
+            return ApiError::PayloadTooLarge(format!(
+                "the request body exceeds {limit}; send fewer or smaller items, or raise the limit"
+            ));
+        }
+        ApiError::BadRequest(rejection.body_text())
+    })?;
     Ok(payload)
 }
 
@@ -1018,7 +1061,7 @@ async fn create_vault_file_endpoint(
     payload: Result<Json<NewNoteRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let auth = auth_from_headers(&state, &headers).await?;
-    let request = decode_json(payload)?;
+    let request = decode_write_json(&state, payload)?;
     let response = state
         .service
         .create_vault_file(&auth, request)
@@ -1238,7 +1281,7 @@ async fn edit_vault_file_endpoint(
     payload: Result<Json<UpdateNoteRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let auth = auth_from_headers(&state, &headers).await?;
-    let request = decode_json(payload)?;
+    let request = decode_write_json(&state, payload)?;
     let file_id = state
         .service
         .resolve_file_id(&auth, &id)
@@ -1312,7 +1355,7 @@ async fn apply_vault_changes_endpoint(
     payload: Result<Json<crate::batch_api::ApplyVaultChangesRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let auth = auth_from_headers(&state, &headers).await?;
-    let request = decode_json(payload)?;
+    let request = decode_write_json(&state, payload)?;
     let response = state
         .service
         .apply_vault_changes(&auth, request)
@@ -2045,6 +2088,67 @@ mod tests {
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["id"], json!("Areas/Renamed.md"));
         assert_eq!(body["status"], json!("renamed"));
+    }
+
+    #[tokio::test]
+    async fn a_write_body_above_the_configured_limit_is_413() {
+        let root = tempdir().unwrap();
+        let source = std::sync::Arc::new(FilesystemSource::new(root.path()).unwrap());
+        let (mut state, _store) = relocation_state(&source).await;
+        state.runtime_config = RuntimeConfigState::for_tests(&AppConfig {
+            contexts: BTreeMap::from([("admin".to_string(), AccessPolicy::admin())]),
+            writes: crate::config::WritesConfig {
+                max_request_bytes: 256,
+                ..crate::config::WritesConfig::default()
+            },
+            ..AppConfig::default()
+        });
+        let app = app_router(state);
+
+        let oversized = json!({
+            "items": [{
+                "op": "write_file",
+                "path": "Plugins/main.js",
+                "content": "x".repeat(4096),
+            }]
+        })
+        .to_string();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/vault-changes")
+                    .header("x-api-key", "secret-token")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(oversized))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["message"], json!("payload too large"));
+        assert_eq!(body["httpStatus"], json!(413));
+        assert!(
+            body["description"]
+                .as_str()
+                .unwrap()
+                .contains("writes.max_request_bytes"),
+            "{body}"
+        );
+
+        // A body that fits is decoded normally.
+        let response = app
+            .oneshot(
+                Request::post("/api/v1/vault-changes")
+                    .header("x-api-key", "secret-token")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"items": []}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

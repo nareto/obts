@@ -1,16 +1,17 @@
-//! The batch tool: many non-content vault changes in one authorized call.
+//! The batch tool: many vault changes in one authorized call.
 //!
 //! A batch is a list of items that are validated against the same rights as the
 //! single-item operations, applied in a fixed order, and committed as one local
-//! change. It carries no content, so it cannot change what a note says; the only
-//! bytes it touches are link rewrites and the tag lists its items name.
+//! change. The only item that carries content is `write_file`, which writes a
+//! whole file the bridge does not parse; notes, Bases and canvases keep their own
+//! tools, which preserve managed frontmatter and protected tags.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use crate::headless::{CommitTrailer, LocalRenamePair};
-use crate::new_note::WriteError;
+use crate::new_note::{ContentEncoding, WriteError};
 
 /// Trailer naming the producer of a batch commit.
 pub const BATCH_ORIGIN_TRAILER: &str = "Obts-Origin";
@@ -25,6 +26,16 @@ pub const BATCH_ORIGIN_VALUE: &str = "bridge batch";
 pub enum VaultChangeItem {
     CreateFolder {
         path: String,
+    },
+    /// Create-or-replace one whole file at an exact path. Only a file the bridge
+    /// does not parse (not `md`, `base` or `canvas`) may be written this way.
+    WriteFile {
+        path: String,
+        content: String,
+        #[serde(default)]
+        content_encoding: ContentEncoding,
+        #[serde(default)]
+        expected_revision: Option<String>,
     },
     MoveFile {
         id: String,
@@ -64,6 +75,7 @@ impl VaultChangeItem {
     pub fn operation(&self) -> &'static str {
         match self {
             Self::CreateFolder { .. } => "create_folder",
+            Self::WriteFile { .. } => "write_file",
             Self::MoveFile { .. } => "move_file",
             Self::RenameFile { .. } => "rename_file",
             Self::RenameFolder { .. } => "rename_folder",
@@ -77,6 +89,7 @@ impl VaultChangeItem {
     pub fn target(&self) -> &str {
         match self {
             Self::CreateFolder { path }
+            | Self::WriteFile { path, .. }
             | Self::RenameFolder { path, .. }
             | Self::MoveFolder { path, .. }
             | Self::DeleteFolder { path } => path,
@@ -87,15 +100,17 @@ impl VaultChangeItem {
     }
 
     /// The order items are applied in: folders that will receive files first,
-    /// then file moves and renames, then folder renames and moves, then tag
-    /// changes, and folder deletions last, once nothing lives there.
+    /// then files written into them, then file moves and renames, then folder
+    /// renames and moves, then tag changes, and folder deletions last, once
+    /// nothing lives there.
     fn phase(&self) -> u8 {
         match self {
             Self::CreateFolder { .. } => 0,
-            Self::MoveFile { .. } | Self::RenameFile { .. } => 1,
-            Self::RenameFolder { .. } | Self::MoveFolder { .. } => 2,
-            Self::UpdateTags { .. } => 3,
-            Self::DeleteFolder { .. } => 4,
+            Self::WriteFile { .. } => 1,
+            Self::MoveFile { .. } | Self::RenameFile { .. } => 2,
+            Self::RenameFolder { .. } | Self::MoveFolder { .. } => 3,
+            Self::UpdateTags { .. } => 4,
+            Self::DeleteFolder { .. } => 5,
         }
     }
 }
@@ -118,6 +133,8 @@ pub struct VaultChangeSummary {
     pub destination_folders: BTreeMap<String, usize>,
     /// Files whose content would change and that this context may read.
     pub readable_files: Vec<String>,
+    /// Files a `write_file` item would create or replace.
+    pub written_files: Vec<String>,
     pub rewritten_unreadable_count: usize,
 }
 

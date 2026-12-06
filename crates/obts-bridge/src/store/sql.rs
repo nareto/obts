@@ -293,6 +293,7 @@ impl VaultStore {
         }
         let file = self.sql_body(id.as_str(), &revision).await?;
         Ok(VaultFile {
+            encoding: crate::new_note::ContentEncoding::Text,
             _body_lease: file.lease.clone(),
             id: id.clone(),
             revision: whole_file_revision(&file.content),

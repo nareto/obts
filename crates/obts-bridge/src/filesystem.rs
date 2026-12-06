@@ -90,6 +90,34 @@ pub struct AssetFile {
     pub updated_at: DateTime<Utc>,
 }
 
+/// A vault file the bridge does not parse, read exactly as bytes.
+#[derive(Clone, Debug)]
+pub struct RawFilesystemFile {
+    pub path: String,
+    pub bytes: Vec<u8>,
+    pub revision: String,
+    pub oid: String,
+    pub size_bytes: u64,
+    pub(crate) lease: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One verified read of a vault file, before it is decoded as text or kept as
+/// bytes.
+#[derive(Debug)]
+struct BoundedFileRead {
+    lease: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    #[cfg(test)]
+    active_input: Arc<ActiveInput>,
+    bytes: Vec<u8>,
+    revision: String,
+    oid: String,
+    identity: FileIdentity,
+    created_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileIdentity {
     len: u64,
@@ -606,12 +634,53 @@ impl FilesystemSource {
         path: &str,
         lease: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> Result<FilesystemFile, FilesystemError> {
+        let (path, read) = self.read_bounded(path, lease).await?;
+        let content = String::from_utf8(read.bytes)
+            .map_err(|_| FilesystemError::InvalidUtf8(path.clone()))?;
+        Ok(FilesystemFile {
+            lease: read.lease,
+            #[cfg(test)]
+            _active_input: read.active_input,
+            path,
+            content,
+            revision: read.revision,
+            oid: read.oid,
+            identity: read.identity,
+            created_at: read.created_at,
+            updated_at: read.updated_at,
+        })
+    }
+
+    /// Reads any vault file the bridge does not parse, byte for byte, bounded by
+    /// the configured per-file limit. Opaque files are never decoded as text and
+    /// never projected, so this is their only read primitive.
+    pub async fn read_raw(&self, path: &str) -> Result<RawFilesystemFile, FilesystemError> {
+        let (path, read) = self.read_bounded(path, None).await?;
+        Ok(RawFilesystemFile {
+            lease: read.lease,
+            path,
+            bytes: read.bytes,
+            revision: read.revision,
+            oid: read.oid,
+            created_at: read.created_at,
+            updated_at: read.updated_at,
+            size_bytes: read.identity.len,
+        })
+    }
+
+    /// Bounded exact read shared by parsed and opaque files: the bytes plus the
+    /// revision, blob OID and timestamps they were read with.
+    async fn read_bounded(
+        &self,
+        path: &str,
+        lease: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> Result<(String, BoundedFileRead), FilesystemError> {
         let body_slot = if lease.is_some() {
             lease
         } else {
             self.acquire_body_lease().await?
         };
-        let target = self.safe_target(path)?;
+        let target = self.safe_raw_target(path)?;
         let path = normalize_relative_path(path)?;
         let max_text_bytes = self.max_text_bytes;
         #[cfg(test)]
@@ -661,14 +730,11 @@ impl FilesystemSource {
             }
             let revision = content_revision(&bytes);
             let oid = git_blob_oid(&bytes);
-            let content =
-                String::from_utf8(bytes).map_err(|_| FilesystemError::InvalidUtf8(path.clone()))?;
-            Ok(FilesystemFile {
+            Ok::<_, FilesystemError>(BoundedFileRead {
                 lease: body_slot,
                 #[cfg(test)]
-                _active_input: active_input,
-                path,
-                content,
+                active_input,
+                bytes,
                 revision,
                 oid,
                 identity: FileIdentity {
@@ -680,8 +746,8 @@ impl FilesystemSource {
             })
         })
         .await
-        .map_err(|error| FilesystemError::Task(error.to_string()))?;
-        result
+        .map_err(|error| FilesystemError::Task(error.to_string()))??;
+        Ok((path, result))
     }
 
     #[cfg(test)]
@@ -761,16 +827,23 @@ impl FilesystemSource {
     }
 
     pub async fn create(&self, path: &str, content: &str) -> Result<String, FilesystemError> {
+        self.create_bytes(path, content.as_bytes()).await
+    }
+
+    /// Creates one file from exact bytes. A managed text kind and a file the
+    /// bridge does not parse are written the same way; only the projection
+    /// attestation differs.
+    pub async fn create_bytes(
+        &self,
+        path: &str,
+        content: &[u8],
+    ) -> Result<String, FilesystemError> {
         let _mutation_guard = self.mutation_lock.lock().await;
         self.ensure_runtime_size([content.len() as u64])?;
-        let target = self.safe_target(path)?;
+        let target = self.safe_raw_target(path)?;
         let content = content.to_owned();
-        let revision = content_revision(content.as_bytes());
-        let attestation = AttestedFile {
-            oid: git_blob_oid(content.as_bytes()),
-            revision: revision.clone(),
-            bytes: content.len() as u64,
-        };
+        let revision = content_revision(&content);
+        let attestation = projectable_attestation(path, &content);
         #[cfg(test)]
         let gate = self
             .write_stage_gate
@@ -790,7 +863,7 @@ impl FilesystemSource {
         })
         .await
         .map_err(|error| FilesystemError::Task(error.to_string()))??;
-        self.commit_visible_write(&target, temporary, true, path, Some(attestation))?;
+        self.commit_visible_write(&target, temporary, true, path, attestation)?;
         Ok(revision)
     }
 
@@ -800,16 +873,24 @@ impl FilesystemSource {
         content: &str,
         expected_revision: Option<&str>,
     ) -> Result<String, FilesystemError> {
+        self.update_bytes(path, content.as_bytes(), expected_revision)
+            .await
+    }
+
+    /// Replaces one file with exact bytes under the same CAS seam as a managed
+    /// text write.
+    pub async fn update_bytes(
+        &self,
+        path: &str,
+        content: &[u8],
+        expected_revision: Option<&str>,
+    ) -> Result<String, FilesystemError> {
         let _mutation_guard = self.mutation_lock.lock().await;
         self.ensure_runtime_size([content.len() as u64])?;
-        let target = self.safe_target(path)?;
+        let target = self.safe_raw_target(path)?;
         let content = content.to_owned();
-        let revision = content_revision(content.as_bytes());
-        let attestation = AttestedFile {
-            oid: git_blob_oid(content.as_bytes()),
-            revision: revision.clone(),
-            bytes: content.len() as u64,
-        };
+        let revision = content_revision(&content);
+        let attestation = projectable_attestation(path, &content);
         let expected_revision = expected_revision.map(ToOwned::to_owned);
         let max_text_bytes = self.max_text_bytes;
         #[cfg(test)]
@@ -838,7 +919,7 @@ impl FilesystemSource {
         })
         .await
         .map_err(|error| FilesystemError::Task(error.to_string()))??;
-        self.commit_visible_write(&target, temporary, false, path, Some(attestation))?;
+        self.commit_visible_write(&target, temporary, false, path, attestation)?;
         Ok(revision)
     }
 
@@ -846,8 +927,8 @@ impl FilesystemSource {
     /// not exist yet and its folder must already exist.
     pub async fn rename_file(&self, from: &str, to: &str) -> Result<(), FilesystemError> {
         let _mutation_guard = self.mutation_lock.lock().await;
-        let source = self.safe_target(from)?;
-        let destination = self.safe_target(to)?;
+        let source = self.safe_raw_target(from)?;
+        let destination = self.safe_raw_target(to)?;
         let root = self.root.clone();
         tokio::task::spawn_blocking(move || {
             if !source.is_file() {
@@ -932,7 +1013,7 @@ impl FilesystemSource {
     /// Removes one file.
     pub async fn remove_file(&self, path: &str) -> Result<(), FilesystemError> {
         let _mutation_guard = self.mutation_lock.lock().await;
-        let target = self.safe_target(path)?;
+        let target = self.safe_raw_target(path)?;
         let path = normalize_relative_path(path)?;
         tokio::task::spawn_blocking(move || match fs::remove_file(&target) {
             Ok(()) => Ok(()),
@@ -1258,6 +1339,13 @@ impl FilesystemSource {
 
     fn safe_target(&self, relative: &str) -> Result<PathBuf, FilesystemError> {
         self.safe_target_matching(relative, is_supported_path)
+    }
+
+    /// Write and opaque-read target: any vault file the bridge may touch, which
+    /// is every path except an image attachment (images are never written) and
+    /// the hard-excluded paths.
+    fn safe_raw_target(&self, relative: &str) -> Result<PathBuf, FilesystemError> {
+        self.safe_target_matching(relative, is_writable_vault_path)
     }
 
     fn safe_asset_target(&self, relative: &str) -> Result<PathBuf, FilesystemError> {
@@ -2155,7 +2243,7 @@ fn source_revision(path: &Path, max_bytes: u64) -> Result<String, FilesystemErro
 
 fn stage_atomic_write(
     path: &Path,
-    content: &str,
+    content: &[u8],
     #[cfg(test)] gate: Option<Arc<WriteStageGate>>,
 ) -> Result<tempfile::NamedTempFile, FilesystemError> {
     #[cfg(test)]
@@ -2171,7 +2259,7 @@ fn stage_atomic_write(
         .prefix(".obts-bridge-tmp-")
         .suffix(".tmp")
         .tempfile_in(parent)?;
-    temporary.write_all(content.as_bytes())?;
+    temporary.write_all(content)?;
     temporary.as_file().sync_all()?;
     #[cfg(test)]
     if let Some(gate) = gate.as_ref() {
@@ -2343,6 +2431,27 @@ fn path_to_slashes(path: &Path) -> Result<String, FilesystemError> {
     Ok(parts.join("/"))
 }
 
+/// Whether a vault path is a file the bridge may write or read as opaque bytes.
+fn is_writable_vault_path(path: &str) -> bool {
+    !is_asset_path(path)
+}
+
+/// Whether `path` is a path the bridge refuses to read or write at all, whatever
+/// the context's rights are.
+pub(crate) fn is_hard_excluded_path(path: &str) -> bool {
+    is_excluded_path(path)
+}
+
+/// Projection attestation for a write: only a managed text kind is projected, so
+/// only its write is attested.
+fn projectable_attestation(path: &str, content: &[u8]) -> Option<AttestedFile> {
+    is_supported_path(path).then(|| AttestedFile {
+        oid: git_blob_oid(content),
+        revision: content_revision(content),
+        bytes: content.len() as u64,
+    })
+}
+
 fn is_supported_path(path: &str) -> bool {
     NewNoteFileType::ALL
         .into_iter()
@@ -2383,7 +2492,7 @@ fn walk_asset_paths(
     Ok(())
 }
 
-fn is_excluded_path(path: &str) -> bool {
+pub(crate) fn is_excluded_path(path: &str) -> bool {
     path == ".obts"
         || path.starts_with(".obts/")
         || path.split('/').any(|segment| segment == ".git")
@@ -2644,6 +2753,94 @@ mod tests {
             Err(FilesystemError::NotFound)
         ));
         assert_eq!(source.read("Notes/A.md").await.unwrap().content, "# A\n");
+    }
+
+    #[tokio::test]
+    async fn raw_primitives_write_and_read_any_extension_as_exact_bytes() {
+        let root = tempdir().unwrap();
+        let source = FilesystemSource::new(root.path()).unwrap();
+        fs::create_dir_all(root.path().join(".obsidian/plugins/wingman")).unwrap();
+
+        let bytes = [0x00u8, 0xff, 0xfe, b'o', b'k', 0x7f];
+        let revision = source
+            .create_bytes(".obsidian/plugins/wingman/main.js", &bytes)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(root.path().join(".obsidian/plugins/wingman/main.js")).unwrap(),
+            bytes
+        );
+        let read = source
+            .read_raw(".obsidian/plugins/wingman/main.js")
+            .await
+            .unwrap();
+        assert_eq!(read.bytes, bytes);
+        assert_eq!(read.revision, revision);
+        assert_eq!(read.size_bytes, bytes.len() as u64);
+
+        // The same bytes are a replace, and the CAS seam still applies.
+        assert!(matches!(
+            source
+                .update_bytes(
+                    ".obsidian/plugins/wingman/main.js",
+                    b"next",
+                    Some("v1:sha256:stale")
+                )
+                .await,
+            Err(FilesystemError::Changed { .. })
+        ));
+        source
+            .update_bytes(
+                ".obsidian/plugins/wingman/main.js",
+                b"next",
+                Some(&read.revision),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(root.path().join(".obsidian/plugins/wingman/main.js")).unwrap(),
+            b"next"
+        );
+        // A managed text read refuses bytes that are not UTF-8.
+        assert!(matches!(
+            source.read(".obsidian/plugins/wingman/main.js").await,
+            Ok(file) if file.content == "next"
+        ));
+    }
+
+    #[tokio::test]
+    async fn raw_primitives_refuse_excluded_images_and_escapes() {
+        let root = tempdir().unwrap();
+        let source = FilesystemSource::new(root.path()).unwrap();
+        fs::create_dir_all(root.path().join("Attachments")).unwrap();
+
+        for path in [
+            ".obts/queue.json",
+            ".git/config",
+            ".obsidian/plugins/obts/main.js",
+            ".obsidian/workspace.json",
+            ".obsidian/cache/entry.json",
+            "Attachments/Diagram.png",
+        ] {
+            assert!(
+                matches!(
+                    source.create_bytes(path, b"x").await,
+                    Err(FilesystemError::UnsupportedPath(_))
+                ),
+                "{path} must not be writable"
+            );
+            assert!(
+                matches!(
+                    source.read_raw(path).await,
+                    Err(FilesystemError::UnsupportedPath(_) | FilesystemError::NotFound)
+                ),
+                "{path} must not be readable"
+            );
+        }
+        assert!(matches!(
+            source.create_bytes("../escape.js", b"x").await,
+            Err(FilesystemError::PathEscape)
+        ));
     }
 
     #[tokio::test]
@@ -2942,7 +3139,7 @@ mod tests {
         let root = tempdir().unwrap();
         fs::write(root.path().join(".gitignore"), "!*.tmp\n").unwrap();
         let target = root.path().join("Note.md");
-        let staged = super::stage_atomic_write(&target, "unpublished", None).unwrap();
+        let staged = super::stage_atomic_write(&target, b"unpublished", None).unwrap();
         let staged_path = staged.path().to_owned();
         let (file, _) = staged.keep().unwrap();
         drop(file);

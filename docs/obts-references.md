@@ -24,7 +24,7 @@ Example: `01JF8Z3T9K4Q7X2V6MB1NC5RTA`.
 | --- | --- | --- |
 | Markdown note (`.md`) | YAML frontmatter key `uid` | Read and written as ordinary frontmatter |
 | JSON Canvas (`.canvas`) | `metadata.frontmatter.uid` | Same place the canvas keeps its `tags` and `created_by` |
-| Bases (`.base`) and every other file | none | No frontmatter, so no uid |
+| Bases (`.base`) and every other file | none | No frontmatter, so no uid. A file the Bridge does not parse is still readable by path, and never by uid |
 
 A note or canvas gains its uid in one of four ways:
 
@@ -138,6 +138,8 @@ notes/get, neighbor, backlink, vault-file, context-seed and create-template surf
   replace.
 - A write tool refuses a reference that carries a selection, and a line selection on a canvas, a node
   selection on a note, or any selection on a surface that takes or writes the whole file is a `400`.
+  A file the Bridge does not parse (`.js`, `.json`, `.css`, binaries…) has no parsed body to select
+  from, so any selection on it is a `400`; read it whole and address it by path.
 
 `selection` for a line range:
 

@@ -40,11 +40,27 @@ pub(crate) struct PlannedUpdate {
     pub updated_at: DateTime<Utc>,
 }
 
+/// One file a batch writes verbatim at an exact path. Such a file is never
+/// parsed or projected, so it cannot ride the create/update vectors, which only
+/// enumerate the supported corpus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlannedDirectWrite {
+    pub path: String,
+    pub content: Vec<u8>,
+    /// Source revision the replacement must still match; absent for a create.
+    pub expected_revision: Option<String>,
+    pub created: bool,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Everything a relocation will do, computed before anything is written.
 #[derive(Debug, Default)]
 pub(crate) struct RelocationPlan {
     pub creates: Vec<PlannedCreate>,
     pub updates: Vec<PlannedUpdate>,
+    /// Whole-content writes of files the bridge does not parse, in batch order.
+    pub direct_writes: Vec<PlannedDirectWrite>,
     pub removes: Vec<String>,
     pub directory_creates: Vec<String>,
     pub directory_removes: Vec<String>,
@@ -61,6 +77,7 @@ impl RelocationPlan {
         let mut paths: BTreeSet<String> = BTreeSet::new();
         paths.extend(self.creates.iter().map(|create| create.path.clone()));
         paths.extend(self.updates.iter().map(|update| update.path.clone()));
+        paths.extend(self.direct_writes.iter().map(|write| write.path.clone()));
         paths.extend(self.removes.iter().cloned());
         paths.into_iter().collect()
     }
@@ -184,6 +201,30 @@ pub(crate) async fn apply_relocation(
             .map_err(|error| WriteError::InvalidUpdate {
                 reason: error.to_string(),
             })?;
+    }
+    // Direct writes land before the relocation vectors: a path the relocation
+    // moves away is skipped here, because the move carries its content already.
+    for write in &plan.direct_writes {
+        if plan.removes.contains(&write.path) {
+            continue;
+        }
+        let result = if write.created {
+            batch
+                .create_raw_file(filesystem, &write.path, &write.content)
+                .await
+        } else {
+            batch
+                .update_raw_file(
+                    filesystem,
+                    &write.path,
+                    &write.content,
+                    write.expected_revision.as_deref(),
+                )
+                .await
+        };
+        result.map_err(|error| WriteError::InvalidUpdate {
+            reason: error.to_string(),
+        })?;
     }
     for create in &plan.creates {
         batch

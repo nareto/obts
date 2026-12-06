@@ -167,6 +167,7 @@ fn edit_request(revision: String) -> UpdateNoteRequest {
         tags: None,
         metadata: None,
         expected_revision: Some(revision),
+        content_encoding: Default::default(),
     }
 }
 
@@ -183,6 +184,8 @@ async fn postgres_create_then_edit_waits_for_healthy_maintenance() {
         .create_vault_file(
             &admin(),
             crate::new_note::NewNoteRequest {
+                path: None,
+                content_encoding: Default::default(),
                 title: "Admission regression".into(),
                 content: "# Original\n\nBefore edit.\n".into(),
                 template_id: None,
@@ -265,6 +268,8 @@ async fn postgres_canvas_policy_columns_gate_agent_edits() {
         .create_vault_file(
             &agent,
             crate::new_note::NewNoteRequest {
+                path: None,
+                content_encoding: Default::default(),
                 title: "Plan".into(),
                 content: r#"{"nodes":[{"id":"a1","type":"text","text":"Step","x":0,"y":0,"width":200,"height":60}],"edges":[]}"#.into(),
                 template_id: None,
@@ -301,6 +306,7 @@ async fn postgres_canvas_policy_columns_gate_agent_edits() {
     let file = f.service.get_vault_file(&agent, &created.id).await.unwrap();
     let moved = file.content.replace(r#""x":0"#, r#""x":240"#);
     let replace = |revision: String, content: String| UpdateNoteRequest {
+        content_encoding: Default::default(),
         content: Some(content),
         content_patch: None,
         tags: None,
@@ -702,6 +708,7 @@ async fn root_ignore_removes_stale_sql_projection_without_touching_file() {
             &admin(),
             &NoteId::new("Local.md"),
             UpdateNoteRequest {
+                content_encoding: Default::default(),
                 content: Some("changed".into()),
                 content_patch: None,
                 tags: None,
@@ -760,6 +767,7 @@ async fn postgres_foreground_read_completes_while_shared_headless_lock_is_held()
                 &writer_auth,
                 &writer_id,
                 UpdateNoteRequest {
+                    content_encoding: Default::default(),
                     content: Some("# Visible\n\nUpdated body.\n".into()),
                     content_patch: None,
                     tags: None,
@@ -1082,6 +1090,7 @@ done"#,
             &admin(),
             &NoteId::new("Own.md"),
             crate::new_note::UpdateNoteRequest {
+                content_encoding: Default::default(),
                 content: Some("---\ntags: [second]\n---\n# Own\n\nAfter.\n".into()),
                 content_patch: None,
                 tags: Some(vec!["second".to_string()]),
@@ -1096,6 +1105,7 @@ done"#,
             &admin(),
             &NoteId::new("Own.md"),
             UpdateNoteRequest {
+                content_encoding: Default::default(),
                 content: Some("---\ntags: [second]\n---\n# Own\n\nAfter second edit.\n".into()),
                 content_patch: None,
                 tags: None,
@@ -1159,6 +1169,8 @@ done"#,
         .create_note(
             &admin(),
             NewNoteRequest {
+                path: None,
+                content_encoding: Default::default(),
                 title: "Fresh local create".into(),
                 content: "# Fresh local create\n\nImmediately projected.\n".into(),
                 template_id: None,
@@ -1922,6 +1934,8 @@ async fn postgres_paged_totals_semantic_blocks_and_successful_cas_writes() {
         .create_vault_file(
             &auth,
             NewNoteRequest {
+                path: None,
+                content_encoding: Default::default(),
                 title: "SQL Created".to_string(),
                 content: "# SQL Created\n\nCreated body.\n".to_string(),
                 template_id: None,
@@ -3722,6 +3736,8 @@ async fn postgres_created_files_receive_a_uid_that_reads_return() {
         .create_vault_file(
             &admin(),
             crate::new_note::NewNoteRequest {
+                path: None,
+                content_encoding: Default::default(),
                 title: "Uid receipt".into(),
                 content: "# Uid receipt\n\nBody\n".into(),
                 template_id: None,
@@ -3751,6 +3767,8 @@ async fn postgres_created_files_receive_a_uid_that_reads_return() {
         .create_vault_file(
             &admin(),
             crate::new_note::NewNoteRequest {
+                path: None,
+                content_encoding: Default::default(),
                 title: "Uid canvas".into(),
                 content: r#"{"nodes":[],"edges":[]}"#.into(),
                 template_id: None,
@@ -3774,6 +3792,8 @@ async fn postgres_created_files_receive_a_uid_that_reads_return() {
         .create_vault_file(
             &admin(),
             crate::new_note::NewNoteRequest {
+                path: None,
+                content_encoding: Default::default(),
                 title: "Uid base".into(),
                 content: "views: []\n".into(),
                 template_id: None,

@@ -44,6 +44,9 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[LATEST_PROTOCOL_VERSION, "2025-06
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const TOOL_DEFINITIONS_YAML: &str = include_str!("../config/mcp_tools.yaml");
 const EMBEDDED_IMAGE_BASE64_MIN_CHARS: usize = 512;
+/// Largest body a model-facing read returns base64-encoded. A base64 body is
+/// model context, so a bigger file is read over REST instead.
+const MCP_BASE64_CONTENT_MAX_BYTES: usize = 1024 * 1024;
 const TOOLING_CATALOG_URI: &str = "obts-bridge://catalog/tooling.json";
 const OPENAPI_SCHEMA_URI: &str = "obts-bridge://schemas/openapi.json";
 const VAULT_FILE_RESOURCE_PREFIX: &str = "obts-bridge://files/";
@@ -828,7 +831,11 @@ impl ContextToolCapabilities {
             ToolCapability::Move => self.r#move,
             ToolCapability::Tag => self.tag,
             ToolCapability::Folder => self.folders,
-            ToolCapability::Batch => self.r#move || self.tag || self.folders,
+            // The batch is advertised when any write right is granted, because
+            // its items are checked against those same rights.
+            ToolCapability::Batch => {
+                self.create || self.edit || self.r#move || self.tag || self.folders
+            }
         }
     }
 }
@@ -854,7 +861,7 @@ impl ToolCapability {
             Self::Move => "move",
             Self::Tag => "tag",
             Self::Folder => "folders",
-            Self::Batch => "move, tag or folders",
+            Self::Batch => "create, edit, move, tag or folders",
         }
     }
 }
@@ -1090,6 +1097,16 @@ async fn execute_tool_call(
                     )
                     .await
                     .map_err(McpError::Service)?;
+                if read.read.encoding == crate::new_note::ContentEncoding::Base64
+                    && read.read.size_bytes > MCP_BASE64_CONTENT_MAX_BYTES
+                {
+                    return Err(McpError::Service(crate::service::ServiceError::BadRequest(
+                        format!(
+                            "the file is {} bytes and a body that is not valid UTF-8 is returned base64-encoded, above the {} byte limit for an MCP response; read it over REST at GET /api/v1/vault-files/<id>",
+                            read.read.size_bytes, MCP_BASE64_CONTENT_MAX_BYTES
+                        ),
+                    )));
+                }
                 let lease = read.lease();
                 let mut response = to_tool_value(read.read)?;
                 response.lease = lease;
@@ -2677,15 +2694,36 @@ mod tests {
                 .description
                 .contains("metadata.frontmatter")
         );
+        // `file_type` names only the managed kinds: the exact `path` is what
+        // writes any other file type, as opaque bytes.
         assert_eq!(
             create_vault_file.input_schema["properties"]["file_type"]["enum"],
             json!(["md", "base", "canvas"])
+        );
+        assert_eq!(
+            create_vault_file.input_schema["properties"]["path"]["type"],
+            "string"
+        );
+        assert_eq!(
+            create_vault_file.input_schema["properties"]["content_encoding"]["enum"],
+            json!(["text", "base64"])
+        );
+        assert!(create_vault_file.description.contains("opaque bytes"));
+
+        let apply_vault_changes = tool_named("apply_vault_changes");
+        assert!(apply_vault_changes.description.contains("write_file"));
+        assert!(
+            apply_vault_changes.input_schema["properties"]["items"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("write_file")
         );
 
         let get_vault_file = tool_named("get_vault_file");
         assert!(get_vault_file.description.contains("raw"));
         assert!(get_vault_file.description.contains("revision"));
         assert!(get_vault_file.description.contains("404"));
+        assert!(get_vault_file.description.contains("content_base64"));
 
         let edit_vault_file = tool_named("edit_vault_file");
         assert!(edit_vault_file.description.contains("expected_revision"));
@@ -2833,6 +2871,10 @@ mod tests {
     fn edit_vault_file_schema_requires_whole_file_revision() {
         let tool = tool_named("edit_vault_file");
 
+        assert_eq!(
+            tool.input_schema["properties"]["content_encoding"]["enum"],
+            json!(["text", "base64"])
+        );
         assert_eq!(tool.input_schema["additionalProperties"], false);
         assert_eq!(
             tool.input_schema["required"],
@@ -2944,6 +2986,7 @@ mod body_ownership_tests {
             path: "Lease.md".into(),
             uid: None,
             file_type: crate::new_note::NewNoteFileType::Md,
+            encoding: crate::new_note::ContentEncoding::Text,
             content: "# leased body".into(),
             content_sha256: "synthetic".into(),
             size_bytes: 13,
@@ -3197,6 +3240,75 @@ mod vault_file_call_tests {
         )
         .await;
         assert_eq!(payload["result"]["isError"], false);
+    }
+
+    /// Builds a state whose vault carries one binary file the bridge does not
+    /// parse, so a base64 body has to cross the MCP boundary.
+    async fn binary_state(path: &str, bytes: Vec<u8>) -> McpState {
+        let store = VaultStore::new(10);
+        store
+            .set_authorization_config(BTreeMap::from([(
+                "admin".to_string(),
+                AccessPolicy::admin(),
+            )]))
+            .await;
+        let root = tempdir().unwrap();
+        let source = std::sync::Arc::new(FilesystemSource::new(root.path()).unwrap());
+        let target = root.path().join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, &bytes).unwrap();
+        std::mem::forget(root);
+        let token_dir = tempdir().unwrap();
+        let token_file = token_dir.path().join("admin");
+        std::fs::write(&token_file, "synthetic-token").unwrap();
+        std::mem::forget(token_dir);
+        McpState::new(
+            VaultBridgeService::new_with_filesystem(store, source, None),
+            None,
+            Some(token_file),
+            None,
+            BTreeMap::from([(
+                "admin".to_string(),
+                McpTokenConfig {
+                    context: "admin".to_string(),
+                },
+            )]),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_vault_file_returns_a_small_binary_as_base64_and_refuses_a_large_one() {
+        let small = call(
+            binary_state("Attachments/glyphs.bin", vec![0x00, 0xff, 0x10, 0x80]).await,
+            r#"{"id":"Attachments/glyphs.bin"}"#,
+        )
+        .await;
+        assert_eq!(small["result"]["isError"], false);
+        let read: Value = serde_json::from_str(text_block(&small)).unwrap();
+        assert_eq!(read["encoding"], "base64");
+        assert_eq!(read["file_type"], "other");
+        assert!(
+            read["content_base64"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+
+        let large = call(
+            binary_state(
+                "Attachments/large.bin",
+                vec![0xff; super::MCP_BASE64_CONTENT_MAX_BYTES + 1],
+            )
+            .await,
+            r#"{"id":"Attachments/large.bin"}"#,
+        )
+        .await;
+        assert_eq!(large["result"]["isError"], true);
+        assert!(
+            text_block(&large).contains("GET /api/v1/vault-files/<id>"),
+            "{}",
+            text_block(&large)
+        );
     }
 
     #[tokio::test]

@@ -15,6 +15,16 @@ use crate::authorization::{AccessMatcher, AccessPolicy, AccessRule};
 /// carry `tag_patterns`.
 const TAG_OPERATION: &str = "tag";
 
+/// Rights whose targets are folders, or that a file extension cannot decide.
+const PATH_ONLY_OPERATIONS: [&str; 6] = [
+    "move",
+    "tag",
+    "folders:create",
+    "folders:rename",
+    "folders:move",
+    "folders:delete",
+];
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct AppConfig {
@@ -40,12 +50,21 @@ pub struct AppConfig {
 pub struct WritesConfig {
     /// Maximum number of items one `apply_vault_changes` call may carry.
     pub max_batch_items: usize,
+    /// Maximum size of an HTTP write request body. The JSON envelope and any
+    /// base64 expansion count against it, so it is not a per-file limit.
+    pub max_request_bytes: usize,
+    /// Maximum size of one opaque file body: a file the Bridge stores without
+    /// parsing it. Managed Markdown, Bases and canvas writes keep using
+    /// `client.projection_max_file_text_bytes`.
+    pub max_opaque_file_bytes: usize,
 }
 
 impl Default for WritesConfig {
     fn default() -> Self {
         Self {
             max_batch_items: 200,
+            max_request_bytes: 16 * 1024 * 1024,
+            max_opaque_file_bytes: 16 * 1024 * 1024,
         }
     }
 }
@@ -107,6 +126,16 @@ impl AppConfig {
         if self.writes.max_batch_items == 0 {
             return Err(ConfigError::InvalidClient(
                 "writes.max_batch_items must be at least 1".to_string(),
+            ));
+        }
+        if self.writes.max_request_bytes == 0 {
+            return Err(ConfigError::InvalidClient(
+                "writes.max_request_bytes must be at least 1".to_string(),
+            ));
+        }
+        if self.writes.max_opaque_file_bytes == 0 {
+            return Err(ConfigError::InvalidClient(
+                "writes.max_opaque_file_bytes must be at least 1".to_string(),
             ));
         }
         self.validate_contexts()?;
@@ -1061,6 +1090,33 @@ fn validate_matcher_conditions(
             reason: "tag_patterns is only valid on tag rules".to_string(),
         });
     }
+    // A file extension only ever decides a file target, so an extension
+    // condition on a folder, move or tag rule would be inert at best and would
+    // silently refuse every folder operation at worst.
+    if !matcher.extensions.is_empty() && PATH_ONLY_OPERATIONS.contains(&operation) {
+        return Err(ConfigError::InvalidContextRule {
+            context: context.to_string(),
+            operation,
+            index,
+            reason: format!("extensions is not valid on {operation} rules"),
+        });
+    }
+    for extension in &matcher.extensions {
+        if extension.is_empty()
+            || extension.starts_with('.')
+            || extension.contains('/')
+            || *extension != extension.to_ascii_lowercase()
+        {
+            return Err(ConfigError::InvalidContextRule {
+                context: context.to_string(),
+                operation,
+                index,
+                reason: format!(
+                    "extension '{extension}' must be a lowercase file extension without a leading dot or a path separator"
+                ),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1472,6 +1528,100 @@ contexts:
                 "contexts:\n  work:\n    tag:\n      - deny:\n          tags_any: [personal]\n      - allow:\n          tag_patterns: ['space/*']\n",
             )
             .expect("tag deny without patterns is valid");
+        });
+    }
+
+    #[test]
+    fn accepts_lowercase_extension_conditions_on_file_rights() {
+        run_config_test(|| {
+            let config = load_config(
+                "contexts:\n  work:\n    create:\n      - allow:\n          path_prefix: 00New/\n          extensions: [md, base, canvas]\n    read:\n      - allow:\n          extensions: [md, canvas]\n",
+            )
+            .expect("extension conditions are valid on file rights");
+            let create = &config.contexts["work"].create[0];
+            assert_eq!(
+                create.allow.as_ref().unwrap().extensions,
+                vec!["md".to_string(), "base".to_string(), "canvas".to_string()]
+            );
+        });
+    }
+
+    #[test]
+    fn rejects_malformed_or_unusable_extension_conditions() {
+        run_config_test(|| {
+            for (rule, expected) in [
+                (
+                    "    create:\n      - allow:\n          extensions: [.md]\n",
+                    "leading dot",
+                ),
+                (
+                    "    create:\n      - allow:\n          extensions: [MD]\n",
+                    "lowercase",
+                ),
+                (
+                    "    create:\n      - allow:\n          extensions: ['']\n",
+                    "lowercase",
+                ),
+                (
+                    "    create:\n      - allow:\n          extensions: [md/js]\n",
+                    "lowercase",
+                ),
+                (
+                    "    edit:\n      - allow:\n          extensions: [md]\n    folders:\n      create:\n        - allow:\n            extensions: [md]\n",
+                    "not valid on folders:create",
+                ),
+                (
+                    "    edit:\n      - allow:\n          extensions: [md]\n    move:\n      - allow:\n          extensions: [md]\n",
+                    "not valid on move",
+                ),
+                (
+                    "    edit:\n      - allow:\n          extensions: [md]\n    tag:\n      - allow:\n          tag_patterns: ['space/*']\n          extensions: [md]\n",
+                    "not valid on tag",
+                ),
+            ] {
+                let error = load_config(&format!("contexts:\n  work:\n{rule}"))
+                    .expect_err("invalid extension condition");
+                let message = error.to_string();
+                assert!(
+                    message.contains(expected),
+                    "expected '{expected}' in '{message}'"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn rejects_unknown_matcher_and_rule_keys() {
+        run_config_test(|| {
+            let error = load_config(
+                "contexts:\n  work:\n    read:\n      - allow:\n          path_prefx: Notes/\n",
+            )
+            .expect_err("unknown matcher key");
+            assert!(error.to_string().contains("unknown field"), "{}", error);
+
+            let error = load_config(
+                "contexts:\n  work:\n    read:\n      - allow:\n          default: true\n        add_tag: [x]\n",
+            )
+            .expect_err("unknown rule key");
+            assert!(error.to_string().contains("unknown field"), "{}", error);
+        });
+    }
+
+    #[test]
+    fn write_limits_must_be_positive() {
+        run_config_test(|| {
+            let contexts =
+                "contexts:\n  admin:\n    read:\n      - allow:\n          default: true\n";
+            load_config(&format!("{contexts}writes:\n  max_request_bytes: 0\n"))
+                .expect_err("zero body limit");
+            load_config(&format!("{contexts}writes:\n  max_opaque_file_bytes: 0\n"))
+                .expect_err("zero file limit");
+            let config = load_config(&format!(
+                "{contexts}writes:\n  max_request_bytes: 20971520\n"
+            ))
+            .expect("valid");
+            assert_eq!(config.writes.max_request_bytes, 20971520);
+            assert_eq!(config.writes.max_opaque_file_bytes, 16 * 1024 * 1024);
         });
     }
 

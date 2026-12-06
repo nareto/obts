@@ -55,20 +55,29 @@ pub enum NewNoteFileType {
     Md,
     Base,
     Canvas,
+    /// Any other file the bridge stores without parsing it: the bytes are
+    /// opaque, so they carry no frontmatter, are never validated against a file
+    /// type and are never projected into the query index.
+    Other,
 }
 
 impl NewNoteFileType {
+    /// The three kinds the bridge parses and projects. Every other vault file is
+    /// `Other`.
     pub const ALL: [Self; 3] = [Self::Md, Self::Base, Self::Canvas];
 
+    /// The extension a path of this kind ends with. Only the managed kinds have
+    /// one; `Other` names no extension because it is decided by elimination.
     pub fn extension(self) -> &'static str {
         match self {
             Self::Md => "md",
             Self::Base => "base",
             Self::Canvas => "canvas",
+            Self::Other => "",
         }
     }
 
-    /// Supported vault text file type for a vault-relative path, matched on its
+    /// Managed vault text file type for a vault-relative path, matched on its
     /// case-insensitive extension.
     pub fn from_path(path: &str) -> Option<Self> {
         let (_, extension) = path.rsplit_once('.')?;
@@ -77,8 +86,44 @@ impl NewNoteFileType {
             .find(|file_type| extension.eq_ignore_ascii_case(file_type.extension()))
     }
 
+    /// Kind of any vault file path: a managed kind, or `Other` when the bridge
+    /// does not parse that extension.
+    pub fn from_any_path(path: &str) -> Self {
+        Self::from_path(path).unwrap_or(Self::Other)
+    }
+
+    /// Whether the bridge parses, validates and projects this kind.
+    pub fn is_managed(self) -> bool {
+        matches!(self, Self::Md | Self::Base | Self::Canvas)
+    }
+
     pub fn is_markdown(self) -> bool {
         matches!(self, Self::Md)
+    }
+}
+
+/// How a request body carries the file's bytes: exact UTF-8 text, or base64 for
+/// content that is not valid UTF-8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContentEncoding {
+    #[default]
+    Text,
+    Base64,
+}
+
+impl ContentEncoding {
+    /// The bytes a request body stands for.
+    pub fn decode_bytes(self, content: &str) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Text => Ok(content.as_bytes().to_vec()),
+            Self::Base64 => {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD
+                    .decode(content.trim())
+                    .map_err(|error| format!("content is not valid base64: {error}"))
+            }
+        }
     }
 }
 
@@ -94,6 +139,15 @@ pub struct NewNoteRequest {
     /// Existing folder to create the file in instead of `new_note.base_path`.
     #[serde(default)]
     pub folder: Option<String>,
+    /// Exact vault-relative destination path, for the files whose name the
+    /// bridge must not generate. Mutually exclusive with `folder`; the file type
+    /// is the path's own extension.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// How `content` carries the bytes. `base64` is what a body that is not
+    /// valid UTF-8 uses.
+    #[serde(default)]
+    pub content_encoding: ContentEncoding,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +163,10 @@ pub struct UpdateNoteRequest {
     pub metadata: Option<Value>,
     #[serde(default)]
     pub expected_revision: Option<String>,
+    /// How `content` carries the bytes. `base64` is what a body that is not
+    /// valid UTF-8 uses.
+    #[serde(default)]
+    pub content_encoding: ContentEncoding,
 }
 
 /// Request for a tag-only vault file write: it carries no content, so it cannot
@@ -287,6 +345,9 @@ impl NewNoteRequest {
         now: DateTime<Utc>,
         settings: &NewNotePathSettings,
     ) -> Result<String, WriteError> {
+        if let Some(path) = self.exact_path()? {
+            return Ok(path);
+        }
         if self.title.trim().is_empty() {
             return Err(WriteError::EmptyTitle);
         }
@@ -330,6 +391,50 @@ impl NewNoteRequest {
             .transpose()
     }
 
+    /// The exact destination path, when the caller named one instead of asking
+    /// for a generated name. `path` and `folder` cannot be combined: one names a
+    /// whole file, the other only replaces the folder of a generated name.
+    pub fn exact_path(&self) -> Result<Option<String>, WriteError> {
+        let Some(raw) = self
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        else {
+            return Ok(None);
+        };
+        if self
+            .folder
+            .as_deref()
+            .is_some_and(|folder| !folder.trim().is_empty())
+        {
+            return Err(WriteError::InvalidCreate {
+                reason: "path and folder are mutually exclusive: path names the whole file, folder only the folder of a generated name".to_string(),
+            });
+        }
+        validate_file_path(raw).map(Some)
+    }
+
+    /// The kind this request creates: the exact path's extension when it names
+    /// one, otherwise the requested managed `file_type`.
+    pub fn effective_file_type(&self) -> Result<NewNoteFileType, WriteError> {
+        match self.exact_path()? {
+            Some(path) => Ok(NewNoteFileType::from_any_path(&path)),
+            None if self.file_type.is_managed() => Ok(self.file_type),
+            None => Err(WriteError::InvalidCreate {
+                reason: "file_type must be md, base or canvas; name an exact path to write any other file type"
+                    .to_string(),
+            }),
+        }
+    }
+
+    /// The bytes `content` stands for, decoded by `content_encoding`.
+    pub fn content_bytes(&self) -> Result<Vec<u8>, WriteError> {
+        self.content_encoding
+            .decode_bytes(&self.content)
+            .map_err(|reason| WriteError::InvalidCreate { reason })
+    }
+
     /// Records creation metadata (timestamp, stable uid, policy-added tags,
     /// owner) in the new file: Markdown frontmatter or canvas
     /// `metadata.frontmatter`. A caller-supplied uid is kept, because a
@@ -344,7 +449,7 @@ impl NewNoteRequest {
     ) -> Result<(), WriteError> {
         match self.file_type {
             NewNoteFileType::Md => {}
-            NewNoteFileType::Base => return Ok(()),
+            NewNoteFileType::Base | NewNoteFileType::Other => return Ok(()),
             NewNoteFileType::Canvas => {
                 self.content = crate::canvas::apply_canvas_create_metadata(
                     &self.content,
@@ -685,6 +790,18 @@ pub fn validate_folder_path(folder: &str) -> Result<String, WriteError> {
     Ok(normalized)
 }
 
+/// Validates a vault-relative file path used as an exact write target: one or
+/// more safe segments, with the last one naming the file.
+pub fn validate_file_path(path: &str) -> Result<String, WriteError> {
+    let normalized = path.trim().replace('\\', "/");
+    if normalized.is_empty() || !normalized.split('/').all(is_safe_path_segment) {
+        return Err(WriteError::InvalidUpdate {
+            reason: format!("'{path}' is not a valid vault-relative file path"),
+        });
+    }
+    Ok(normalized)
+}
+
 /// Validates a literal file name for a rename. Obsidian names are literal (no
 /// slugification), so spaces and capitals are kept; the file type's extension
 /// is preserved and cannot change.
@@ -834,6 +951,8 @@ mod tests {
             template_id: None,
             file_type: NewNoteFileType::Md,
             folder: None,
+            path: None,
+            content_encoding: Default::default(),
         }
     }
 
@@ -929,6 +1048,7 @@ mod tests {
         let created = "2025-10-02T12:47:53.112472251+00:00";
         let existing = json!({"created": created, "custom": "retained"});
         let update = UpdateNoteRequest {
+            content_encoding: Default::default(),
             content: None,
             content_patch: Some(vec![ContentPatchOperation::Append {
                 text: "\nAdded".to_string(),

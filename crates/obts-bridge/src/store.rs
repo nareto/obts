@@ -729,6 +729,7 @@ struct StoreSettings {
     embedding_timeout_seconds: u64,
     new_note_path_settings: NewNotePathSettings,
     writes_max_batch_items: usize,
+    writes_max_opaque_file_bytes: usize,
     block_min_chars: usize,
     block_chunk_bytes: usize,
     block_chunk_overlap_sentences: usize,
@@ -754,6 +755,8 @@ impl StoreSettings {
             embedding_timeout_seconds: 30,
             new_note_path_settings: NewNotePathSettings::default(),
             writes_max_batch_items: crate::config::WritesConfig::default().max_batch_items,
+            writes_max_opaque_file_bytes: crate::config::WritesConfig::default()
+                .max_opaque_file_bytes,
             block_min_chars: 200,
             block_chunk_bytes: 800,
             block_chunk_overlap_sentences: 1,
@@ -3032,6 +3035,17 @@ impl VaultStore {
         self.settings.read().await.writes_max_batch_items
     }
 
+    /// Configured maximum size of one opaque file body.
+    pub async fn max_opaque_file_bytes(&self) -> usize {
+        self.settings.read().await.writes_max_opaque_file_bytes
+    }
+
+    pub async fn set_writes_settings(&self, writes: crate::config::WritesConfig) {
+        let mut settings = self.settings.write().await;
+        settings.writes_max_batch_items = writes.max_batch_items.max(1);
+        settings.writes_max_opaque_file_bytes = writes.max_opaque_file_bytes.max(1);
+    }
+
     pub async fn new_note_title_truncated(&self, request: &NewNoteRequest) -> bool {
         let settings = self.settings.read().await.new_note_path_settings.clone();
         request.title_truncated_with_settings(&settings)
@@ -3160,7 +3174,7 @@ impl VaultStore {
                     })?;
                 validate_markdown_content_against_template(&request.content, &template.frontmatter)
             }
-            NewNoteFileType::Base | NewNoteFileType::Canvas => {
+            NewNoteFileType::Base | NewNoteFileType::Canvas | NewNoteFileType::Other => {
                 validate_created_file_content(request.file_type, &request.content)
             }
         }
@@ -4260,9 +4274,9 @@ impl VaultStore {
                 crate::canvas::apply_canvas_tag_update(content, add, remove, &preserve_tags)
                     .map_err(|reason| WriteError::InvalidUpdate { reason })?
             }
-            NewNoteFileType::Base => {
+            NewNoteFileType::Base | NewNoteFileType::Other => {
                 return Err(WriteError::InvalidUpdate {
-                    reason: "Bases files carry no tags".to_string(),
+                    reason: "only Markdown and canvas files carry tags".to_string(),
                 });
             }
         };
@@ -4393,6 +4407,66 @@ impl VaultStore {
             &policy,
             Utc::now(),
         )
+    }
+
+    /// Whether this context may read an opaque vault file. Such a file carries
+    /// no note state, so its policy is decided on the path alone.
+    pub(crate) async fn opaque_file_readable(
+        &self,
+        auth: &AuthContext,
+        path: &str,
+        created_at: Option<DateTime<Utc>>,
+        updated_at: DateTime<Utc>,
+    ) -> bool {
+        let note = raw_file_policy_note(path, "", created_at, updated_at);
+        policy_allows(
+            &self.authorization_config().await,
+            auth,
+            "read",
+            &note,
+            Utc::now(),
+        )
+    }
+
+    /// Authorizes creating an opaque vault file under `create`. There is no
+    /// managed metadata to add, so the request is decided once, on its path.
+    pub(crate) async fn authorize_opaque_create(
+        &self,
+        auth: &AuthContext,
+        path: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), WriteError> {
+        let note = raw_file_policy_note(path, "", None, now);
+        let config = self.authorization_config().await;
+        if !policy_allows(&config, auth, "create", &note, now) {
+            return Err(WriteError::PolicyDenied {
+                operation: "create",
+                path: path.to_string(),
+                reason: "no matching create rule in the effective authorization policy".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Authorizes replacing an opaque vault file under `edit`, on its path.
+    pub(crate) async fn authorize_opaque_edit(
+        &self,
+        auth: &AuthContext,
+        path: &str,
+        created_at: Option<DateTime<Utc>>,
+        updated_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), WriteError> {
+        let note = raw_file_policy_note(path, "", created_at, updated_at);
+        let config = self.authorization_config().await;
+        if !policy_allows(&config, auth, "edit", &note, now) {
+            return Err(WriteError::PolicyDenied {
+                operation: "edit",
+                path: path.to_string(),
+                reason: "no matching edit rule in the effective authorization policy".to_string(),
+            });
+        }
+        Ok(())
     }
 
     pub(crate) async fn prepare_source_update(
@@ -5588,6 +5662,7 @@ fn get_vault_file_from_inner(guard: &StoreInner, path: &str) -> Option<VaultFile
         path: path.to_string(),
         uid: uid_from_content(path, &file.content),
         file_type: file_type_from_path(path),
+        encoding: crate::new_note::ContentEncoding::Text,
         content: file.content.clone(),
         content_sha256: hex::encode(Sha256::digest(file.content.as_bytes())),
         created_at: file.created_at,
@@ -5620,7 +5695,7 @@ pub(crate) fn uid_from_content(path: &str, content: &str) -> Option<String> {
                 .map(str::to_string)
         }
         NewNoteFileType::Canvas => crate::canvas::canvas_uid(content),
-        NewNoteFileType::Base => None,
+        NewNoteFileType::Base | NewNoteFileType::Other => None,
     }
 }
 
@@ -5783,10 +5858,16 @@ pub(crate) fn raw_file_policy_note(
     }
 }
 
-/// File type of a supported vault file path. Callers only pass paths accepted by
-/// `is_supported_vault_file_path`; anything else is treated as a raw Bases file.
+/// File type of any vault file path. A path the bridge does not parse is
+/// `NewNoteFileType::Other`, never a mislabelled managed kind.
 pub(crate) fn file_type_from_path(path: &str) -> NewNoteFileType {
-    NewNoteFileType::from_path(path).unwrap_or(NewNoteFileType::Base)
+    NewNoteFileType::from_any_path(path)
+}
+
+/// Whether the bridge stores this path without parsing it: no frontmatter, no
+/// validation and no projection.
+pub(crate) fn is_opaque_path(path: &str) -> bool {
+    file_type_from_path(path) == NewNoteFileType::Other
 }
 
 /// Policy metadata parsed from a Markdown file's own bytes: frontmatter tags and
@@ -6590,7 +6671,7 @@ fn create_request_tags_and_owner(
 ) -> Result<(Vec<String>, Option<String>), WriteError> {
     match request.file_type {
         NewNoteFileType::Md => {}
-        NewNoteFileType::Base => return Ok((Vec::new(), None)),
+        NewNoteFileType::Base | NewNoteFileType::Other => return Ok((Vec::new(), None)),
         NewNoteFileType::Canvas => {
             let metadata = crate::canvas::canvas_policy_metadata(&request.content);
             return Ok((metadata.tags, metadata.owner));
@@ -6691,7 +6772,8 @@ fn validate_created_file_content(
 /// Structural validation of raw vault file content by file type.
 fn validate_raw_file_content(file_type: NewNoteFileType, content: &str) -> Result<(), String> {
     match file_type {
-        NewNoteFileType::Md => Ok(()),
+        // An opaque file has no shape to validate: its bytes are the contract.
+        NewNoteFileType::Md | NewNoteFileType::Other => Ok(()),
         NewNoteFileType::Base => {
             let value = serde_yaml::from_str::<serde_yaml::Value>(content)
                 .map_err(|error| format!("base content is not valid YAML: {error}"))?;
@@ -6834,13 +6916,18 @@ pub(crate) fn new_uid() -> String {
 }
 
 pub(crate) fn whole_file_revision(raw_content: &str) -> String {
+    whole_file_revision_bytes(raw_content.as_bytes())
+}
+
+/// Whole-file revision of exact bytes; the same domain a text body uses.
+pub(crate) fn whole_file_revision_bytes(raw_content: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"vault-file-content-v1:\0");
-    hasher.update(raw_content.as_bytes());
+    hasher.update(raw_content);
     format!("v1:sha256:{}", hex::encode(hasher.finalize()))
 }
 
-fn write_operation_id(path: &str, content: &str, timestamp: DateTime<Utc>) -> String {
+pub(crate) fn write_operation_id(path: &str, content: &str, timestamp: DateTime<Utc>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"vault-write:");
     hasher.update(path.as_bytes());
@@ -8343,6 +8430,7 @@ mod tests {
             .with_timezone(&Utc);
         let created = "2025-10-02T12:47:53.112472251+00:00";
         let request = UpdateNoteRequest {
+            content_encoding: Default::default(),
             content: None,
             content_patch: None,
             tags: None,

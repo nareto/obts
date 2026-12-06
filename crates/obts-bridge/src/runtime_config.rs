@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::authorization::AuthorizationConfig;
-use crate::config::{ApiTokenConfig, AppConfig, ConfigError, McpTokenConfig};
+use crate::config::{ApiTokenConfig, AppConfig, ConfigError, McpTokenConfig, WritesConfig};
 
 pub const DEFAULT_CONFIG_RELOAD_INTERVAL_SECONDS: u64 = 10;
 
@@ -88,6 +88,8 @@ impl RuntimeAuthConfig {
 pub struct RuntimeConfigState {
     auth: RuntimeAuthConfig,
     reload: Arc<RwLock<ConfigReloadStatus>>,
+    /// Write limits the HTTP layer needs before a request body is read.
+    writes: WritesConfig,
 }
 
 impl RuntimeConfigState {
@@ -103,7 +105,13 @@ impl RuntimeConfigState {
         Self {
             auth,
             reload: Arc::new(RwLock::new(reload)),
+            writes: config.writes.clone(),
         }
+    }
+
+    /// Write limits, including the request body cap every write route applies.
+    pub fn writes_config(&self) -> &WritesConfig {
+        &self.writes
     }
 
     pub fn for_tests(config: &AppConfig) -> Self {

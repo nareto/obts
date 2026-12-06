@@ -93,6 +93,7 @@ Rule conditions available on every right:
 
 - `path_prefix` and `path_prefixes`: vault-relative path or folder prefix.
 - `path_glob`: a glob on the vault-relative path. `*` stays inside one path segment and `**` crosses segments, so `"**/Archive"` selects folders named `Archive` at any depth.
+- `extensions`: the file extensions a rule applies to, lowercase and without the dot (`[md, base, canvas]`). It is valid only on `read`, `create` and `edit`; config validation rejects it on `move`, `tag` and `folders.*`, and it never matches a folder target, because a folder has no extension. This is how an automation context stays on notes while a separate deployment context writes plugin bundles.
 - `min_depth` and `max_depth`: bounds on the number of `/`-separated path segments. A top-level folder is 1 and `Projects/2026` is 2; a file path counts its file name, so `Projects/2026/Note.md` is 3.
 - `tags_all`, `tags_any`, `tags_none`, `created_*`, `updated_*`, `owner` and `title_regex`: note state. A folder target carries only a path, so a rule with any of these conditions never matches a folder operation.
 - `tag_patterns`: tag globs for the `tag` right only, matched case-insensitively against the tag being added or removed. Config validation rejects `tag_patterns` on other rights and rejects a tag allow rule without patterns, so a note-shaped rule can never silently grant every tag. A tag *deny* rule without `tag_patterns` denies every tag write it matches by path or note state.
@@ -130,7 +131,32 @@ contexts:
             min_depth: 2
 ```
 
-A context may move files it can read but cannot edit: `move` is independent of `edit`. A rename or a folder operation never crosses into or out of files or folders the context cannot read, and a folder rename or move is refused, without naming them, when the folder contains a file the context cannot read.
+Unknown rule and condition keys fail closed at config load, so a typo cannot silently widen or narrow a policy.
+
+A context may move files it can read but cannot edit: `move` is independent of `edit`.
+
+Example, a deployment context that may only write plugin bundles:
+
+```yaml
+contexts:
+  plugin_deploy:
+    read:
+      - allow:
+          path_prefix: ".obsidian/plugins/wingman/"
+    create:
+      - allow:
+          path_prefix: ".obsidian/plugins/wingman/"
+          extensions: [js, json, css]
+    edit:
+      - allow:
+          path_prefix: ".obsidian/plugins/wingman/"
+          extensions: [js, json, css]
+    folders:
+      create:
+        - allow:
+            path_prefix: ".obsidian/plugins/wingman"
+```
+ A rename or a folder operation never crosses into or out of files or folders the context cannot read, and a folder rename or move is refused, without naming them, when the folder contains a file the context cannot read.
 
 ## Write semantics
 
@@ -142,7 +168,20 @@ Bridge-generated Markdown frontmatter `created` (on creation) and `updated` (on 
 
 New-file names are generated from the request `title` through `new_note.path_template`. `{title}` is limited by `new_note.max_title_length` (default 200 bytes) and `{slug}` by `new_note.max_title_slug_length` (default 60 bytes). A longer value is cut at a word boundary, or at a character boundary when a single overlong word leaves no usable boundary. Create receipts report the final `title` (the file name without folder or extension) and `title_truncated`, so callers can tell when a title was shortened.
 
-Bridge writes Markdown, Bases and JSON Canvas (`file_type: canvas`) files. Canvas policy metadata lives in `metadata.frontmatter` (`tags`, `created_by`, `created`), so an agent can edit a canvas it created under the same owner and `ai-created` rules as a note. Created canvases are re-serialized with sorted keys and one node or edge per line; edits are stored verbatim but must stay valid JSON Canvas and keep the owner and protected tags.
+Bridge writes Markdown, Bases and JSON Canvas (`file_type: canvas`) files as parsed formats. Canvas policy metadata lives in `metadata.frontmatter` (`tags`, `created_by`, `created`), so an agent can edit a canvas it created under the same owner and `ai-created` rules as a note. Created canvases are re-serialized with sorted keys and one node or edge per line; edits are stored verbatim but must stay valid JSON Canvas and keep the owner and protected tags.
+
+`create_vault_file` also takes an optional exact `path` instead of a generated name. Its parent folder must already exist (create it with `folders.create`, possibly in the same batch), it is mutually exclusive with `folder`, and the path's own extension decides the file type, so `file_type` only applies to a generated name.
+
+### Opaque files
+
+Every extension the bridge does not parse — `.js`, `.json`, `.css`, binaries and the rest — is an opaque file: the bytes are stored exactly as sent, with no managed frontmatter, no format validation and no projection. An opaque file has no `uid`, never appears in `vault_files`, search, queries, the graph or an export, and is read straight from disk on demand. `file_type` is `other` for it, and a read reports `encoding`:
+
+- `encoding: text` with `content` when the bytes are valid UTF-8.
+- `encoding: base64` with `content_base64` when they are not, because a JSON string cannot hold arbitrary bytes.
+
+Writes carry the bytes the same way: `content_encoding: text` (the default) or `content_encoding: base64`. An opaque edit is a whole-content replace with `expected_revision` only — `content_patch`, `tags` and `metadata` are refused, and so is a `lines`/`nodes` selection on a read. Image attachments are not opaque files: they are never written. `.obts/**`, `.git`, the cache and workspace files, `.obsidian/plugins/obts/**` and any root-`.gitignore` match stay excluded.
+
+An MCP read refuses a base64 body above 1 MiB so a large binary does not become model context; read it over `GET /api/v1/vault-files/{id}` instead.
 
 Containers do not automatically inherit the host timezone. Configure the runtime with a named timezone and zoneinfo data (for example `TZ=Europe/Rome`), or mount the host's `/etc/localtime` read-only. Named zones supply daylight-saving transitions rather than a fixed offset. Recreate the container after changing a host timezone bind mount so it picks up the new file.
 
@@ -179,6 +218,7 @@ A downscaled image reports `downscaled`; a byte budget that survives the resize 
 ```json
 {"dry_run": false, "items": [
   {"op": "create_folder", "path": "Areas/Project"},
+  {"op": "write_file", "path": ".obsidian/plugins/wingman/main.js", "content": "module.exports = {};\n", "expected_revision": "v1:sha256:..."},
   {"op": "move_file", "id": "Notes/Inbox/Note.md", "to_folder": "Areas/Project"},
   {"op": "rename_file", "id": "Notes/Inbox/draft.md", "name": "Inbox plan"},
   {"op": "rename_folder", "path": "Areas/Old", "name": "Archive"},
@@ -188,12 +228,13 @@ A downscaled image reports `downscaled`; a byte budget that survives the resize 
 ]}
 ```
 
-- Every item is the dedicated operation under the same right, and the batch grants no right of its own: `move` and `rename` files follow the file rights, folder items the `folders:` rules, tag items the `tag` right. The tool is advertised when the context has at least one of those rights.
-- Items apply in a fixed order regardless of the order they are sent in: folder create, file move/rename, folder rename/move, tag changes, folder delete. A folder created in the batch is therefore a valid destination for a file later in the same batch, and a folder is deleted only after the moves that emptied it.
+- Every item is the dedicated operation under the same right, and the batch grants no right of its own: `write_file` follows `create` (absent file) and `edit` (existing file), `move` and `rename` files follow the file rights, folder items the `folders:` rules, tag items the `tag` right. The tool is advertised when the context has at least one of those rights.
+- Items apply in a fixed order regardless of the order they are sent in: folder create, file write, file move/rename, folder rename/move, tag changes, folder delete. A folder created in the batch is therefore a valid destination for a file written or moved later in the same batch, and a folder is deleted only after the moves that emptied it.
+- `write_file` is a create-or-replace of one whole file at an exact path and only accepts an opaque file: Markdown, Bases and canvases keep `create_vault_file` and `edit_vault_file`, which preserve managed frontmatter, protected tags and the `updated` timestamp. `expected_revision` is optional; when given it is the revision of the bytes being replaced, and a stale value takes the ordinary `412` outside the batch-failure path. Bytes identical to the current file are a no-op, so a redeploy of unchanged files commits nothing.
 - Everything is validated before the first byte. One failing item fails the whole batch with nothing applied, and the failure names the item's index, operation and caller-known target. A missing or stale `expected_revision` keeps its own 428/412 status instead of becoming a batch failure.
 - A successful batch is one filesystem batch, one local-change entry and one commit: the commit carries `Obts-Origin: bridge batch` and `Obts-Batch: <batch_id>`, and the response returns that `batch_id`. Several batches captured in one commit contribute one `Obts-Batch` trailer each.
-- `dry_run: true` validates every item and applies nothing. Its summary reports how many items added each tag, how many files land in each destination folder, and the readable files whose content would change.
-- `writes.max_batch_items` (default 200) bounds one call; a larger batch is refused.
+- `dry_run: true` validates every item and applies nothing. Its summary reports how many items added each tag, how many files land in each destination folder, the readable files whose content would change, and the files a `write_file` item creates or replaces.
+- `writes.max_batch_items` (default 200) bounds one call; a larger batch is refused. `writes.max_request_bytes` (default 16 MiB) bounds the HTTP body, and `writes.max_opaque_file_bytes` (default 16 MiB) bounds one opaque file body; a body above either limit is a clear `413`.
 
 Batch items compose the way the single operations do: moves and renames rewrite links across the vault in the same commit, and a tag item on a file that also moves applies to the file at its new path.
 

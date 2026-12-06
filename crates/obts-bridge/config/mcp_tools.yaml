@@ -24,7 +24,7 @@ resourceTemplates:
   - id: vault_file_by_id
     uriTemplate: obts-bridge://files/{id}
     name: Vault File By ID
-    description: "Read a raw vault file by file ID: a vault-relative path such as `11New/dashboard.base`, a bare 26-character uid, or a percent-encoded `obsidian://obts?uid=...` reference. Returns raw content plus file metadata; supports `.md`, `.base` and `.canvas` files."
+    description: "Read a raw vault file by file ID: a vault-relative path such as `11New/dashboard.base`, a bare 26-character uid, or a percent-encoded `obsidian://obts?uid=...` reference. Returns raw content plus file metadata; supports `.md`, `.base` and `.canvas` files and any other vault file the bridge stores as opaque bytes."
     mimeType: application/json
 
 
@@ -178,7 +178,7 @@ tools:
 
   - id: create_vault_file
     name: create_vault_file
-    description: "Create a new vault file in the configured new-file location. The server generates the path from `title` and `file_type`; an over-long title is shortened at a word boundary and reported with `title_truncated` and the final `title`. `content` is complete raw file content, not a body fragment: full Markdown with any frontmatter for `md`, full Bases YAML for `base`, JSON Canvas for `canvas`. Policy adds managed tags/uid/owner/created (canvas: in `metadata.frontmatter`) and a caller-supplied `uid` is kept; the receipt returns `uid` for Markdown and canvas plus `indexed_as_note` (true only for `.md`). Example: `{ \"title\": \"Sync Notes\", \"content\": \"# Sync Notes\\n\\nBody\", \"file_type\": \"md\" }`."
+    description: "Create a vault file in the configured new-file location or at an exact `path`. Without `path` the name comes from `title` and `file_type`, shortened at a word boundary and reported as `title_truncated`. With `path` the file lands there, its extension picks the type, and the parent folder must exist. Policy adds tags/uid/owner/created to `md` and `canvas` (canvas: `metadata.frontmatter`); the receipt returns `uid` and `indexed_as_note` (true only for `.md`). Any other extension is opaque bytes: no validation, no projection, `file_type` `other`, and `content_encoding: base64` for bytes that are not UTF-8. Example: `{ \"title\": \"Sync Notes\", \"content\": \"# Body\", \"file_type\": \"md\" }`."
     inputSchema:
       type: object
       additionalProperties: false
@@ -196,12 +196,23 @@ tools:
           type: string
           enum: [md, base, canvas]
           default: md
-          description: "File extension/type to create. Defaults to `md`; use `base` for Obsidian Bases files and `canvas` for Obsidian canvases (JSON Canvas)."
+          description: "Managed file type for a generated name. Defaults to `md`; use `base` for Obsidian Bases files and `canvas` for Obsidian canvases (JSON Canvas). Ignored when `path` names the file."
+        folder:
+          type: string
+          description: "Existing vault folder to create the file in instead of the configured new-file location. Mutually exclusive with `path`."
+        path:
+          type: string
+          description: "Exact vault-relative destination path. Its parent folder must exist and its extension decides the file type, so `.js`, `.json` or `.css` files are written as opaque bytes."
+        content_encoding:
+          type: string
+          enum: [text, base64]
+          default: text
+          description: "How `content` carries the bytes. Use `base64` for bytes that are not valid UTF-8."
       required: [title, content]
 
   - id: get_vault_file
     name: get_vault_file
-    description: "Read one readable vault file: Markdown, Bases, JSON Canvas or a `png`/`jpg`/`jpeg`/`gif`/`webp` image. `id` is a vault path, a bare 26-character uid, or an `obsidian://obts?uid=`/`?path=` reference; pass `raw: true` to skip embedded image stripping. Text reads return `uid`, `content` and the whole-file `revision`; with a selection they return `selection` and omit `content` unless `include_content`. An image returns an image block. `include_images` adds the images a canvas or note shows, capped and counted in `images_denied` and `images_omitted`. A 404 means missing, not visible, or shown by an unreadable file. Example: `{ \"id\": \"Areas/Board.canvas\", \"include_images\": true }`."
+    description: "Read one readable vault file: Markdown, Bases, JSON Canvas, any other file stored as opaque bytes, or a `png`/`jpg`/`jpeg`/`gif`/`webp` image. `id` is a vault path, a bare uid or an `obsidian://obts` reference; `raw: true` skips embedded image stripping. A read returns `uid`, `content`, `encoding: text` and the whole-file `revision`; a selection returns `selection` and omits `content` unless `include_content`. Bytes that are not valid UTF-8 return `encoding: base64` with the whole file in `content_base64`, refused above 1 MiB so a binary is read over REST. A 404 means missing or unreadable. Example: `{ \"id\": \"Areas/Board.canvas\", \"include_images\": true }`."
     inputSchema:
       type: object
       properties:
@@ -224,7 +235,7 @@ tools:
 
   - id: edit_vault_file
     name: edit_vault_file
-    description: "Edit a raw readable vault file by exact `id` if policy allows it. First read the file and return its opaque `revision` unchanged as `expected_revision`; a stale revision rejects the complete edit. `content` and `content_patch` are mutually exclusive. Supports raw text replacement or patch operations on any file type. `metadata` and `tags` are only valid for `.md` files. `.base` must stay valid YAML; `.canvas` valid JSON Canvas keeping `created_by` and protected tags in `metadata.frontmatter`. A 403 means the edit was denied by policy. Example: `{ \"id\": \"11New/dashboard.base\", \"expected_revision\": \"v1:sha256:...\", \"content_patch\": [{\"op\": \"replace\", \"old\": \"old text\", \"new\": \"new text\"}] }`."
+    description: "Edit a raw readable vault file by exact `id` if policy allows it. Read it first and return its `revision` unchanged as `expected_revision`; a stale revision rejects the edit, and `content` and `content_patch` are mutually exclusive. `metadata` and `tags` are only valid for `.md`. `.base` must stay valid YAML; `.canvas` valid JSON Canvas keeping `created_by` and protected tags in `metadata.frontmatter`. A file the bridge does not parse takes a whole-content replace only: `content`, with `content_encoding: base64` when the bytes are not UTF-8. A 403 means policy denied it. Example: `{ \"id\": \"11New/dashboard.base\", \"expected_revision\": \"v1:sha256:...\", \"content\": \"title: Board\" }`."
     inputSchema:
       type: object
       additionalProperties: false
@@ -239,6 +250,11 @@ tools:
         content:
           type: string
           description: "New raw file content (replaces existing). Mutually exclusive with content_patch."
+        content_encoding:
+          type: string
+          enum: [text, base64]
+          default: text
+          description: "How `content` carries the bytes. Use `base64` for bytes that are not valid UTF-8, which is what a file the bridge does not parse may hold."
         content_patch:
           type: array
           description: "Ordered body patch operations for raw text. Each exact-match operation must match exactly once after previous operations are applied; unmatched or ambiguous operations reject the whole edit."
@@ -417,7 +433,7 @@ tools:
 
   - id: apply_vault_changes
     name: apply_vault_changes
-    description: "Apply many non-content changes as one all-or-nothing commit: folder create, file move/rename, folder rename/move, tag change, folder delete. Each item is checked against the same right as its single tool and the batch grants nothing itself; one failing item fails the whole batch and names it. Items apply in a fixed order (folder create, file move/rename, folder rename/move, tags, folder delete), so a folder created here can receive a file in the same call. A file item `id` is a vault path, a bare uid or an `obsidian://obts` reference. `dry_run` validates and returns counts only. Example: `{ \"items\": [{\"op\": \"move_file\", \"id\": \"01JF8Z3T9K4Q7X2V6MB1NC5RTA\", \"to_folder\": \"Areas\"}] }`."
+    description: "Apply many changes as one all-or-nothing commit: folder create, whole-file `write_file`, file move/rename, folder rename/move, tag change, folder delete. Each item is checked against the same right as its single tool; one failing item fails the batch and names it. Items apply in a fixed order (folder create, file write, move/rename, folder rename/move, tags, folder delete), so a folder created here can receive a file in the same call. `write_file` is `{op, path, content, content_encoding?, expected_revision?}` and only accepts a file the bridge does not parse (not `md`, `base`, `canvas`); identical bytes are a no-op. Example: `{ \"items\": [{\"op\": \"create_folder\", \"path\": \"Areas/Project\"}] }`."
     inputSchema:
       type: object
       additionalProperties: false
@@ -429,5 +445,5 @@ tools:
           type: array
           items:
             type: object
-          description: "Items with an `op` of create_folder, move_file, rename_file, rename_folder, move_folder, update_tags or delete_folder. A move_file, rename_file or update_tags `id` is a file ID: a vault-relative path, a bare uid, or an `obsidian://obts` reference without a selection, resolved against the vault as it stands before this batch."
+          description: "Items with an `op` of create_folder, write_file, move_file, rename_file, rename_folder, move_folder, update_tags or delete_folder. A write_file item is `{op, path, content, content_encoding?, expected_revision?}`. A move_file, rename_file or update_tags `id` is a file ID: a vault-relative path, a bare uid, or an `obsidian://obts` reference without a selection, resolved against the vault as it stands before this batch."
       required: [items]

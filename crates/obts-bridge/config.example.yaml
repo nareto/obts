@@ -77,6 +77,37 @@ contexts:
       - allow:
           default: true
 
+  # A deployment context: one prefix per plugin folder, and no file type other
+  # than the plugin bundles it is meant to write. `extensions` is legal only on
+  # `read`, `create` and `edit`, and a folder target never matches it, so the
+  # `folders.create` rule stays a path rule.
+  plugin_deploy:
+    read:
+      - allow:
+          path_prefix: ".obsidian/plugins/wingman/"
+      - allow:
+          path_prefix: ".obsidian/plugins/lighttable/"
+    create:
+      - allow:
+          path_prefix: ".obsidian/plugins/wingman/"
+          extensions: [js, json, css]
+      - allow:
+          path_prefix: ".obsidian/plugins/lighttable/"
+          extensions: [js, json, css]
+    edit:
+      - allow:
+          path_prefix: ".obsidian/plugins/wingman/"
+          extensions: [js, json, css]
+      - allow:
+          path_prefix: ".obsidian/plugins/lighttable/"
+          extensions: [js, json, css]
+    folders:
+      create:
+        - allow:
+            path_prefix: ".obsidian/plugins/wingman"
+        - allow:
+            path_prefix: ".obsidian/plugins/lighttable"
+
   non_personal:
     read:
       - deny:
@@ -88,6 +119,10 @@ contexts:
     create:
       - allow:
           default: true
+          # Agents keep the reach they had: notes, Bases and canvases. Without
+          # this condition the same rule would also allow writing any other
+          # file type, plugin bundles included.
+          extensions: [md, base, canvas]
         add_tags: ["ai-created"]
         set_owner: true
     edit:
@@ -132,3 +167,10 @@ images:
 writes:
   # Maximum number of items one apply_vault_changes call may carry.
   max_batch_items: 200
+  # Maximum HTTP write request body. The JSON envelope and any base64 expansion
+  # count against it, so a batch of several plugin files fits.
+  max_request_bytes: 16777216
+  # Maximum size of one opaque file body: a file the bridge stores without
+  # parsing it (.js, .json, .css, binaries, ...). Markdown, Bases and canvas keep
+  # client.projection_max_file_text_bytes.
+  max_opaque_file_bytes: 16777216

@@ -127,8 +127,8 @@ pub(crate) fn openapi_spec() -> Value {
                 },
                 "VaultFile": {
                     "type": "object",
-                    "required": ["id", "revision", "path", "file_type", "size_bytes", "updated_at"],
-                    "description": "One readable vault file. `content` and `content_sha256` are omitted only when the reference carried a `lines` or `nodes` selection without `include_content`.",
+                    "required": ["id", "revision", "path", "file_type", "encoding", "size_bytes", "updated_at"],
+                    "description": "One readable vault file. `content` and `content_sha256` are omitted only when the reference carried a `lines` or `nodes` selection without `include_content`. `file_type` is `other` for a file the bridge does not parse; such a file is returned whole, as UTF-8 text or, when the bytes are not valid UTF-8, base64 in `content_base64` with `encoding: base64`.",
                     "properties": {
                         "id": {"type": "string"},
                         "revision": {
@@ -138,8 +138,10 @@ pub(crate) fn openapi_spec() -> Value {
                         },
                         "path": {"type": "string"},
                         "uid": {"type": "string", "description": "Stable file reference: Markdown frontmatter `uid` or canvas `metadata.frontmatter.uid`. Absent for Bases files and files without a uid."},
-                        "file_type": {"type": "string", "enum": ["md", "base", "canvas"]},
+                        "file_type": {"type": "string", "enum": ["md", "base", "canvas", "other"], "description": "`other` is a file the bridge stores without parsing it: no frontmatter, no validation and no projection."},
+                        "encoding": {"type": "string", "enum": ["text", "base64"], "description": "How the body is carried: `text` for valid UTF-8, `base64` for any other bytes."},
                         "content": {"type": "string", "description": "Whole raw file content including frontmatter. Never a partial body."},
+                        "content_base64": {"type": "string", "description": "Whole file bytes, base64-encoded, when `encoding` is `base64`."},
                         "content_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                         "size_bytes": {"type": "integer", "minimum": 0},
                         "created_at": {"type": ["string", "null"], "format": "date-time"},
@@ -513,7 +515,7 @@ pub(crate) fn openapi_spec() -> Value {
                         },
                         "content": {
                             "type": "string",
-                            "description": "Complete raw file content. For Markdown, server policy may add managed frontmatter such as tags, owner, or created. For canvas, provide a JSON Canvas document; server policy records the same metadata in `metadata.frontmatter` and re-serializes the document with sorted keys."
+                            "description": "Complete raw file content. For Markdown, server policy may add managed frontmatter such as tags, owner, or created. For canvas, provide a JSON Canvas document; server policy records the same metadata in `metadata.frontmatter` and re-serializes the document with sorted keys. For any other file type the bytes are stored as given, base64-encoded when `content_encoding` is `base64`."
                         },
                         "template_id": {
                             "type": "string",
@@ -522,11 +524,22 @@ pub(crate) fn openapi_spec() -> Value {
                         "file_type": {
                             "type": "string",
                             "enum": ["md", "base", "canvas"],
-                            "default": "md"
+                            "default": "md",
+                            "description": "Managed file type for a generated name. Ignored when `path` names the file, whose own extension then decides the type."
                         },
                         "folder": {
                             "type": "string",
-                            "description": "Existing vault folder to create the file in instead of new_note.base_path."
+                            "description": "Existing vault folder to create the file in instead of new_note.base_path. Mutually exclusive with `path`."
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "Exact vault-relative destination path. Its parent folder must exist and its extension decides the file type; md, base and canvas keep managed frontmatter, and every other extension is written as opaque bytes with no projection."
+                        },
+                        "content_encoding": {
+                            "type": "string",
+                            "enum": ["text", "base64"],
+                            "default": "text",
+                            "description": "How `content` carries the bytes. `base64` writes bytes that are not valid UTF-8."
                         }
                     }
                 },
@@ -539,7 +552,7 @@ pub(crate) fn openapi_spec() -> Value {
                         "title_truncated": {"type": "boolean", "description": "True when a configured length limit shortened the title-derived part of the generated path."},
                         "revision": {"type": "string", "pattern": "^v1:sha256:[0-9a-f]{64}$"},
                         "status": {"type": "string", "enum": ["created", "accepted"]},
-                        "file_type": {"type": "string", "enum": ["md", "base", "canvas"]},
+                        "file_type": {"type": "string", "enum": ["md", "base", "canvas", "other"]},
                         "indexed_as_note": {"type": "boolean"},
                         "uid": {"type": "string", "description": "Stable uid of the created file. Absent for Bases files."},
                         "local_projection": {"type": "string", "enum": ["applied", "pending"]},
@@ -569,6 +582,19 @@ pub(crate) fn openapi_spec() -> Value {
                             "properties": {
                                 "op": {"type": "string", "const": "create_folder"},
                                 "path": {"type": "string"}
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["op", "path", "content"],
+                            "description": "Create-or-replace one whole file at an exact path. Only a file the bridge does not parse may be written this way; Markdown, Bases and canvases keep create_vault_file and edit_vault_file, which preserve managed frontmatter and protected tags.",
+                            "properties": {
+                                "op": {"type": "string", "const": "write_file"},
+                                "path": {"type": "string", "description": "Exact vault-relative file path; its parent folder must exist or be created earlier in the same batch."},
+                                "content": {"type": "string", "description": "Whole file content."},
+                                "content_encoding": {"type": "string", "enum": ["text", "base64"], "default": "text", "description": "How `content` carries the bytes. `base64` writes bytes that are not valid UTF-8."},
+                                "expected_revision": {"type": "string", "description": "Revision of the bytes being replaced; absent for a create, and stale is the ordinary 412."}
                             }
                         },
                         {
@@ -650,6 +676,7 @@ pub(crate) fn openapi_spec() -> Value {
                                 "added_tags": {"type": "object", "additionalProperties": {"type": "integer"}},
                                 "destination_folders": {"type": "object", "additionalProperties": {"type": "integer"}},
                                 "readable_files": {"type": "array", "items": {"type": "string"}},
+                                "written_files": {"type": "array", "items": {"type": "string"}, "description": "Files a write_file item creates or replaces."},
                                 "rewritten_unreadable_count": {"type": "integer", "minimum": 0}
                             }
                         },
@@ -835,6 +862,12 @@ pub(crate) fn openapi_spec() -> Value {
                             "type": "string",
                             "minLength": 1,
                             "description": "Opaque whole-file revision returned by the corresponding exact read."
+                        },
+                        "content_encoding": {
+                            "type": "string",
+                            "enum": ["text", "base64"],
+                            "default": "text",
+                            "description": "How `content` carries the bytes. `base64` writes bytes that are not valid UTF-8."
                         },
                         "content": {
                             "type": "string",
@@ -1389,7 +1422,7 @@ pub(crate) fn openapi_spec() -> Value {
             "/api/v1/vault-files": {
                 "post": {
                     "tags": ["obts_bridge"],
-                    "summary": "Create a raw Markdown, Base or canvas vault file",
+                    "summary": "Create a raw vault file: Markdown, Bases, canvas or opaque bytes",
                     "security": [{"api_key": []}],
                     "requestBody": {
                         "required": true,
@@ -1406,6 +1439,7 @@ pub(crate) fn openapi_spec() -> Value {
                         "401": json_response("#/components/schemas/ApiError", "Missing or invalid API key"),
                         "403": json_response("#/components/schemas/ApiError", "Create denied by context policy"),
                         "409": json_response("#/components/schemas/ApiError", "File already exists"),
+                        "413": json_response("#/components/schemas/ApiError", "The request body or the file body is above the configured write limit"),
                         "503": json_response("#/components/schemas/ApiError", "Dependency or source write unavailable")
                     }
                 }
@@ -1447,7 +1481,7 @@ pub(crate) fn openapi_spec() -> Value {
                 "get": {
                     "tags": ["obts_bridge"],
                     "summary": "Read a raw vault file or an image attachment",
-                    "description": "`id` is a percent-encoded vault path, a bare 26-character uid, or an `obsidian://obts?uid=...|path=...&lines=...|nodes=...` reference. A text file returns JSON; a `png`/`jpg`/`jpeg`/`gif`/`webp` attachment returns its bytes with the matching `Content-Type` and an `ETag`.",
+                    "description": "`id` is a percent-encoded vault path, a bare 26-character uid, or an `obsidian://obts?uid=...|path=...&lines=...|nodes=...` reference. Any file the bridge does not parse is readable too, as `file_type: other` with `encoding: base64` and `content_base64` when its bytes are not valid UTF-8. A `png`/`jpg`/`jpeg`/`gif`/`webp` attachment returns its bytes with the matching `Content-Type` and an `ETag`.",
                     "security": [{"api_key": []}],
                     "parameters": [
                         {
@@ -1506,6 +1540,7 @@ pub(crate) fn openapi_spec() -> Value {
                         "404": json_response("#/components/schemas/ApiError", "File not found or not editable"),
                         "409": json_response("#/components/schemas/ApiError", "The uid is ambiguous: several readable files carry it"),
                         "412": json_response("#/components/schemas/ApiError", "expected_revision does not match the current whole-file revision"),
+                        "413": json_response("#/components/schemas/ApiError", "The request body or the file body is above the configured write limit"),
                         "428": json_response("#/components/schemas/ApiError", "expected_revision is required"),
                         "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")
                     }
@@ -1595,8 +1630,8 @@ pub(crate) fn openapi_spec() -> Value {
             "/api/v1/vault-changes": {
                 "post": {
                     "tags": ["obts_bridge"],
-                    "summary": "Apply many non-content vault changes as one commit",
-                    "description": "Every item is checked against the same rights as its single-item tool. One failing item fails the whole batch with nothing applied. Items apply in a fixed order: folder create, file move/rename, folder rename/move, tag changes, folder delete.",
+                    "summary": "Apply many vault changes as one commit",
+                    "description": "Every item is checked against the same rights as its single-item tool. One failing item fails the whole batch with nothing applied. Items apply in a fixed order: folder create, file write, file move/rename, folder rename/move, tag changes, folder delete, so a folder created here can receive a file in the same call.",
                     "security": [{"api_key": []}],
                     "requestBody": {
                         "required": true,
@@ -1615,6 +1650,7 @@ pub(crate) fn openapi_spec() -> Value {
                         "404": json_response("#/components/schemas/ApiError", "An item names a file or folder that is not visible"),
                         "409": json_response("#/components/schemas/ApiError", "An item collides with an existing path"),
                         "412": json_response("#/components/schemas/ApiError", "An item's expected_revision is stale"),
+                        "413": json_response("#/components/schemas/ApiError", "The request body or a written file body is above the configured write limit"),
                         "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")
                     }
                 }
