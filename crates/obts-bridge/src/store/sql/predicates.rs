@@ -105,7 +105,7 @@ pub(super) fn policy(
     let fallback = policy
         .read
         .iter()
-        .any(|r| r.matcher().is_some_and(|m| m.title_regex.is_some()));
+        .any(|r| r.matcher().is_some_and(needs_fallback));
     q.push("((FALSE");
     for r in &policy.read {
         if r.is_allow() {
@@ -119,7 +119,7 @@ pub(super) fn policy(
     for r in &policy.read {
         if r.is_deny() {
             if let Some(m) = r.matcher() {
-                if m.title_regex.is_none() {
+                if !needs_fallback(m) {
                     q.push(" AND NOT COALESCE(");
                     matcher(q, m, auth, now);
                     q.push(",FALSE)");
@@ -129,6 +129,12 @@ pub(super) fn policy(
     }
     q.push(")");
     fallback
+}
+
+/// Conditions the SQL predicate cannot express. An allow carrying one is translated as a
+/// superset and a deny carrying one is left out, so the rows are re-checked in memory.
+fn needs_fallback(m: &AccessMatcher) -> bool {
+    m.title_regex.is_some() || !m.extensions.is_empty()
 }
 
 pub(super) fn filters(q: &mut QueryBuilder<'_, Postgres>, r: &QueryNotesRequest) {

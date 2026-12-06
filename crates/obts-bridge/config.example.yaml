@@ -116,6 +116,8 @@ contexts:
           tags_any: ["personal"]
       - allow:
           default: true
+          # Notes and the images they show; never plugin code or .obsidian settings.
+          extensions: [md, base, canvas, png, jpg, jpeg, gif, webp]
     create:
       - allow:
           default: true
@@ -130,16 +132,20 @@ contexts:
     edit:
       - allow:
           path_prefix: "44Newsletters/"
+          extensions: [md, base, canvas]
         preserve_tags: ["daily_scout", "ai-created"]
       - allow:
           tags_any: ["workout2026"]
+          extensions: [md, base, canvas]
         preserve_tags: ["workout2026"]
       - allow:
           tags_any: ["ai-editable"]
+          extensions: [md, base, canvas]
         preserve_tags: ["ai-editable"]
       - allow:
           tags_all: ["ai-created"]
           owner: true
+          extensions: [md, base, canvas]
         preserve_tags: ["ai-created"]
 
 context_assembly:
