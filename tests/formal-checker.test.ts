@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { spawnToCompletion } from './helpers/childProcess.js';
 
@@ -12,6 +12,23 @@ const formalDir = join(root, 'architecture', 'models', 'formal');
 const checksPath = join(formalDir, 'checks.json');
 const transitionMapPath = join(formalDir, 'trace', 'transition-map.json');
 const temporaryDirectories: string[] = [];
+
+// Outside test mode the checker accepts only a manifest inside its own model directory. The
+// strict cases therefore mutate a private copy of the tree, never architecture/ itself: other
+// test files copy architecture/ in parallel, and a temporary directory removed under that
+// copy aborted the vitest worker (obts#87). The copied checker resolves its root to the copy.
+let strictTree: string;
+
+beforeAll(() => {
+  strictTree = mkdtempSync(join(tmpdir(), 'obts-formal-checker-tree-'));
+  cpSync(join(root, 'architecture'), join(strictTree, 'architecture'), { recursive: true });
+  mkdirSync(join(strictTree, 'scripts'));
+  cpSync(checker, join(strictTree, 'scripts', 'check-formal-model.mjs'));
+});
+
+afterAll(() => {
+  rmSync(strictTree, { recursive: true, force: true });
+});
 
 afterEach(() => {
   for (const directory of temporaryDirectories.splice(0)) rmSync(directory, { recursive: true, force: true });
@@ -26,21 +43,22 @@ function temporaryDirectory() {
 // The matrix case runs the whole model matrix (TLC, minutes on a shared host), so it goes
 // through the non-blocking helper: a synchronous child would hold this worker's event loop
 // past vitest's 60 s worker-RPC deadline and fail the run with a reporting timeout.
-async function run(args: string[] = ['--validate-only'], env: Record<string, string> = {}) {
-  return await spawnToCompletion(process.execPath, [checker, ...args], {
-    cwd: root,
+async function run(args: string[] = ['--validate-only'], env: Record<string, string> = {}, tree = root) {
+  return await spawnToCompletion(process.execPath, [join(tree, 'scripts', 'check-formal-model.mjs'), ...args], {
+    cwd: tree,
     env: { ...process.env, ...env }
   });
 }
 
 function mutateManifest(mutator: (manifest: any) => void, testMode = false) {
-  const directory = testMode ? temporaryDirectory() : mkdtempSync(join(formalDir, '.checker-test-'));
-  if (!testMode) temporaryDirectories.push(directory);
   const manifest = JSON.parse(readFileSync(checksPath, 'utf8'));
   mutator(manifest);
-  const path = join(directory, 'checks.json');
+  const tree = testMode ? root : strictTree;
+  const path = testMode
+    ? join(temporaryDirectory(), 'checks.json')
+    : join(strictTree, 'architecture', 'models', 'formal', 'checks.json');
   writeFileSync(path, `${JSON.stringify(manifest)}\n`);
-  return { path, env: { FORMAL_CHECKS_MANIFEST: path, ...(testMode ? { FORMAL_TEST_MODE: '1' } : {}) } };
+  return { tree, env: { FORMAL_CHECKS_MANIFEST: path, ...(testMode ? { FORMAL_TEST_MODE: '1' } : {}) } };
 }
 
 function mutateMap(mutator: (map: any) => void) {
@@ -100,7 +118,7 @@ describe('formal manifest and traceability validation', () => {
 
   it('rejects required check removal', async () => {
     const fixture = mutateManifest((manifest) => manifest.checks.splice(0, 1));
-    const result = await run(['--validate-only'], fixture.env);
+    const result = await run(['--validate-only'], fixture.env, fixture.tree);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('Required formal check removed');
   });
@@ -109,21 +127,21 @@ describe('formal manifest and traceability validation', () => {
     const fixture = mutateManifest((manifest) => {
       manifest.checks = manifest.checks.filter((check: { id: string }) => check.id !== 'fm002-root-ignore-bridge-race-negative');
     });
-    const result = await run(['--validate-only'], fixture.env);
+    const result = await run(['--validate-only'], fixture.env, fixture.tree);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('Required formal check removed: fm002-root-ignore-bridge-race-negative');
   });
 
   it('rejects candidate/accepted mismatch', async () => {
     const fixture = mutateManifest((manifest) => { manifest.architectureStatus = 'candidate'; });
-    const result = await run(['--validate-only'], fixture.env);
+    const result = await run(['--validate-only'], fixture.env, fixture.tree);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('disagrees with architecture/manifest.yaml');
   });
 
   it('rejects path traversal', async () => {
     const fixture = mutateManifest((manifest) => { manifest.checks[0].config = '../escape.cfg'; }, true);
-    const result = await run(['--validate-only'], fixture.env);
+    const result = await run(['--validate-only'], fixture.env, fixture.tree);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('escapes its allowed directory');
   });
