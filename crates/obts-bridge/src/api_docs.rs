@@ -577,7 +577,7 @@ pub(crate) fn openapi_spec() -> Value {
                             "required": ["op", "id", "to_folder"],
                             "properties": {
                                 "op": {"type": "string", "const": "move_file"},
-                                "id": {"type": "string"},
+                                "id": {"type": "string", "description": "File ID: a vault-relative path, a bare 26-character uid, or an obsidian://obts reference without a selection, resolved against the vault as it stands before this batch."},
                                 "to_folder": {"type": "string"},
                                 "expected_revision": {"type": "string"}
                             }
@@ -588,7 +588,7 @@ pub(crate) fn openapi_spec() -> Value {
                             "required": ["op", "id", "name"],
                             "properties": {
                                 "op": {"type": "string", "const": "rename_file"},
-                                "id": {"type": "string"},
+                                "id": {"type": "string", "description": "File ID: a vault-relative path, a bare 26-character uid, or an obsidian://obts reference without a selection, resolved against the vault as it stands before this batch."},
                                 "name": {"type": "string"},
                                 "expected_revision": {"type": "string"}
                             }
@@ -619,7 +619,7 @@ pub(crate) fn openapi_spec() -> Value {
                             "required": ["op", "id", "expected_revision"],
                             "properties": {
                                 "op": {"type": "string", "const": "update_tags"},
-                                "id": {"type": "string"},
+                                "id": {"type": "string", "description": "File ID: a vault-relative path, a bare 26-character uid, or an obsidian://obts reference without a selection, resolved against the vault as it stands before this batch."},
                                 "add": {"type": "array", "items": {"type": "string"}},
                                 "remove": {"type": "array", "items": {"type": "string"}},
                                 "expected_revision": {"type": "string"}
@@ -676,7 +676,7 @@ pub(crate) fn openapi_spec() -> Value {
                     "additionalProperties": false,
                     "required": ["id", "expected_revision"],
                     "properties": {
-                        "id": {"type": "string", "description": "Vault-relative file path."},
+                        "id": {"type": "string", "description": "File ID: a vault-relative path, a bare 26-character uid, or an obsidian://obts reference without a lines or nodes selection."},
                         "add": {"type": "array", "items": {"type": "string"}, "description": "Tags to add; each must match a granted tag pattern."},
                         "remove": {"type": "array", "items": {"type": "string"}, "description": "Tags to remove; each must match a granted tag pattern."},
                         "expected_revision": {"type": "string", "pattern": "^v1:sha256:[0-9a-f]{64}$"}
@@ -699,7 +699,7 @@ pub(crate) fn openapi_spec() -> Value {
                     "additionalProperties": false,
                     "required": ["id", "to_folder"],
                     "properties": {
-                        "id": {"type": "string", "description": "Vault-relative file path to move."},
+                        "id": {"type": "string", "description": "File ID: a vault-relative path, a bare 26-character uid, or an obsidian://obts reference without a lines or nodes selection."},
                         "to_folder": {"type": "string", "description": "Existing destination folder."},
                         "expected_revision": {"type": "string", "pattern": "^v1:sha256:[0-9a-f]{64}$", "description": "Optional revision of the source bytes."}
                     }
@@ -709,7 +709,7 @@ pub(crate) fn openapi_spec() -> Value {
                     "additionalProperties": false,
                     "required": ["id", "name"],
                     "properties": {
-                        "id": {"type": "string", "description": "Vault-relative file path to rename."},
+                        "id": {"type": "string", "description": "File ID: a vault-relative path, a bare 26-character uid, or an obsidian://obts reference without a lines or nodes selection."},
                         "name": {"type": "string", "description": "Literal new file name; the extension is preserved and cannot change."},
                         "expected_revision": {"type": "string", "pattern": "^v1:sha256:[0-9a-f]{64}$", "description": "Optional revision of the source bytes."}
                     }

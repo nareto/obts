@@ -1412,7 +1412,7 @@ impl VaultBridgeService {
         auth: &AuthContext,
         request: MoveVaultFileRequest,
     ) -> Result<VaultFileRelocationResponse, ServiceError> {
-        let file_id = NoteId::new(request.id.clone());
+        let file_id = self.resolve_file_id(auth, &request.id).await?;
         let file_id = &file_id;
         let folder = validate_folder_target(&request.to_folder).map_err(ServiceError::Write)?;
         let name = file_id
@@ -1439,7 +1439,7 @@ impl VaultBridgeService {
         auth: &AuthContext,
         request: RenameVaultFileRequest,
     ) -> Result<VaultFileRelocationResponse, ServiceError> {
-        let file_id = NoteId::new(request.id.clone());
+        let file_id = self.resolve_file_id(auth, &request.id).await?;
         let file_id = &file_id;
         let file_type = crate::store::file_type_from_path(file_id.as_str());
         let name = crate::new_note::resolve_rename_name(&request.name, file_type)
@@ -1576,7 +1576,7 @@ impl VaultBridgeService {
             }));
         }
         let deadline = self.write_deadline();
-        let file_id = NoteId::new(request.id.clone());
+        let file_id = self.resolve_file_id(auth, &request.id).await?;
         let write_lock = self.vault_file_repair_lock(file_id.as_str()).await;
         let _write_guard = tokio::time::timeout_at(deadline, write_lock.lock())
             .await
@@ -1838,7 +1838,7 @@ impl VaultBridgeService {
                         reason: format!("folder '{folder}' does not exist"),
                     }));
                 }
-                let source = resolve_batch_source(renames, id);
+                let source = self.resolve_batch_item_source(auth, renames, id).await?;
                 let name = source.rsplit('/').next().unwrap_or(&source).to_string();
                 let destination = format!("{folder}/{name}");
                 self.plan_batch_file_relocation(
@@ -1860,7 +1860,7 @@ impl VaultBridgeService {
                 name,
                 expected_revision,
             } => {
-                let source = resolve_batch_source(renames, id);
+                let source = self.resolve_batch_item_source(auth, renames, id).await?;
                 let file_type = crate::store::file_type_from_path(&source);
                 let name = crate::new_note::resolve_rename_name(name, file_type)
                     .map_err(ServiceError::Write)?;
@@ -1943,7 +1943,7 @@ impl VaultBridgeService {
                         reason: "a tag item needs at least one tag to add or remove".to_string(),
                     }));
                 }
-                let source = resolve_batch_source(renames, id);
+                let source = self.resolve_batch_item_source(auth, renames, id).await?;
                 let file = filesystem
                     .read(&source)
                     .await
@@ -2011,6 +2011,24 @@ impl VaultBridgeService {
                 Ok(())
             }
         }
+    }
+
+    /// Resolves one batch item's `id` to the path the vault holds right now,
+    /// then composes it with the renames earlier items in this batch requested.
+    ///
+    /// An item may name its file by path, by bare uid or by an
+    /// `obsidian://obts` reference, exactly like a single-item tool. Planning
+    /// never applies anything before the whole batch is validated, so a uid
+    /// still resolves to the file's pre-batch path, which is the path the
+    /// rename map expects as a source.
+    async fn resolve_batch_item_source(
+        &self,
+        auth: &AuthContext,
+        renames: &crate::links::RenameMap,
+        id: &str,
+    ) -> Result<String, ServiceError> {
+        let resolved = self.resolve_file_id(auth, id).await?;
+        Ok(resolve_batch_source(renames, resolved.as_str()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4727,6 +4745,288 @@ mod relocation_tests {
             ServiceError::Write(WriteError::PolicyDenied { .. })
         ));
         assert!(fixture.root.path().join("Areas/Project/Note.md").exists());
+    }
+
+    const MOVED_UID: &str = "01JF8Z3T9K4Q7X2V6MB1NC5RTC";
+    const LINKED_UID: &str = "01JF8Z3T9K4Q7X2V6MB1NC5RTD";
+
+    /// A note whose frontmatter carries a uid, so surfaces can name it by it.
+    fn noting(uid: &str, body: &str) -> String {
+        format!("---\nuid: {uid}\n---\n\n{body}")
+    }
+
+    fn uid_link(uid: &str) -> String {
+        format!("obsidian://obts?uid={uid}")
+    }
+
+    fn refusing_link(uid: &str) -> String {
+        format!("obsidian://obts?uid={uid}&lines=1-2")
+    }
+
+    #[tokio::test]
+    async fn move_and_rename_accept_a_uid_and_a_link() {
+        let fixture = fixture(move_and_edit_policy()).await;
+        add_file(
+            &fixture,
+            "Notes/Inbox/ByUid.md",
+            &noting(MOVED_UID, "# By uid\n"),
+        )
+        .await;
+        add_file(
+            &fixture,
+            "Notes/Inbox/ByLink.md",
+            &noting(LINKED_UID, "# By link\n"),
+        )
+        .await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+
+        let moved = fixture
+            .service
+            .move_vault_file(
+                &fixture.auth,
+                MoveVaultFileRequest {
+                    id: MOVED_UID.to_string(),
+                    to_folder: "Areas".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect("a uid names the file to move");
+        assert_eq!(moved.id.as_str(), "Areas/ByUid.md");
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Areas/ByUid.md")).unwrap(),
+            noting(MOVED_UID, "# By uid\n")
+        );
+
+        let renamed = fixture
+            .service
+            .rename_vault_file(
+                &fixture.auth,
+                RenameVaultFileRequest {
+                    id: uid_link(LINKED_UID),
+                    name: "Renamed by link".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect("a reference names the file to rename");
+        assert_eq!(renamed.id.as_str(), "Notes/Inbox/Renamed by link.md");
+        assert!(!fixture.root.path().join("Notes/Inbox/ByLink.md").exists());
+        assert!(!fixture.root.path().join("Notes/Inbox/ByUid.md").exists());
+    }
+
+    #[tokio::test]
+    async fn update_tags_accepts_a_uid_and_a_link() {
+        let fixture = tag_fixture(tag_policy()).await;
+        add_file(
+            &fixture,
+            "Notes/ByUid.md",
+            &noting(MOVED_UID, "Tagged by uid\n"),
+        )
+        .await;
+        add_file(
+            &fixture,
+            "Notes/ByLink.md",
+            &noting(LINKED_UID, "Tagged by link\n"),
+        )
+        .await;
+
+        let revision = revision_of(&fixture, "Notes/ByUid.md").await;
+        let by_uid = fixture
+            .service
+            .update_vault_file_tags(
+                &fixture.auth,
+                tag_request(MOVED_UID, &["space/work"], &[], Some(&revision)),
+            )
+            .await
+            .expect("a uid names the file to retag");
+        assert_eq!(by_uid.id.as_str(), "Notes/ByUid.md");
+        assert_eq!(by_uid.tags, vec!["space/work".to_string()]);
+
+        let revision = revision_of(&fixture, "Notes/ByLink.md").await;
+        let by_link = fixture
+            .service
+            .update_vault_file_tags(
+                &fixture.auth,
+                tag_request(&uid_link(LINKED_UID), &["space/work"], &[], Some(&revision)),
+            )
+            .await
+            .expect("a reference names the file to retag");
+        assert_eq!(by_link.id.as_str(), "Notes/ByLink.md");
+        let content = std::fs::read_to_string(fixture.root.path().join("Notes/ByLink.md")).unwrap();
+        assert!(content.contains("  - space/work"), "{content}");
+    }
+
+    #[tokio::test]
+    async fn a_selection_less_uid_still_needs_the_write_right() {
+        let fixture = fixture(readable_only()).await;
+        add_file(
+            &fixture,
+            "Notes/Locked.md",
+            &noting(MOVED_UID, "# Locked\n"),
+        )
+        .await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+
+        let error = fixture
+            .service
+            .move_vault_file(
+                &fixture.auth,
+                MoveVaultFileRequest {
+                    id: MOVED_UID.to_string(),
+                    to_folder: "Areas".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect_err("a uid inherits the move right of the file it names");
+        assert!(
+            matches!(
+                error,
+                ServiceError::Write(WriteError::PolicyDenied {
+                    operation: "move",
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        assert!(fixture.root.path().join("Notes/Locked.md").exists());
+    }
+
+    #[tokio::test]
+    async fn batch_file_items_accept_a_uid_and_a_link() {
+        let fixture = fixture(move_and_edit_policy_with_tags()).await;
+        add_file(
+            &fixture,
+            "Notes/Inbox/ByUid.md",
+            &noting(MOVED_UID, "# By uid\n"),
+        )
+        .await;
+        add_file(
+            &fixture,
+            "Notes/Inbox/ByLink.md",
+            &noting(LINKED_UID, "# By link\n"),
+        )
+        .await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+        let revision = revision_of(&fixture, "Notes/Inbox/ByLink.md").await;
+
+        let response = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                batch_request(vec![
+                    batch_item(serde_json::json!({
+                        "op": "move_file",
+                        "id": MOVED_UID,
+                        "to_folder": "Areas",
+                    })),
+                    batch_item(serde_json::json!({
+                        "op": "rename_file",
+                        "id": uid_link(LINKED_UID),
+                        "name": "Renamed by uid",
+                    })),
+                    batch_item(serde_json::json!({
+                        "op": "update_tags",
+                        "id": uid_link(LINKED_UID),
+                        "add": ["space/work"],
+                        "expected_revision": revision,
+                    })),
+                ]),
+            )
+            .await
+            .expect("batch items take file ids");
+
+        assert_eq!(response.status, "applied");
+        assert_eq!(response.items_applied, 3);
+        assert_eq!(response.summary.added_tags.get("space/work"), Some(&1));
+        assert_eq!(response.summary.destination_folders.get("Areas"), Some(&1));
+        assert!(fixture.root.path().join("Areas/ByUid.md").exists());
+        assert!(!fixture.root.path().join("Notes/Inbox/ByUid.md").exists());
+        // The rename and the tag both named file B by its uid: the tag lands on
+        // the renamed file, not on the path it left behind.
+        assert!(!fixture.root.path().join("Notes/Inbox/ByLink.md").exists());
+        let tagged =
+            std::fs::read_to_string(fixture.root.path().join("Notes/Inbox/Renamed by uid.md"))
+                .unwrap();
+        assert!(tagged.contains("  - space/work"), "{tagged}");
+        assert!(tagged.ends_with("# By link\n"), "{tagged}");
+    }
+
+    #[tokio::test]
+    async fn a_selection_is_refused_on_every_rights_write() {
+        let fixture = fixture(move_and_edit_policy_with_tags()).await;
+        add_file(
+            &fixture,
+            "Notes/Inbox/ByUid.md",
+            &noting(MOVED_UID, "# By uid\n"),
+        )
+        .await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+        let revision = revision_of(&fixture, "Notes/Inbox/ByUid.md").await;
+
+        let moved = fixture
+            .service
+            .move_vault_file(
+                &fixture.auth,
+                MoveVaultFileRequest {
+                    id: refusing_link(MOVED_UID),
+                    to_folder: "Areas".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect_err("a move takes the whole file");
+        assert!(matches!(moved, ServiceError::BadRequest(_)), "{moved:?}");
+
+        let renamed = fixture
+            .service
+            .rename_vault_file(
+                &fixture.auth,
+                RenameVaultFileRequest {
+                    id: refusing_link(MOVED_UID),
+                    name: "Renamed".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect_err("a rename takes the whole file");
+        assert!(
+            matches!(renamed, ServiceError::BadRequest(_)),
+            "{renamed:?}"
+        );
+
+        let tagged = fixture
+            .service
+            .update_vault_file_tags(
+                &fixture.auth,
+                tag_request(
+                    &refusing_link(MOVED_UID),
+                    &["space/work"],
+                    &[],
+                    Some(&revision),
+                ),
+            )
+            .await
+            .expect_err("a tag write takes the whole file");
+        assert!(matches!(tagged, ServiceError::BadRequest(_)), "{tagged:?}");
+
+        let batch = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                batch_request(vec![batch_item(serde_json::json!({
+                    "op": "move_file",
+                    "id": refusing_link(MOVED_UID),
+                    "to_folder": "Areas",
+                }))]),
+            )
+            .await
+            .expect_err("a batch item takes the whole file");
+        let message = format!("{batch:?}");
+        assert!(message.contains("drop lines="), "{message}");
+        assert!(fixture.root.path().join("Notes/Inbox/ByUid.md").exists());
+        assert!(!fixture.root.path().join("Areas/ByUid.md").exists());
     }
 }
 

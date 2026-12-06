@@ -309,7 +309,7 @@ tools:
       properties:
         id:
           type: string
-          description: "Vault-relative file ID to move"
+          description: "File ID: a vault-relative path, a bare 26-character uid, or an `obsidian://obts` reference without a lines or nodes selection"
         to_folder:
           type: string
           description: "Existing destination folder"
@@ -327,7 +327,7 @@ tools:
       properties:
         id:
           type: string
-          description: "Vault-relative file ID to rename"
+          description: "File ID: a vault-relative path, a bare 26-character uid, or an `obsidian://obts` reference without a lines or nodes selection"
         name:
           type: string
           description: "New literal file name; the extension is preserved"
@@ -399,7 +399,7 @@ tools:
       properties:
         id:
           type: string
-          description: "Vault-relative file ID"
+          description: "File ID: a vault-relative path, a bare 26-character uid, or an `obsidian://obts` reference without a lines or nodes selection"
         add:
           type: array
           items:
@@ -417,7 +417,7 @@ tools:
 
   - id: apply_vault_changes
     name: apply_vault_changes
-    description: "Apply many non-content changes as one all-or-nothing commit: folder create, file move/rename, folder rename/move, tag change, folder delete. Each item is checked against the same rights as its single-item tool and the batch grants nothing itself; one failing item fails the whole batch and names it. Items apply in a fixed order (folder create, file move/rename, folder rename/move, tags, folder delete), so a folder created here can receive a file in the same call. `dry_run` validates and returns counts only. Example: `{ \"items\": [{\"op\": \"create_folder\", \"path\": \"Areas/Project\"}, {\"op\": \"move_file\", \"id\": \"Notes/Inbox/Note.md\", \"to_folder\": \"Areas/Project\"}] }`."
+    description: "Apply many non-content changes as one all-or-nothing commit: folder create, file move/rename, folder rename/move, tag change, folder delete. Each item is checked against the same right as its single tool and the batch grants nothing itself; one failing item fails the whole batch and names it. Items apply in a fixed order (folder create, file move/rename, folder rename/move, tags, folder delete), so a folder created here can receive a file in the same call. A file item `id` is a vault path, a bare uid or an `obsidian://obts` reference. `dry_run` validates and returns counts only. Example: `{ \"items\": [{\"op\": \"move_file\", \"id\": \"01JF8Z3T9K4Q7X2V6MB1NC5RTA\", \"to_folder\": \"Areas\"}] }`."
     inputSchema:
       type: object
       additionalProperties: false
@@ -429,5 +429,5 @@ tools:
           type: array
           items:
             type: object
-          description: "Items with an `op` of create_folder, move_file, rename_file, rename_folder, move_folder, update_tags or delete_folder."
+          description: "Items with an `op` of create_folder, move_file, rename_file, rename_folder, move_folder, update_tags or delete_folder. A move_file, rename_file or update_tags `id` is a file ID: a vault-relative path, a bare uid, or an `obsidian://obts` reference without a selection, resolved against the vault as it stands before this batch."
       required: [items]

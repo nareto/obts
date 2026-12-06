@@ -155,6 +155,25 @@ notes/get, neighbor, backlink, vault-file, context-seed and create-template surf
 `edges` holds the edges whose two endpoints are both selected; node ids the canvas no longer carries are
 reported in `missing_nodes` instead of failing the read, because references age.
 
+## Bridge writes
+
+The tools that change a file rather than read it take the same file id: `move_vault_file`,
+`rename_vault_file` and `update_vault_file_tags` (REST `POST /api/v1/vault-files/move`, `…/rename`,
+`…/tags`; MCP tools of the same names), and the `move_file`, `rename_file` and `update_tags` items of
+`apply_vault_changes` (REST `POST /api/v1/vault-changes`).
+
+- A selection is refused: a reference must carry neither `lines` nor `nodes`, because these tools read
+  and write the whole file.
+- A uid resolves to the one readable file that carries it, exactly as on a read, before the write's own
+  right and policy checks run; nothing readable is a `404` and several readable targets a `409`.
+- In a batch, each item's `id` is resolved against the vault as it stands before the batch, so a uid
+  names the file's pre-batch path — exactly the path the batch plan keys that file by. An item that
+  names a path an earlier item renamed is mapped back to its source the same way, so a batch may move,
+  rename or retag a file it names by uid.
+- Folder operations (`create_vault_folder`, `rename_vault_folder`, `move_vault_folder`,
+  `delete_vault_folder` and the folder batch items) take vault paths, not references: a folder has no
+  uid.
+
 ## Images
 
 An image attachment (`png`, `jpg`, `jpeg`, `gif`, `webp`; `svg` is not an image type here) can be named
