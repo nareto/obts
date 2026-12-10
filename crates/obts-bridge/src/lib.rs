@@ -29,6 +29,7 @@ pub mod relocation;
 pub mod root_ignore;
 pub mod runtime_config;
 pub mod search;
+pub mod selection;
 pub mod service;
 pub mod store;
 pub mod summary;

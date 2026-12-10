@@ -3,8 +3,10 @@
 //! Every bridge surface that takes a file id accepts three spellings of one
 //! file: a vault-relative path (the original behaviour), a bare ULID, or an
 //! `obsidian://obts?...` link carrying `uid=` or `path=` plus an optional
-//! `lines=`/`nodes=` selection and an optional `vault=`. Parsing is pure; the
-//! caller resolves the parsed reference against the current policy.
+//! `lines=`/`nodes=` selection and an optional `vault=`. A `lines=` selection is
+//! whole lines, an exact character range, or — with exactly one `nodes=` id — a
+//! range inside that canvas node's text. Parsing is pure; the caller resolves the
+//! parsed reference against the current policy.
 
 use std::fmt;
 
@@ -16,8 +18,10 @@ use regex::Regex;
 static UID_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[0-9A-HJKMNP-TV-Z]{26}$").expect("valid uid regex"));
 
-static LINE_RANGE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^(\d{1,7})(?:-(\d{1,7}))?$").expect("valid line range regex"));
+static LINE_RANGE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^(\d{1,7})(?::(\d{1,7}))?(?:-(\d{1,7})(?::(\d{1,7}))?)?$")
+        .expect("valid line range regex")
+});
 
 static NODE_ID_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,128}$").expect("valid canvas node id regex"));
@@ -27,25 +31,61 @@ const REFERENCE_HOST: &str = "obts";
 /// Maximum number of canvas node ids a reference may select.
 pub const MAX_REFERENCE_NODES: usize = 500;
 
-/// A 1-based inclusive line range. `end` is clamped to the file's line count
-/// when it is applied, never rejected.
+/// A 1-based inclusive range in a text: whole lines, or, when the reference
+/// carries columns, an exact character range inside those lines. Columns count
+/// Unicode code points, 1-based and inclusive at both ends, and both endpoints
+/// carry one or neither does. A range is clamped to the text it is applied to,
+/// never rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineRange {
     pub start: usize,
     pub end: usize,
+    pub start_column: Option<usize>,
+    pub end_column: Option<usize>,
 }
 
 impl LineRange {
+    /// Whole lines, `start` through `end` inclusive.
+    pub const fn lines(start: usize, end: usize) -> Self {
+        Self {
+            start,
+            end,
+            start_column: None,
+            end_column: None,
+        }
+    }
+
+    /// The characters from `start`:`start_column` through `end`:`end_column`,
+    /// both inclusive.
+    pub const fn characters(
+        start: usize,
+        start_column: usize,
+        end: usize,
+        end_column: usize,
+    ) -> Self {
+        Self {
+            start,
+            end,
+            start_column: Some(start_column),
+            end_column: Some(end_column),
+        }
+    }
+
+    /// The columns this range carries: present on both ends or neither.
+    pub fn columns(self) -> Option<(usize, usize)> {
+        match (self.start_column, self.end_column) {
+            (Some(start_column), Some(end_column)) => Some((start_column, end_column)),
+            _ => None,
+        }
+    }
+
     pub fn from_offsets(first: usize, second: usize) -> Self {
         let (start, end) = if first <= second {
             (first, second)
         } else {
             (second, first)
         };
-        Self {
-            start: start.max(1),
-            end: end.max(1).max(start.max(1)),
-        }
+        Self::lines(start.max(1), end.max(1).max(start.max(1)))
     }
 }
 
@@ -132,7 +172,7 @@ impl fmt::Display for ReferenceError {
             ),
             Self::InvalidLineRange(value) => write!(
                 f,
-                "lines '{}' must be a 1-based line number or an inclusive start-end range",
+                "lines '{}' must be a 1-based line number, an inclusive start-end line range such as 12-18, or an inclusive start:column-end:column character range such as 12:5-12:80",
                 truncate(value)
             ),
             Self::InvalidNodes(value) => write!(
@@ -148,7 +188,7 @@ impl fmt::Display for ReferenceError {
             ),
             Self::ConflictingSelection => write!(
                 f,
-                "reference must not carry both lines= and nodes=; a selection is either a line range or a set of canvas nodes"
+                "reference must not carry both lines= and nodes= unless it names exactly one canvas node, whose text the lines then address"
             ),
             Self::DuplicateParameter(name) => {
                 write!(f, "reference parameter '{}' is repeated", truncate(name))
@@ -278,7 +318,9 @@ fn parse_link(input: &str) -> Result<FileReference, ReferenceError> {
         (Some(_), Some(_)) => return Err(ReferenceError::ConflictingTargets),
     };
 
-    if lines.is_some() && nodes.is_some() {
+    if let (Some(_), Some(nodes)) = (&lines, &nodes)
+        && nodes.len() != 1
+    {
         return Err(ReferenceError::ConflictingSelection);
     }
     if let Some(vault) = &vault
@@ -295,25 +337,49 @@ fn parse_link(input: &str) -> Result<FileReference, ReferenceError> {
     })
 }
 
+/// Parses a `lines=` value: `12`, `12-18`, or the exact character range
+/// `12:5-12:80`. Either both endpoints carry a column or neither does.
 fn parse_line_range(value: &str) -> Result<LineRange, ReferenceError> {
     let trimmed = value.trim();
-    let captures = LINE_RANGE_RE
-        .captures(trimmed)
-        .ok_or_else(|| ReferenceError::InvalidLineRange(trimmed.to_string()))?;
-    let start = captures[1]
-        .parse::<usize>()
-        .map_err(|_| ReferenceError::InvalidLineRange(trimmed.to_string()))?;
-    let end = match captures.get(2) {
-        Some(end) => end
-            .as_str()
-            .parse::<usize>()
-            .map_err(|_| ReferenceError::InvalidLineRange(trimmed.to_string()))?,
+    let invalid = || ReferenceError::InvalidLineRange(trimmed.to_string());
+    let captures = LINE_RANGE_RE.captures(trimmed).ok_or_else(invalid)?;
+    let parse = |index: usize| -> Result<Option<usize>, ReferenceError> {
+        match captures.get(index) {
+            Some(capture) => capture
+                .as_str()
+                .parse::<usize>()
+                .map(Some)
+                .map_err(|_| invalid()),
+            None => Ok(None),
+        }
+    };
+    let start = parse(1)?.ok_or_else(invalid)?;
+    let start_column = parse(2)?;
+    let end = match parse(3)? {
+        Some(end) => end,
         None => start,
     };
-    if start == 0 || end < start {
-        return Err(ReferenceError::InvalidLineRange(trimmed.to_string()));
+    let end_column = parse(4)?;
+    match (start_column, end_column) {
+        (Some(start_column), Some(end_column)) => {
+            if start == 0
+                || start_column == 0
+                || end < start
+                || (end == start && end_column < start_column)
+            {
+                return Err(invalid());
+            }
+            Ok(LineRange::characters(start, start_column, end, end_column))
+        }
+        (None, None) => {
+            if start == 0 || end < start {
+                return Err(invalid());
+            }
+            Ok(LineRange::lines(start, end))
+        }
+        // A range that carries a column on one end only has no meaning.
+        _ => Err(invalid()),
     }
-    Ok(LineRange { start, end })
 }
 
 fn parse_nodes(value: &str) -> Result<Vec<String>, ReferenceError> {
@@ -383,10 +449,15 @@ pub fn build_reference(reference: &FileReference) -> String {
 
 impl LineRange {
     pub fn format(self) -> String {
-        if self.start == self.end {
-            self.start.to_string()
-        } else {
-            format!("{}-{}", self.start, self.end)
+        match self.columns() {
+            Some((start_column, end_column)) => {
+                format!(
+                    "{}:{}-{}:{}",
+                    self.start, start_column, self.end, end_column
+                )
+            }
+            None if self.start == self.end => self.start.to_string(),
+            None => format!("{}-{}", self.start, self.end),
         }
     }
 }
@@ -448,7 +519,7 @@ mod tests {
             parsed,
             FileReference {
                 target: ReferenceTarget::Uid("01JF8Z3T9K4Q7X2V6MB1NC5RTA".to_string()),
-                lines: Some(LineRange { start: 12, end: 18 }),
+                lines: Some(LineRange::lines(12, 18)),
                 nodes: None,
                 vault: Some("Work Vault".to_string()),
             }
@@ -475,13 +546,79 @@ mod tests {
     fn selection_ranges_require_a_forward_non_zero_range() {
         assert_eq!(
             parsed_reference("obsidian://obts?path=a.md&lines=7").lines,
-            Some(LineRange { start: 7, end: 7 })
+            Some(LineRange::lines(7, 7))
         );
-        for value in ["0", "0-4", "9-4", "abc", "1-", "-2"] {
+        assert_eq!(
+            parsed_reference("obsidian://obts?path=a.md&lines=12-18").lines,
+            Some(LineRange::lines(12, 18))
+        );
+        for value in [
+            "0",
+            "0-4",
+            "9-4",
+            "abc",
+            "1-",
+            "-2",
+            // A column range needs its columns on both ends.
+            "12:5-14",
+            "12-14:2",
+            "12:5",
+            "12:0-12:4",
+            "12:5-12:0",
+            // A character range cannot end before it starts.
+            "12:80-12:5",
+            "14:2-12:5",
+        ] {
             let error = parse_file_reference(&format!("obsidian://obts?path=a.md&lines={value}"))
                 .unwrap_err();
             assert!(
                 matches!(error, ReferenceError::InvalidLineRange(_)),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_character_range_is_one_line_or_several() {
+        for (value, expected) in [
+            ("12:5-12:80", LineRange::characters(12, 5, 12, 80)),
+            ("12:5-12:5", LineRange::characters(12, 5, 12, 5)),
+            ("12:5-14:2", LineRange::characters(12, 5, 14, 2)),
+            ("1:1-1:1", LineRange::characters(1, 1, 1, 1)),
+        ] {
+            assert_eq!(
+                parsed_reference(&format!("obsidian://obts?path=a.md&lines={value}")).lines,
+                Some(expected),
+                "{value}"
+            );
+        }
+        // `:` is accepted raw and percent-encoded, like every other value.
+        assert_eq!(
+            parsed_reference("obsidian://obts?path=a.md&lines=12%3A5-12%3A80").lines,
+            Some(LineRange::characters(12, 5, 12, 80))
+        );
+    }
+
+    #[test]
+    fn a_single_node_with_lines_addresses_that_nodes_text() {
+        let parsed = parsed_reference("obsidian://obts?path=a.canvas&nodes=n1&lines=3:2-3:9");
+        assert_eq!(parsed.nodes, Some(vec!["n1".to_string()]));
+        assert_eq!(parsed.lines, Some(LineRange::characters(3, 2, 3, 9)));
+        assert!(parsed.has_selection());
+
+        // A repeated id names the same node, so the value still addresses one
+        // node's text; two different ids never do.
+        assert_eq!(
+            parsed_reference("obsidian://obts?path=a.canvas&nodes=n1,n1&lines=3").lines,
+            Some(LineRange::lines(3, 3))
+        );
+        for value in [
+            "obsidian://obts?path=a.canvas&nodes=n1,n2&lines=3",
+            "obsidian://obts?path=a.canvas&nodes=n1,n2&lines=3-4",
+        ] {
+            let error = parse_file_reference(value).unwrap_err();
+            assert!(
+                matches!(error, ReferenceError::ConflictingSelection),
                 "{value}: {error}"
             );
         }
@@ -505,7 +642,7 @@ mod tests {
                 "Crockford base32 ULID",
             ),
             (
-                "obsidian://obts?path=a.md&lines=1-2&nodes=n1",
+                "obsidian://obts?path=a.md&lines=1-2&nodes=n1,n2",
                 "must not carry both lines=",
             ),
             ("obsidian://obts?path=a.md&unknown=1", "is not supported"),
@@ -551,7 +688,7 @@ mod tests {
     fn built_links_round_trip_through_the_parser() {
         let selected = FileReference {
             target: ReferenceTarget::Path("Areas/Project & Notes/Plan.md".to_string()),
-            lines: Some(LineRange { start: 3, end: 9 }),
+            lines: Some(LineRange::lines(3, 9)),
             nodes: None,
             vault: Some("Work Vault".to_string()),
         };
@@ -573,6 +710,17 @@ mod tests {
         let link = build_reference(&nodes);
         assert!(link.contains("nodes=n1,n2"), "{link}");
         assert_eq!(parsed_reference(&link), nodes);
+
+        let characters = FileReference {
+            target: ReferenceTarget::Path("Areas/Board.canvas".to_string()),
+            lines: Some(LineRange::characters(12, 5, 14, 2)),
+            nodes: Some(vec!["n1".to_string()]),
+            vault: None,
+        };
+        let link = build_reference(&characters);
+        assert!(link.contains("lines=12:5-14:2"), "{link}");
+        assert!(link.contains("nodes=n1"), "{link}");
+        assert_eq!(parsed_reference(&link), characters);
     }
 
     #[test]

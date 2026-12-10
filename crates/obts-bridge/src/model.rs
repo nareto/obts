@@ -183,11 +183,16 @@ impl VaultFileRead {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SelectionResult {
-    /// A 1-based inclusive line range of a Markdown or Bases file. `truncated`
-    /// reports that `end` was clamped to the file's last line.
+    /// A 1-based inclusive range of a Markdown or Bases file: whole lines, or an
+    /// exact character range when the reference carried columns. `truncated`
+    /// reports that the range was clamped to the file.
     Lines {
         start: usize,
         end: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        start_column: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end_column: Option<usize>,
         text: String,
         truncated: bool,
     },
@@ -197,6 +202,19 @@ pub enum SelectionResult {
         nodes: Vec<Value>,
         edges: Vec<Value>,
         missing_nodes: Vec<String>,
+    },
+    /// A 1-based inclusive range inside one canvas text node's `text`, in the
+    /// same terms as [`SelectionResult::Lines`] and clamped the same way.
+    NodeText {
+        node_id: String,
+        start: usize,
+        end: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        start_column: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end_column: Option<usize>,
+        text: String,
+        truncated: bool,
     },
 }
 

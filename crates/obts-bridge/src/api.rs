@@ -2662,6 +2662,7 @@ mod reference_api_tests {
     use crate::store::{RecoveredVaultFileState, VaultStore};
 
     const NOTE_UID: &str = "01JF8Z3T9K4Q7X2V6MB1NC5RTA";
+    const CANVAS_UID: &str = "01JF8Z3T9K4Q7X2V6MB1NC5RTB";
 
     struct Fixture {
         app: axum::Router,
@@ -2698,6 +2699,18 @@ mod reference_api_tests {
                 "Areas/Project/Plan.md",
                 format!("---\nuid: {NOTE_UID}\n---\n\n# Plan\n\n![[Attachments/Diagram.png]]\n")
                     .as_str(),
+            ),
+            (
+                "Areas/Board.canvas",
+                format!(
+                    "{}",
+                    serde_json::json!({
+                        "nodes": [{"id": "n1", "type": "text", "text": "First line\nsecond line here", "x": 0, "y": 0, "width": 10, "height": 10}],
+                        "edges": [],
+                        "metadata": {"frontmatter": {"uid": CANVAS_UID}},
+                    })
+                )
+                .as_str(),
             ),
             ("Attachments/placed.png", ""),
         ] {
@@ -2907,6 +2920,52 @@ mod reference_api_tests {
         assert!(body.get("content").is_none(), "{body}");
         assert_eq!(body["images"][0]["path"], "Attachments/Diagram.png");
         assert_eq!(body["images"][0]["mime_type"], "image/png");
+    }
+
+    #[tokio::test]
+    async fn vault_file_endpoint_returns_a_character_range_and_node_text() {
+        let fixture = fixture().await;
+        let (status, _, body) = get(
+            &fixture.app,
+            &format!(
+                "/api/v1/vault-files/{}",
+                urlencoding::encode(&format!("obsidian://obts?uid={NOTE_UID}&lines=1:3-1:6"))
+            ),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(body["selection"]["kind"], "lines");
+        assert_eq!(body["selection"]["start"], 1);
+        assert_eq!(body["selection"]["end"], 1);
+        assert_eq!(body["selection"]["start_column"], 3);
+        assert_eq!(body["selection"]["end_column"], 6);
+        assert_eq!(body["selection"]["text"], "Plan");
+        assert_eq!(body["selection"]["truncated"], false);
+        assert!(body.get("content").is_none(), "{body}");
+
+        let (status, _, body) = get(
+            &fixture.app,
+            &format!(
+                "/api/v1/vault-files/{}",
+                urlencoding::encode(&format!(
+                    "obsidian://obts?uid={CANVAS_UID}&nodes=n1&lines=2:1-2:6"
+                ))
+            ),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(body["selection"]["kind"], "node_text");
+        assert_eq!(body["selection"]["node_id"], "n1");
+        assert_eq!(body["selection"]["start"], 2);
+        assert_eq!(body["selection"]["end"], 2);
+        assert_eq!(body["selection"]["start_column"], 1);
+        assert_eq!(body["selection"]["end_column"], 6);
+        assert_eq!(body["selection"]["text"], "second");
+        assert!(body.get("content").is_none(), "{body}");
     }
 
     #[tokio::test]

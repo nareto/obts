@@ -2800,7 +2800,16 @@ impl VaultBridgeService {
             )));
         }
         let selection = match (&reference.lines, &reference.nodes) {
-            (Some(lines), _) => Some(ReferenceSelection::Lines(*lines)),
+            (Some(lines), Some(nodes)) => match nodes.first() {
+                Some(node_id) => Some(ReferenceSelection::NodeText {
+                    node_id: node_id.clone(),
+                    lines: *lines,
+                }),
+                // `parse_file_reference` already refuses `lines=` with several
+                // nodes, so this is a selection that names no node at all.
+                None => None,
+            },
+            (Some(lines), None) => Some(ReferenceSelection::Lines(*lines)),
             (None, Some(nodes)) => Some(ReferenceSelection::Nodes(nodes.clone())),
             (None, None) => None,
         };
@@ -2963,32 +2972,15 @@ impl VaultBridgeService {
                             .to_string(),
                     ));
                 }
-                // Obsidian's editor hides frontmatter, so a line reference from
-                // the plugin counts body lines.
-                let text = if file.file_type.is_markdown() {
-                    crate::markdown::parse_frontmatter(&file.content).1
-                } else {
-                    file.content.clone()
-                };
-                let lines_of_text = text.lines().collect::<Vec<_>>();
-                let total = lines_of_text.len();
-                if total == 0 {
-                    return Ok(Some(SelectionResult::Lines {
-                        start: lines.start,
-                        end: lines.start,
-                        text: String::new(),
-                        truncated: false,
-                    }));
-                }
-                let start = lines.start.min(total);
-                let end = lines.end.min(total).max(start);
-                let truncated = start != lines.start || end != lines.end;
-                let text = lines_of_text[start - 1..end].join("\n");
+                let text = crate::selection::reference_text(&file.content, file.file_type);
+                let slice = crate::selection::slice(&text, *lines);
                 Ok(Some(SelectionResult::Lines {
-                    start,
-                    end,
-                    text,
-                    truncated,
+                    start: slice.start,
+                    end: slice.end,
+                    start_column: slice.start_column,
+                    end_column: slice.end_column,
+                    text: slice.text,
+                    truncated: slice.truncated,
                 }))
             }
             ReferenceSelection::Nodes(ids) => {
@@ -2998,9 +2990,7 @@ impl VaultBridgeService {
                             .to_string(),
                     ));
                 }
-                let document: Value = serde_json::from_str(&file.content).map_err(|_| {
-                    ServiceError::BadRequest("canvas content is not valid JSON".to_string())
-                })?;
+                let document = canvas_document(file)?;
                 let nodes = document
                     .get("nodes")
                     .and_then(Value::as_array)
@@ -3046,6 +3036,44 @@ impl VaultBridgeService {
                     nodes: selected,
                     edges,
                     missing_nodes,
+                }))
+            }
+            ReferenceSelection::NodeText { node_id, lines } => {
+                if file.file_type != NewNoteFileType::Canvas {
+                    return Err(ServiceError::BadRequest(
+                        "a text range inside a canvas node applies to JSON Canvas files; use lines for a note"
+                            .to_string(),
+                    ));
+                }
+                let document = canvas_document(file)?;
+                let node = document
+                    .get("nodes")
+                    .and_then(Value::as_array)
+                    .and_then(|nodes| {
+                        nodes
+                            .iter()
+                            .find(|node| node.get("id").and_then(Value::as_str) == Some(node_id))
+                    })
+                    .ok_or_else(|| {
+                        ServiceError::BadRequest(format!(
+                            "the canvas no longer carries node '{node_id}'; read the canvas with nodes= to see the nodes it has"
+                        ))
+                    })?;
+                if node.get("type").and_then(Value::as_str) != Some("text") {
+                    return Err(ServiceError::BadRequest(format!(
+                        "node '{node_id}' is not a text node, so it has no text to select"
+                    )));
+                }
+                let text = node.get("text").and_then(Value::as_str).unwrap_or_default();
+                let slice = crate::selection::slice(text, *lines);
+                Ok(Some(SelectionResult::NodeText {
+                    node_id: node_id.clone(),
+                    start: slice.start,
+                    end: slice.end,
+                    start_column: slice.start_column,
+                    end_column: slice.end_column,
+                    text: slice.text,
+                    truncated: slice.truncated,
                 }))
             }
         }
@@ -3152,6 +3180,9 @@ impl VaultBridgeService {
         };
         let nodes = match selection {
             Some(ReferenceSelection::Nodes(ids)) => Some(ids.clone()),
+            // A text range names one node, and a text node never contributes an
+            // image, so the selection scopes the images to that node.
+            Some(ReferenceSelection::NodeText { node_id, .. }) => Some(vec![node_id.clone()]),
             _ => None,
         };
         let embeds = crate::assets::image_embeds(&file.path, &file.content)
@@ -3618,6 +3649,12 @@ fn log_vault_file_lookup_miss(
     );
 }
 
+/// The JSON a canvas node selection is read from.
+fn canvas_document(file: &VaultFile) -> Result<Value, ServiceError> {
+    serde_json::from_str(&file.content)
+        .map_err(|_| ServiceError::BadRequest("canvas content is not valid JSON".to_string()))
+}
+
 /// A file id after reference resolution, with the selection the reference
 /// carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3629,8 +3666,15 @@ pub struct ResolvedFileReference {
 /// The part of a resolved file a reference selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReferenceSelection {
+    /// Whole lines, or an exact character range, of a note or Bases file.
     Lines(crate::reference::LineRange),
     Nodes(Vec<String>),
+    /// A range inside one canvas text node's `text`, named with `nodes=<id>`
+    /// plus `lines=`.
+    NodeText {
+        node_id: String,
+        lines: crate::reference::LineRange,
+    },
 }
 
 /// Read options of one resolved vault file.
@@ -6527,10 +6571,9 @@ mod reference_tests {
         // applied to the file, and is reported rather than rejected.
         assert_eq!(
             resolved.selection,
-            Some(ReferenceSelection::Lines(crate::reference::LineRange {
-                start: 2,
-                end: 99
-            }))
+            Some(ReferenceSelection::Lines(
+                crate::reference::LineRange::lines(2, 99)
+            ))
         );
         let read = vault
             .service
@@ -6542,6 +6585,8 @@ mod reference_tests {
             Some(SelectionResult::Lines {
                 start: 2,
                 end: 5,
+                start_column: None,
+                end_column: None,
                 text: "\nline two\nline three\nline four".to_string(),
                 truncated: true,
             })
@@ -6617,6 +6662,201 @@ mod reference_tests {
         assert_eq!(edges.len(), 1);
         assert_eq!(missing_nodes, vec!["gone".to_string()]);
         assert!(read.read.content.is_none());
+    }
+
+    #[tokio::test]
+    async fn reference_character_range_returns_the_exact_characters_it_names() {
+        let vault = vault().await;
+        vault
+            .file(
+                "Areas/Project/Plan.md",
+                &note_with_uid(NOTE_UID, "The café 😀 marks the spot\nsecond line\nthird"),
+            )
+            .await;
+
+        let selected = |range: &'static str| {
+            let vault = &vault;
+            async move {
+                let resolved = vault
+                    .service
+                    .resolve_file_reference(
+                        &admin(),
+                        &format!("obsidian://obts?uid={NOTE_UID}&lines={range}"),
+                    )
+                    .await
+                    .unwrap();
+                vault
+                    .service
+                    .read_vault_file(&admin(), resolved, VaultFileReadOptions::default())
+                    .await
+                    .unwrap()
+                    .read
+                    .selection
+                    .expect("a selection")
+            }
+        };
+
+        // Columns count code points, so "é" is one column and the emoji is one
+        // column although it is two UTF-16 units.
+        assert_eq!(
+            selected("1:5-1:8").await,
+            SelectionResult::Lines {
+                start: 1,
+                end: 1,
+                start_column: Some(5),
+                end_column: Some(8),
+                text: "café".to_string(),
+                truncated: false,
+            }
+        );
+        assert_eq!(
+            selected("1:10-2:6").await,
+            SelectionResult::Lines {
+                start: 1,
+                end: 2,
+                start_column: Some(10),
+                end_column: Some(6),
+                text: "😀 marks the spot\nsecond".to_string(),
+                truncated: false,
+            }
+        );
+        // The frontmatter is not part of the counted lines, so line 3 is the
+        // note's third body line. A column past the line clamps and says so.
+        let clamped = selected("1:8-1:99").await;
+        assert_eq!(
+            clamped,
+            SelectionResult::Lines {
+                start: 1,
+                end: 1,
+                start_column: Some(8),
+                end_column: Some(25),
+                text: "é 😀 marks the spot".to_string(),
+                truncated: true,
+            }
+        );
+        assert_eq!(
+            selected("3:1-3:5").await,
+            SelectionResult::Lines {
+                start: 3,
+                end: 3,
+                start_column: Some(1),
+                end_column: Some(5),
+                text: "third".to_string(),
+                truncated: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn reference_node_text_returns_the_selected_text_of_one_node() {
+        let vault = vault().await;
+        let canvas = canvas_with_uid(
+            CANVAS_UID,
+            serde_json::json!([
+                {"id": "n1", "type": "text", "text": "First line\nsecond line here\nthird", "x": 0, "y": 0, "width": 10, "height": 10},
+                {"id": "n2", "type": "text", "text": "Other", "x": 0, "y": 0, "width": 10, "height": 10}
+            ]),
+            serde_json::json!([]),
+        );
+        vault.file("Areas/Board.canvas", &canvas).await;
+
+        let resolved = vault
+            .service
+            .resolve_file_reference(
+                &admin(),
+                &format!("obsidian://obts?uid={CANVAS_UID}&nodes=n1&lines=2:8-2:11"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved.selection,
+            Some(ReferenceSelection::NodeText {
+                node_id: "n1".to_string(),
+                lines: crate::reference::LineRange::characters(2, 8, 2, 11),
+            })
+        );
+        let read = vault
+            .service
+            .read_vault_file(&admin(), resolved, VaultFileReadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            read.read.selection,
+            Some(SelectionResult::NodeText {
+                node_id: "n1".to_string(),
+                start: 2,
+                end: 2,
+                start_column: Some(8),
+                end_column: Some(11),
+                text: "line".to_string(),
+                truncated: false,
+            })
+        );
+        assert!(read.read.content.is_none(), "a selection omits content");
+
+        // Whole lines of the node's text, and a range past its end.
+        let resolved = vault
+            .service
+            .resolve_file_reference(
+                &admin(),
+                &format!("obsidian://obts?uid={CANVAS_UID}&nodes=n1&lines=1"),
+            )
+            .await
+            .unwrap();
+        let read = vault
+            .service
+            .read_vault_file(&admin(), resolved, VaultFileReadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            read.read.selection,
+            Some(SelectionResult::NodeText {
+                node_id: "n1".to_string(),
+                start: 1,
+                end: 1,
+                start_column: None,
+                end_column: None,
+                text: "First line".to_string(),
+                truncated: false,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn reference_node_text_refuses_a_missing_or_non_text_node() {
+        let vault = vault().await;
+        let canvas = canvas_with_uid(
+            CANVAS_UID,
+            serde_json::json!([
+                {"id": "n1", "type": "text", "text": "A", "x": 0, "y": 0, "width": 10, "height": 10},
+                {"id": "f1", "type": "file", "file": "Attachments/Diagram.png", "x": 0, "y": 0, "width": 10, "height": 10}
+            ]),
+            serde_json::json!([]),
+        );
+        vault.file("Areas/Board.canvas", &canvas).await;
+
+        for (id, expected) in [
+            ("gone", "no longer carries node 'gone'"),
+            ("f1", "is not a text node"),
+        ] {
+            let resolved = vault
+                .service
+                .resolve_file_reference(
+                    &admin(),
+                    &format!("obsidian://obts?uid={CANVAS_UID}&nodes={id}&lines=1"),
+                )
+                .await
+                .unwrap();
+            let error = vault
+                .service
+                .read_vault_file(&admin(), resolved, VaultFileReadOptions::default())
+                .await
+                .unwrap_err();
+            let ServiceError::BadRequest(message) = &error else {
+                panic!("{id}: {error}");
+            };
+            assert!(message.contains(expected), "{id}: {message}");
+        }
     }
 
     #[tokio::test]
@@ -7614,10 +7854,9 @@ mod opaque_file_tests {
                 &fixture.auth,
                 ResolvedFileReference {
                     id: crate::model::NoteId::new(".obsidian/plugins/wingman/main.js"),
-                    selection: Some(ReferenceSelection::Lines(crate::reference::LineRange {
-                        start: 1,
-                        end: 1,
-                    })),
+                    selection: Some(ReferenceSelection::Lines(
+                        crate::reference::LineRange::lines(1, 1),
+                    )),
                 },
                 VaultFileReadOptions::default(),
             )

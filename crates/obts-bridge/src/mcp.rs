@@ -3242,6 +3242,22 @@ mod vault_file_call_tests {
         assert_eq!(payload["result"]["isError"], false);
     }
 
+    #[tokio::test]
+    async fn get_vault_file_returns_the_exact_selected_characters() {
+        let payload = call(
+            state().await,
+            r#"{"id":"obsidian://obts?path=Notes/Embedded.md&lines=1:3-1:6"}"#,
+        )
+        .await;
+        assert_eq!(payload["result"]["isError"], false, "{payload}");
+        let read: Value = serde_json::from_str(text_block(&payload)).unwrap();
+        assert_eq!(read["selection"]["kind"], "lines");
+        assert_eq!(read["selection"]["start_column"], 3);
+        assert_eq!(read["selection"]["end_column"], 6);
+        assert_eq!(read["selection"]["text"], "Note");
+        assert!(read.get("content").is_none(), "{read}");
+    }
+
     /// Builds a state whose vault carries one binary file the bridge does not
     /// parse, so a base64 body has to cross the MCP boundary.
     async fn binary_state(path: &str, bytes: Vec<u8>) -> McpState {
