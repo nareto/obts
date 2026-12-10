@@ -23767,7 +23767,8 @@ var require_uid = __commonJS({
     function canvasNodeEditor2(node) {
       if (!node || typeof node !== "object") return null;
       const child = node.child && typeof node.child === "object" ? node.child : null;
-      for (const candidate of [node.editor, child && child.editor]) {
+      const editMode = child && child.editMode && typeof child.editMode === "object" ? child.editMode : null;
+      for (const candidate of [editMode && editMode.editor, node.editor, child && child.editor]) {
         if (candidate && typeof candidate === "object" && typeof candidate.getLine === "function" && typeof candidate.lineCount === "function") {
           return candidate;
         }
@@ -23776,8 +23777,8 @@ var require_uid = __commonJS({
     }
     function canvasNodeIsEditing2(node) {
       if (!node || typeof node !== "object") return null;
-      if (typeof node.editing === "boolean") return node.editing;
       if (typeof node.isEditing === "boolean") return node.isEditing;
+      if (typeof node.editing === "boolean") return node.editing;
       return null;
     }
     function readCanvasTextSelection2(view) {
@@ -23800,7 +23801,8 @@ var require_uid = __commonJS({
       const selection = canvas.selection;
       if (!(selection instanceof Set)) return null;
       const ids = [];
-      for (const id of selection) {
+      for (const entry of selection) {
+        const id = typeof entry === "string" ? entry : entry && typeof entry === "object" ? entry.id : null;
         if (typeof id !== "string") return null;
         ids.push(id);
       }
@@ -24836,16 +24838,21 @@ module.exports = class ObtsPlugin extends Plugin {
     const canvas = leaf && leaf.view && leaf.view.canvas;
     return canvas && typeof canvas === "object" ? canvas : null;
   }
-  /** Selects canvas nodes through whichever internal entry point exists. */
+  /**
+   * Selects canvas nodes: one node through `selectOnly`, several through
+   * `deselectAll` and `select`. Those take the internal node objects the canvas
+   * keeps in `canvas.nodes`, not their ids.
+   */
   selectCanvasNodes(canvas, ids) {
-    if (typeof canvas.selectOnly === "function") {
-      canvas.selectOnly(ids);
+    const nodes = canvasNodeObjects(canvas, ids);
+    if (!nodes) return false;
+    if (nodes.length === 1 && typeof canvas.selectOnly === "function") {
+      canvas.selectOnly(nodes[0]);
       return true;
     }
-    if (canvas.selection instanceof Set) {
-      canvas.selection.clear();
-      for (const id of ids) canvas.selection.add(id);
-      if (typeof canvas.requestSave === "function") canvas.requestSave();
+    if (typeof canvas.deselectAll === "function" && typeof canvas.select === "function") {
+      canvas.deselectAll();
+      for (const node of nodes) canvas.select(node);
       return true;
     }
     return false;
@@ -38301,6 +38308,16 @@ function isReportableOperationStatus(label) {
 }
 function shouldShowRoutineStatusNotice(label) {
   return !isPersistentAttentionStatus(statusBaseLabel(label));
+}
+function canvasNodeObjects(canvas, ids) {
+  if (!canvas || !(canvas.nodes instanceof Map)) return null;
+  const nodes = [];
+  for (const id of ids) {
+    const node = canvas.nodes.get(id);
+    if (!node || typeof node !== "object") return null;
+    nodes.push(node);
+  }
+  return nodes;
 }
 function describeReferenceRange(range) {
   if (range.startColumn === null || range.startColumn === void 0) {

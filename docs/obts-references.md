@@ -125,9 +125,12 @@ canvas nodes.
   same-named file from another vault.
 - A character range is selected in the editor as that exact range, code points converted to the editor's
   own offsets. A node text range opens the canvas, selects the node, puts it in editing mode and selects
-  the range inside the node's embedded editor. Obsidian has no public API for that, so the handler uses
-  the internal canvas and node objects defensively and, when their shape is not what it expects (or the
-  node is not a text node), selects the node alone and says so in a notice.
+  the range inside the node's embedded editor. Obsidian has no public API for that, so the handler reads
+  the internal canvas objects defensively: `canvas.nodes` is a map of node objects, `canvas.selection`
+  holds those same objects (not ids), selection goes through `canvas.selectOnly(node)` and
+  `canvas.deselectAll()`/`canvas.select(node)`, `node.startEditing()` sets `node.isEditing`, and the
+  node's editor is at `node.child.editMode.editor`. When that shape is not what it expects, or the node
+  is not a text node, it selects the node alone and says so in a notice.
 - Node ids the canvas no longer carries are reported (`3 of 5 selected nodes are not on this canvas`)
   instead of failing the whole reference, because a reference ages.
 - Only notes and canvases are opened, which is what a uid reference can point at; a `path` reference is

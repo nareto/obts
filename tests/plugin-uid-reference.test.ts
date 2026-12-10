@@ -44,6 +44,30 @@ async function fixture(options: { leafViewFor?: (path: string) => any } = {}) {
   return { root, harness, plugin: harness.plugin as any };
 }
 
+/**
+ * A canvas as a probed Obsidian holds it: `nodes` is a Map of node objects and
+ * the selection holds those same objects, so `select`/`selectOnly` take a node
+ * and never an id.
+ */
+const canvasWith = (nodes: any[]) => {
+  const selection = new Set<any>();
+  const canvas: any = {
+    nodes: new Map(nodes.map((node) => [node.id, node])),
+    selection,
+    deselectAll() {
+      selection.clear();
+    },
+    select(node: any) {
+      selection.add(node);
+    },
+    selectOnly(node: any) {
+      selection.clear();
+      selection.add(node);
+    }
+  };
+  return { canvas, selectedIds: () => [...selection].map((node) => node.id) };
+};
+
 const lineEditor = (value: string, selection: { from: { line: number; ch: number }; to: { line: number; ch: number } } | null) => {
   const calls: Array<{ from: any; to: any }> = [];
   const editor: any = {
@@ -117,10 +141,11 @@ describe('copy obts reference', () => {
 
   it('adds the selected canvas nodes from the internal canvas selection', async () => {
     const { harness } = await fixture();
+    // The selection holds the node objects themselves, not their ids.
     const view = {
       getViewType: () => 'canvas',
       file: { path: 'Boards/Board.canvas' },
-      canvas: { selection: new Set(['a1', 'b2']), nodes: new Map(), edges: new Map() }
+      canvas: { selection: new Set([{ id: 'a1' }, { id: 'b2' }]), nodes: new Map(), edges: new Map() }
     };
     harness.setActiveLeaf({ view });
     await harness.runCommand('obts-copy-reference');
@@ -140,8 +165,14 @@ describe('copy obts reference', () => {
       getViewType: () => 'canvas',
       file: { path: 'Boards/Board.canvas' },
       canvas: {
-        selection: new Set<string>(),
-        nodes: new Map([['a1', { type: 'text', text, editing: true, child: { editor: nodeEditor } }]]),
+        selection: new Set<any>(),
+        nodes: new Map([['a1', {
+          id: 'a1',
+          type: 'text',
+          text,
+          isEditing: true,
+          child: { editMode: { editor: nodeEditor } }
+        }]]),
         edges: new Map()
       }
     };
@@ -213,7 +244,6 @@ describe('obsidian://obts handler', () => {
   });
 
   it('opens the canvas a uid names and selects text inside one node', async () => {
-    const selected: string[][] = [];
     const calls: Array<{ from: any; to: any }> = [];
     const text = 'First line\nsecond line here';
     const nodeEditor: any = {
@@ -223,73 +253,79 @@ describe('obsidian://obts handler', () => {
       scrollIntoView: () => undefined,
       focus: () => undefined
     };
+    // A probed Obsidian: `startEditing()` sets `isEditing` and puts the editor at
+    // `child.editMode.editor`.
     const node: any = {
+      id: 'a1',
       type: 'text',
       text,
-      editing: false,
+      isEditing: false,
       startEditing() {
-        this.editing = true;
-        this.child = { editor: nodeEditor };
+        this.isEditing = true;
+        this.child = { editMode: { editor: nodeEditor } };
       }
     };
-    const canvas = { nodes: new Map([['a1', node]]), selectOnly: (ids: string[]) => selected.push(ids) };
+    const { canvas, selectedIds } = canvasWith([node]);
     const { harness } = await fixture({
       leafViewFor: (path) => ({ getViewType: () => 'canvas', file: { path }, canvas })
     });
     await harness.protocolHandlers.get('obts')!({ uid: CANVAS_UID, nodes: 'a1', lines: '2:8-2:11' });
     expect(harness.openedFiles).toEqual(['Boards/Board.canvas']);
-    expect(selected).toEqual([['a1']]);
+    expect(selectedIds()).toEqual(['a1']);
     expect(calls).toEqual([{ from: { line: 1, ch: 7 }, to: { line: 1, ch: 11 } }]);
   });
 
   it('selects the node alone when its text cannot be selected', async () => {
-    const selected: string[][] = [];
-    const canvas = {
-      nodes: new Map([['a1', { type: 'text', text: 'A', editing: false }]]),
-      selectOnly: (ids: string[]) => selected.push(ids)
-    };
+    const { canvas, selectedIds } = canvasWith([{ id: 'a1', type: 'text', text: 'A', isEditing: false }]);
     const { harness } = await fixture({
       leafViewFor: (path) => ({ getViewType: () => 'canvas', file: { path }, canvas })
     });
     await harness.protocolHandlers.get('obts')!({ uid: CANVAS_UID, nodes: 'a1', lines: '1:1-1:1' });
-    expect(selected).toEqual([['a1'], ['a1']]);
+    expect(selectedIds()).toEqual(['a1']);
     expect(harness.notices.some((notice) => notice.includes('does not let obts select text inside a canvas node'))).toBe(true);
   });
 
   it('selects a node that is not a text node when a text range names it', async () => {
-    const selected: string[][] = [];
-    const canvas = {
-      nodes: new Map([['a1', { type: 'file', file: 'Attachments/diagram.png' }]]),
-      selectOnly: (ids: string[]) => selected.push(ids)
-    };
+    const { canvas, selectedIds } = canvasWith([{ id: 'a1', type: 'file', file: 'Attachments/diagram.png' }]);
     const { harness } = await fixture({
       leafViewFor: (path) => ({ getViewType: () => 'canvas', file: { path }, canvas })
     });
     await harness.protocolHandlers.get('obts')!({ uid: CANVAS_UID, nodes: 'a1', lines: '1' });
-    expect(selected).toEqual([['a1']]);
+    expect(selectedIds()).toEqual(['a1']);
     expect(harness.notices.some((notice) => notice.includes('is not a text node'))).toBe(true);
   });
 
   it('opens the canvas a uid names and selects its nodes', async () => {
-    const selected: string[][] = [];
-    const canvas = {
-      nodes: new Map([['a1', {}], ['b2', {}]]),
-      selectOnly: (ids: string[]) => selected.push(ids)
-    };
+    const { canvas, selectedIds } = canvasWith([{ id: 'a1' }, { id: 'b2' }]);
     const { harness } = await fixture({
       leafViewFor: (path) => ({ getViewType: () => 'canvas', file: { path }, canvas })
     });
     await harness.protocolHandlers.get('obts')!({ uid: CANVAS_UID, nodes: 'a1,b2' });
     expect(harness.openedFiles).toEqual(['Boards/Board.canvas']);
-    expect(selected).toEqual([['a1', 'b2']]);
+    // Several nodes go through deselectAll and one select per node object.
+    expect(selectedIds()).toEqual(['a1', 'b2']);
   });
 
   it('reports the nodes a reference names that the canvas no longer has', async () => {
-    const canvas = { nodes: new Map([['a1', {}]]), selection: new Set<string>(), requestSave: () => undefined };
+    const { canvas, selectedIds } = canvasWith([{ id: 'a1' }]);
     const { harness } = await fixture({ leafViewFor: (path) => ({ getViewType: () => 'canvas', file: { path }, canvas }) });
     await harness.protocolHandlers.get('obts')!({ uid: CANVAS_UID, nodes: 'a1,gone' });
-    expect([...canvas.selection]).toEqual(['a1']);
+    expect(selectedIds()).toEqual(['a1']);
     expect(harness.notices).toContain('obts: 1 of 2 selected nodes are not on this canvas.');
+  });
+
+  it('reports a canvas without its own selection methods instead of writing into the set', async () => {
+    // A canvas whose selection API is missing must not be handed ids: the
+    // internal selection holds node objects, so writing strings into it would
+    // leave the canvas with a selection it cannot render.
+    const selection = new Set<any>();
+    const canvas = { nodes: new Map([['a1', { id: 'a1' }]]), selection };
+    const { harness } = await fixture({
+      leafViewFor: (path) => ({ getViewType: () => 'canvas', file: { path }, canvas })
+    });
+    await harness.protocolHandlers.get('obts')!({ uid: CANVAS_UID, nodes: 'a1' });
+    expect([...selection]).toEqual([]);
+    expect(harness.notices).toContain('obts: this Obsidian version does not let obts select canvas nodes.');
   });
 
   it('opens a path reference for a file that has no uid yet', async () => {

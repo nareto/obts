@@ -1097,16 +1097,21 @@ module.exports = class ObtsPlugin extends Plugin {
     return canvas && typeof canvas === "object" ? canvas : null;
   }
 
-  /** Selects canvas nodes through whichever internal entry point exists. */
+  /**
+   * Selects canvas nodes: one node through `selectOnly`, several through
+   * `deselectAll` and `select`. Those take the internal node objects the canvas
+   * keeps in `canvas.nodes`, not their ids.
+   */
   selectCanvasNodes(canvas, ids) {
-    if (typeof canvas.selectOnly === "function") {
-      canvas.selectOnly(ids);
+    const nodes = canvasNodeObjects(canvas, ids);
+    if (!nodes) return false;
+    if (nodes.length === 1 && typeof canvas.selectOnly === "function") {
+      canvas.selectOnly(nodes[0]);
       return true;
     }
-    if (canvas.selection instanceof Set) {
-      canvas.selection.clear();
-      for (const id of ids) canvas.selection.add(id);
-      if (typeof canvas.requestSave === "function") canvas.requestSave();
+    if (typeof canvas.deselectAll === "function" && typeof canvas.select === "function") {
+      canvas.deselectAll();
+      for (const node of nodes) canvas.select(node);
       return true;
     }
     return false;
@@ -16490,6 +16495,18 @@ function isReportableOperationStatus(label) {
 
 function shouldShowRoutineStatusNotice(label) {
   return !isPersistentAttentionStatus(statusBaseLabel(label));
+}
+
+/** The canvas node objects a set of ids names, or null when the canvas is unknown. */
+function canvasNodeObjects(canvas, ids) {
+  if (!canvas || !(canvas.nodes instanceof Map)) return null;
+  const nodes = [];
+  for (const id of ids) {
+    const node = canvas.nodes.get(id);
+    if (!node || typeof node !== "object") return null;
+    nodes.push(node);
+  }
+  return nodes;
 }
 
 /** How the range a copied reference carries reads back to the user. */

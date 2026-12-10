@@ -595,14 +595,17 @@ function editorPositionsForRange(editor, range) {
 }
 
 /**
- * The internal editor of a canvas text node, when the node shape has one.
- * Obsidian exposes no public API for editing a node, so every member is
- * feature-detected and an unexpected shape yields null.
+ * The internal editor of a canvas text node, when the node shape has one. A
+ * probed Obsidian keeps it at `child.editMode.editor` once the node is being
+ * edited; the other spellings are kept as feature-detected fallbacks. Obsidian
+ * exposes no public API for a node's editor, so an unexpected shape yields null.
+ * `tests/uid-format.test.ts` pins the shape.
  */
 function canvasNodeEditor(node) {
   if (!node || typeof node !== "object") return null;
   const child = node.child && typeof node.child === "object" ? node.child : null;
-  for (const candidate of [node.editor, child && child.editor]) {
+  const editMode = child && child.editMode && typeof child.editMode === "object" ? child.editMode : null;
+  for (const candidate of [editMode && editMode.editor, node.editor, child && child.editor]) {
     if (candidate && typeof candidate === "object"
       && typeof candidate.getLine === "function" && typeof candidate.lineCount === "function") {
       return candidate;
@@ -614,8 +617,8 @@ function canvasNodeEditor(node) {
 /** Whether the canvas is editing this node, or null when the shape is not recognised. */
 function canvasNodeIsEditing(node) {
   if (!node || typeof node !== "object") return null;
-  if (typeof node.editing === "boolean") return node.editing;
   if (typeof node.isEditing === "boolean") return node.isEditing;
+  if (typeof node.editing === "boolean") return node.editing;
   return null;
 }
 
@@ -641,9 +644,10 @@ function readCanvasTextSelection(view) {
 
 /**
  * The ids of the canvas nodes the user selected. Obsidian exposes no public
- * canvas selection API, so this reads the internal `view.canvas.selection` and
- * returns null instead of guessing when that shape is not the expected
- * `Set<string>`. `tests/uid-format.test.ts` pins the shape.
+ * canvas selection API, so this reads the internal `view.canvas.selection`,
+ * which holds the node objects themselves (each with a string `id`); plain ids
+ * are accepted too. It returns null instead of guessing when that shape is not
+ * what it expects. `tests/uid-format.test.ts` pins the shape.
  */
 function readCanvasSelection(view) {
   const canvas = view && view.canvas;
@@ -651,7 +655,9 @@ function readCanvasSelection(view) {
   const selection = canvas.selection;
   if (!(selection instanceof Set)) return null;
   const ids = [];
-  for (const id of selection) {
+  for (const entry of selection) {
+    const id = typeof entry === "string" ? entry
+      : entry && typeof entry === "object" ? entry.id : null;
     if (typeof id !== "string") return null;
     ids.push(id);
   }

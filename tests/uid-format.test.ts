@@ -398,12 +398,17 @@ describe('obsidian://obts references', () => {
   });
 });
 
-/** A canvas text node as Obsidian holds it: an internal object with an editor. */
+/**
+ * A canvas text node as a probed Obsidian holds it while it is being edited: the
+ * editor sits at `child.editMode.editor` and `isEditing` says whether the node
+ * is being edited. `tests/uid-format.test.ts` pins this shape.
+ */
 const canvasTextNode = (editor: unknown, overrides: Record<string, unknown> = {}) => ({
+  id: 'a1',
   type: 'text',
   text: 'x',
-  editing: true,
-  child: { editor },
+  isEditing: true,
+  child: { editMode: { editor } },
   ...overrides
 });
 
@@ -451,16 +456,20 @@ describe('editor positions of a reference range', () => {
 
 describe('canvas text selection', () => {
   // Obsidian has no public canvas selection API; this is the internal view shape
-  // the plugin reads. A different shape must fail here instead of quietly
-  // copying a reference without the selected nodes.
+  // a probed Obsidian holds: `canvas.selection` carries the node objects
+  // themselves, each with a string `id`. A different shape must fail here
+  // instead of quietly copying a reference without the selected nodes.
+  const nodeObject = (id: string) => ({ id, getData: () => ({ id, type: 'text' }) });
   const view = {
     getViewType: () => 'canvas',
-    canvas: { selection: new Set(['8f2a1c', 'b71e40']), nodes: new Map(), edges: new Map() }
+    canvas: { selection: new Set([nodeObject('8f2a1c'), nodeObject('b71e40')]), nodes: new Map(), edges: new Map() }
   };
 
   it('reads the selected node ids from the internal canvas view', () => {
     expect(readCanvasSelection(view)).toEqual(['8f2a1c', 'b71e40']);
     expect(readCanvasSelection({ ...view, canvas: { ...view.canvas, selection: new Set() } })).toEqual([]);
+    // Plain ids are still accepted, for a canvas that keeps them in the set.
+    expect(readCanvasSelection({ canvas: { selection: new Set(['8f2a1c']) } })).toEqual(['8f2a1c']);
   });
 
   it('reports a view it does not recognise instead of guessing', () => {
@@ -469,16 +478,35 @@ describe('canvas text selection', () => {
     expect(readCanvasSelection({ canvas: {} })).toBeNull();
     expect(readCanvasSelection({ canvas: { selection: ['8f2a1c'] } })).toBeNull();
     expect(readCanvasSelection({ canvas: { selection: new Set(['8f2a1c', 7]) } })).toBeNull();
+    expect(readCanvasSelection({ canvas: { selection: new Set([{ id: 7 }]) } })).toBeNull();
+    expect(readCanvasSelection({ canvas: { selection: new Set([{}]) } })).toBeNull();
   });
 
   it('reads the range selected inside the node being edited', () => {
     const editor = nodeEditor('First line\nsecond line here', { line: 1, ch: 7 }, { line: 1, ch: 11 });
-    const view = { getViewType: () => 'canvas', canvas: { nodes: new Map([['a1', canvasTextNode(editor)]]) } };
-    expect(canvasNodeEditor(canvasTextNode(editor))).toBe(editor);
+    const node = canvasTextNode(editor);
+    const view = { getViewType: () => 'canvas', canvas: { nodes: new Map([['a1', node]]) } };
+    expect(canvasNodeEditor(node)).toBe(editor);
     expect(readCanvasTextSelection(view)).toEqual({
       node: 'a1',
       range: { start: 2, end: 2, startColumn: 8, endColumn: 11 }
     });
+  });
+
+  it('finds the node editor at the probed place, and at the older ones after it', () => {
+    const editor = nodeEditor('one', { line: 0, ch: 0 }, { line: 0, ch: 3 });
+    const probed = canvasTextNode(editor);
+    expect(canvasNodeEditor(probed)).toBe(editor);
+    // The older spellings stay accepted, and the probed one wins when both exist.
+    expect(canvasNodeEditor({ type: 'text', editor })).toBe(editor);
+    expect(canvasNodeEditor({ type: 'text', child: { editor } })).toBe(editor);
+    expect(canvasNodeEditor({
+      type: 'text',
+      editor: { lineCount: () => 1, getLine: () => 'stale' },
+      child: { editMode: { editor } }
+    })).toBe(editor);
+    // A member that looks like an editor but cannot read lines is not one.
+    expect(canvasNodeEditor({ type: 'text', child: { editMode: { editor: { getLine: () => '' } } } })).toBeNull();
   });
 
   it('reports nothing it cannot read instead of guessing', () => {
@@ -487,10 +515,10 @@ describe('canvas text selection', () => {
     expect(readCanvasTextSelection({ canvas: { nodes: new Map() } })).toBeNull();
     expect(readCanvasTextSelection({ canvas: { nodes: [] } })).toBeNull();
     // Not editing, not a text node, no readable editor, and an empty selection.
-    expect(readCanvasTextSelection({ canvas: { nodes: new Map([['a1', canvasTextNode(editor, { editing: false })]]) } })).toBeNull();
-    expect(readCanvasTextSelection({ canvas: { nodes: new Map([['a1', canvasTextNode(editor, { editing: undefined })]]) } })).toBeNull();
+    expect(readCanvasTextSelection({ canvas: { nodes: new Map([['a1', canvasTextNode(editor, { isEditing: false })]]) } })).toBeNull();
+    expect(readCanvasTextSelection({ canvas: { nodes: new Map([['a1', canvasTextNode(editor, { isEditing: undefined })]]) } })).toBeNull();
     expect(readCanvasTextSelection({ canvas: { nodes: new Map([['a1', canvasTextNode(editor, { type: 'file' })]]) } })).toBeNull();
-    expect(readCanvasTextSelection({ canvas: { nodes: new Map([['a1', { type: 'text', editing: true }]]) } })).toBeNull();
+    expect(readCanvasTextSelection({ canvas: { nodes: new Map([['a1', { type: 'text', isEditing: true }]]) } })).toBeNull();
     expect(readCanvasTextSelection({
       canvas: {
         nodes: new Map([['a1', canvasTextNode({ ...editor, getSelection: () => '' })]])
