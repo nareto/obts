@@ -15,7 +15,8 @@ const FRONTMATTER_DELIMITER = /^(?:---|\.\.\.)[ \t]*$/u;
 const TOP_LEVEL_UID_KEY = /^uid[ \t]*:/mu;
 const MAX_REFERENCE_NODES = 500;
 const NODE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
-const LINE_RANGE_PATTERN = /^(\d{1,7})(?:-(\d{1,7}))?$/u;
+// `12`, `12-18`, or the exact character range `12:5-12:80`.
+const LINE_RANGE_PATTERN = /^(\d{1,7})(?::(\d{1,7}))?(?:-(\d{1,7})(?::(\d{1,7}))?)?$/u;
 const UID_FILE_EXTENSIONS = [".md", ".canvas"];
 const BOM = "\uFEFF";
 
@@ -348,30 +349,52 @@ function textualFrontmatterValue(value) {
 
 /**
  * Builds the reference link. It names the file by `uid` when it has a
- * conformant one and by `path` otherwise, and carries at most one selection.
+ * conformant one and by `path` otherwise, and carries one selection: lines, an
+ * exact character range, canvas nodes, or a range inside one canvas text node.
  */
 function buildObtsReference(reference) {
   const params = [];
   const nodes = reference.nodes && reference.nodes.length > 0 ? reference.nodes : null;
-  if (reference.lines && nodes) {
+  if (reference.lines && nodes && distinctNodeCount(nodes) > 1) {
     throw new ObtsReferenceError("conflicting_selection", "A reference selects lines or canvas nodes, not both.");
   }
   if (isUid(reference.uid)) params.push(`uid=${encodeURIComponent(reference.uid)}`);
   else if (typeof reference.path === "string" && reference.path.trim()) params.push(`path=${encodeURIComponent(reference.path)}`);
   else throw new ObtsReferenceError("missing_target", "A reference needs a uid or a vault path.");
-  if (reference.lines) {
-    const { start, end } = reference.lines;
-    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) {
-      throw new ObtsReferenceError("invalid_lines", `"${start}-${end}" is not a line range.`);
-    }
-    params.push(`lines=${start}-${end}`);
-  }
+  if (reference.lines) params.push(`lines=${formatLineRange(reference.lines)}`);
   if (nodes) {
     validateNodeIds(nodes);
     params.push(`nodes=${nodes.map((id) => encodeURIComponent(id)).join(",")}`);
   }
   if (typeof reference.vault === "string" && reference.vault.trim()) params.push(`vault=${encodeURIComponent(reference.vault)}`);
   return `obsidian://obts?${params.join("&")}`;
+}
+
+/** The `lines=` value of a range, with its columns when it carries any. */
+function formatLineRange(range) {
+  const { start, end } = range;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) {
+    throw new ObtsReferenceError("invalid_lines", `"${start}-${end}" is not a line range.`);
+  }
+  const startColumn = referenceColumn(range.startColumn);
+  const endColumn = referenceColumn(range.endColumn);
+  if ((startColumn === null) !== (endColumn === null)) {
+    throw new ObtsReferenceError("invalid_lines", `"${start}:${range.startColumn}-${end}:${range.endColumn}" needs a column on both ends or on neither.`);
+  }
+  if (startColumn === null) return start === end ? `${start}` : `${start}-${end}`;
+  if (startColumn < 1 || endColumn < 1 || (end === start && endColumn < startColumn)) {
+    throw new ObtsReferenceError("invalid_lines", `"${start}:${startColumn}-${end}:${endColumn}" is not a forward character range.`);
+  }
+  return `${start}:${startColumn}-${end}:${endColumn}`;
+}
+
+/** A 1-based inclusive column, or null when the range carries none. */
+function referenceColumn(value) {
+  if (value === null || value === undefined) return null;
+  if (!Number.isInteger(value) || value < 1) {
+    throw new ObtsReferenceError("invalid_lines", `"${value}" is not a 1-based column.`);
+  }
+  return value;
 }
 
 /** Parses a full `obsidian://obts?...` link. */
@@ -419,7 +442,10 @@ function parseObtsParams(params, options = {}) {
   if (uid && !isUid(uid)) throw new ObtsReferenceError("invalid_uid", `"${uid}" is not a uid.`);
   const lines = typeof params.lines === "string" ? parseLineRange(decode(params.lines)) : null;
   const nodes = typeof params.nodes === "string" ? parseNodeIds(params.nodes, decode) : null;
-  if (lines && nodes) throw new ObtsReferenceError("conflicting_selection", "A reference selects lines or canvas nodes, not both.");
+  // `lines` with one node addresses that node's text; with several there is no
+  // single text to address. A repeated id names the same node, so it counts
+  // once, which is how the Bridge reads the same value.
+  if (lines && nodes && distinctNodeCount(nodes) > 1) throw new ObtsReferenceError("conflicting_selection", "A reference selects lines or canvas nodes, not both.");
   const vault = typeof params.vault === "string" ? decode(params.vault).trim() : null;
   if (vault === "") throw new ObtsReferenceError("invalid_vault", "A reference's vault name cannot be empty.");
   return { uid: uid || null, path: path || null, lines, nodes, vault };
@@ -429,15 +455,31 @@ function parseLineRange(raw) {
   const match = LINE_RANGE_PATTERN.exec(raw.trim());
   if (!match) throw new ObtsReferenceError("invalid_lines", `"${raw}" is not a line range.`);
   const start = Number(match[1]);
-  const end = match[2] === undefined ? start : Number(match[2]);
+  const end = match[3] === undefined ? start : Number(match[3]);
+  const startColumn = match[2] === undefined ? null : Number(match[2]);
+  const endColumn = match[4] === undefined ? null : Number(match[4]);
+  // Both endpoints carry a column or neither does; `12:5-14` and `12-14:2` have
+  // no meaning.
+  if ((startColumn === null) !== (endColumn === null)) {
+    throw new ObtsReferenceError("invalid_lines", `"${raw}" needs a column on both ends or on neither.`);
+  }
   if (start < 1 || end < start) throw new ObtsReferenceError("invalid_lines", `"${raw}" is not a line range.`);
-  return { start, end };
+  if (startColumn !== null
+    && (startColumn < 1 || endColumn < 1 || (end === start && endColumn < startColumn))) {
+    throw new ObtsReferenceError("invalid_lines", `"${raw}" is not a forward character range.`);
+  }
+  return { start, end, startColumn, endColumn };
 }
 
 function parseNodeIds(raw, decode) {
   const ids = raw.replace(/%2c/giu, ",").split(",").map((id) => decode(id).trim()).filter(Boolean);
   validateNodeIds(ids);
   return ids;
+}
+
+/** How many different nodes a `nodes=` value names. */
+function distinctNodeCount(ids) {
+  return new Set(ids).size;
 }
 
 function validateNodeIds(ids) {
@@ -448,12 +490,153 @@ function validateNodeIds(ids) {
   }
 }
 
-/** 1-based inclusive line range for an editor selection, swapping an inverted one. */
-function selectionLines(from, to) {
+/**
+ * How many editor lines a reference line number does not count.
+ *
+ * The reference counts body lines, because the Bridge reads a note's body with
+ * its frontmatter removed, while Obsidian's editor renders the frontmatter as
+ * lines of its own. Both directions of that conversion read this one value, so
+ * the agreement is settled here and nowhere else. While it is 0 an editor line is
+ * its reference line, which is what the two sides do today.
+ */
+function referenceLineOffset(editor) {
+  return 0;
+}
+
+/** The 1-based reference line of a 0-based editor line. */
+function referenceLineForEditorLine(editorLine, editor) {
+  return editorLine + 1 - referenceLineOffset(editor);
+}
+
+/** The 0-based editor line of a 1-based reference line, clamped to the editor. */
+function editorLineForReferenceLine(referenceLine, editor, lineCount) {
+  const last = Number.isInteger(lineCount) && lineCount > 0 ? lineCount - 1 : 0;
+  return Math.max(0, Math.min(referenceLine - 1 + referenceLineOffset(editor), last));
+}
+
+function editorLineText(editor, line) {
+  const value = editor && typeof editor.getLine === "function" ? editor.getLine(line) : "";
+  return typeof value === "string" ? value : "";
+}
+
+/** How many Unicode code points the first `offset` UTF-16 units of `line` hold. */
+function codePointsBefore(line, offset) {
+  if (typeof line !== "string") return 0;
+  return Array.from(line.slice(0, Math.max(0, offset))).length;
+}
+
+/**
+ * The UTF-16 offset in `line` of its 1-based code-point `column`. A column past
+ * the end of the line clamps to one past its last character.
+ */
+function utf16OffsetForColumn(line, column) {
+  if (typeof line !== "string") return 0;
+  const characters = Array.from(line);
+  const index = Math.max(0, Math.min(column, characters.length + 1) - 1);
+  return characters.slice(0, index).join("").length;
+}
+
+/**
+ * The reference range a text selection covers: whole lines when it starts at the
+ * start of a line and ends at one, an exact character range otherwise. Columns
+ * are 1-based code points and inclusive at both ends.
+ */
+function selectionReferenceRange(editor, from, to) {
   if (!from || !to || !Number.isInteger(from.line) || !Number.isInteger(to.line)) return null;
-  const start = Math.min(from.line, to.line) + 1;
-  const end = Math.max(from.line, to.line) + 1;
-  return { start, end };
+  const reversed = to.line < from.line || (to.line === from.line && to.ch < from.ch);
+  const start = reversed ? to : from;
+  const end = reversed ? from : to;
+  // A selection that stops at the start of a later line does not include that
+  // line; one that stops inside a line includes the character before that point.
+  const endsAtLineStart = end.ch === 0 && end.line > start.line;
+  const endEditorLine = endsAtLineStart ? end.line - 1 : end.line;
+  const startLine = referenceLineForEditorLine(start.line, editor);
+  const endLine = referenceLineForEditorLine(endEditorLine, editor);
+  if (startLine < 1 || endLine < startLine) return null;
+  const startText = editorLineText(editor, start.line);
+  const endText = editorLineText(editor, endEditorLine);
+  const coversWholeLines = start.ch === 0 && (endsAtLineStart || end.ch >= endText.length);
+  if (coversWholeLines) return { start: startLine, end: endLine, startColumn: null, endColumn: null };
+  const startColumn = codePointsBefore(startText, start.ch) + 1;
+  const endColumn = codePointsBefore(endText, endsAtLineStart ? endText.length : end.ch);
+  return {
+    start: startLine,
+    end: endLine,
+    startColumn,
+    // A range cannot end before it starts; on one line the start wins.
+    endColumn: endLine === startLine ? Math.max(startColumn, endColumn) : endColumn
+  };
+}
+
+/**
+ * The editor positions of a reference range: 0-based lines and UTF-16 offsets.
+ * Absent columns mean whole lines, which start at column 0 and end after the last
+ * character. Null when the editor cannot express the range.
+ */
+function editorPositionsForRange(editor, range) {
+  if (!editor || !range || !Number.isInteger(range.start) || !Number.isInteger(range.end)) return null;
+  if (typeof editor.lineCount !== "function" || typeof editor.getLine !== "function") return null;
+  const lineCount = editor.lineCount();
+  if (!Number.isInteger(lineCount) || lineCount < 1) return null;
+  const startLine = editorLineForReferenceLine(range.start, editor, lineCount);
+  const endLine = editorLineForReferenceLine(range.end, editor, lineCount);
+  const startText = editorLineText(editor, startLine);
+  const endText = editorLineText(editor, endLine);
+  const from = {
+    line: startLine,
+    ch: range.startColumn ? utf16OffsetForColumn(startText, range.startColumn) : 0
+  };
+  const to = {
+    line: endLine,
+    // An inclusive end column ends after its last character.
+    ch: range.endColumn ? utf16OffsetForColumn(endText, range.endColumn + 1) : endText.length
+  };
+  return { from, to };
+}
+
+/**
+ * The internal editor of a canvas text node, when the node shape has one.
+ * Obsidian exposes no public API for editing a node, so every member is
+ * feature-detected and an unexpected shape yields null.
+ */
+function canvasNodeEditor(node) {
+  if (!node || typeof node !== "object") return null;
+  const child = node.child && typeof node.child === "object" ? node.child : null;
+  for (const candidate of [node.editor, child && child.editor]) {
+    if (candidate && typeof candidate === "object"
+      && typeof candidate.getLine === "function" && typeof candidate.lineCount === "function") {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/** Whether the canvas is editing this node, or null when the shape is not recognised. */
+function canvasNodeIsEditing(node) {
+  if (!node || typeof node !== "object") return null;
+  if (typeof node.editing === "boolean") return node.editing;
+  if (typeof node.isEditing === "boolean") return node.isEditing;
+  return null;
+}
+
+/**
+ * The text range the user has selected inside a canvas text node they are
+ * editing, as `{ node, range }`, or null. Like `readCanvasSelection` this reads
+ * internal objects Obsidian does not publish and refuses to guess.
+ */
+function readCanvasTextSelection(view) {
+  const canvas = view && view.canvas;
+  if (!canvas || typeof canvas !== "object" || !(canvas.nodes instanceof Map)) return null;
+  for (const [id, node] of canvas.nodes) {
+    if (typeof id !== "string" || !node || node.type !== "text") continue;
+    if (canvasNodeIsEditing(node) !== true) continue;
+    const editor = canvasNodeEditor(node);
+    if (!editor || typeof editor.getSelection !== "function" || typeof editor.getCursor !== "function") continue;
+    if (!editor.getSelection()) continue;
+    const range = selectionReferenceRange(editor, editor.getCursor("from"), editor.getCursor("to"));
+    if (range) return { node: id, range };
+  }
+  return null;
 }
 
 /**
@@ -546,7 +729,10 @@ module.exports = {
   MAX_REFERENCE_NODES,
   UID_PATTERN,
   buildObtsReference,
+  canvasNodeEditor,
+  canvasNodeIsEditing,
   canvasUid,
+  editorPositionsForRange,
   fileUidMetadata,
   isUid,
   markdownUid,
@@ -555,7 +741,9 @@ module.exports = {
   parseObtsReference,
   planDuplicateUids,
   readCanvasSelection,
-  selectionLines,
+  readCanvasTextSelection,
+  referenceLineOffset,
+  selectionReferenceRange,
   serializeCanvas,
   uidAssignmentDecision,
   uidFileKind,

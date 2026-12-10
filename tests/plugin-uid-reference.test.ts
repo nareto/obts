@@ -94,11 +94,22 @@ describe('copy obts reference', () => {
     expect(await readFile(join(root, 'Notes', 'Plan.md'), 'utf8')).toContain('uid: ');
   });
 
-  it('adds the selected lines from the editor menu', async () => {
+  it('copies the character range a partial line selection covers', async () => {
     const { harness } = await fixture();
     const { editor } = lineEditor(NOTE, { from: { line: 3, ch: 0 }, to: { line: 5, ch: 4 } });
     const [item] = harness.fireMenu('editor-menu', editor, { file: { path: 'Notes/Addressed.md' } });
     expect(item.title).toBe('Copy obts reference');
+    item.click();
+    await waitUntil(() => harness.clips.length === 1);
+    // The selection stops inside the third selected line, so the link names the
+    // characters rather than the whole line.
+    expect(harness.clips[0]).toBe(`obsidian://obts?uid=${UID}&lines=4:1-6:4`);
+  });
+
+  it('copies whole lines when the selection covers them', async () => {
+    const { harness } = await fixture();
+    const { editor } = lineEditor(NOTE, { from: { line: 3, ch: 0 }, to: { line: 6, ch: 0 } });
+    const [item] = harness.fireMenu('editor-menu', editor, { file: { path: 'Notes/Addressed.md' } });
     item.click();
     await waitUntil(() => harness.clips.length === 1);
     expect(harness.clips[0]).toBe(`obsidian://obts?uid=${UID}&lines=4-6`);
@@ -114,6 +125,29 @@ describe('copy obts reference', () => {
     harness.setActiveLeaf({ view });
     await harness.runCommand('obts-copy-reference');
     expect(harness.clips[0]).toBe(`obsidian://obts?uid=${CANVAS_UID}&nodes=a1,b2`);
+  });
+
+  it('copies the range selected inside the canvas text node being edited', async () => {
+    const { harness } = await fixture();
+    const text = 'First line\nsecond line here';
+    const nodeEditor = {
+      lineCount: () => text.split('\n').length,
+      getLine: (line: number) => text.split('\n')[line] ?? '',
+      getSelection: () => 'line',
+      getCursor: (which: string) => (which === 'from' ? { line: 1, ch: 7 } : { line: 1, ch: 11 })
+    };
+    const view = {
+      getViewType: () => 'canvas',
+      file: { path: 'Boards/Board.canvas' },
+      canvas: {
+        selection: new Set<string>(),
+        nodes: new Map([['a1', { type: 'text', text, editing: true, child: { editor: nodeEditor } }]]),
+        edges: new Map()
+      }
+    };
+    harness.setActiveLeaf({ view });
+    await harness.runCommand('obts-copy-reference');
+    expect(harness.clips[0]).toBe(`obsidian://obts?uid=${CANVAS_UID}&lines=2:8-2:11&nodes=a1`);
   });
 
   it('names the canvas only when the internal selection shape is not recognised', async () => {
@@ -158,6 +192,82 @@ describe('obsidian://obts handler', () => {
     const { harness } = await fixture({ leafViewFor: (path) => ({ getViewType: () => 'markdown', file: { path }, editor }) });
     await harness.protocolHandlers.get('obts')!({ uid: UID, lines: '2-99' });
     expect(calls).toEqual([{ from: { line: 1, ch: 0 }, to: { line: 2, ch: 4 } }]);
+  });
+
+  it('opens the note a uid names and selects its character range', async () => {
+    const calls: Array<{ from: any; to: any }> = [];
+    const value = 'line one\nline two\nline three';
+    const editor: any = {
+      lineCount: () => 3,
+      getLine: (line: number) => value.split('\n')[line] ?? '',
+      setSelection: (from: any, to: any) => calls.push({ from, to }),
+      scrollIntoView: () => undefined
+    };
+    const { harness } = await fixture({
+      leafViewFor: (path) => ({ getViewType: () => 'markdown', file: { path }, editor, focus: () => undefined })
+    });
+    await harness.protocolHandlers.get('obts')!({ uid: UID, lines: '2:6-2:8' });
+    expect(harness.openedFiles).toEqual(['Notes/Addressed.md']);
+    // Columns 6 to 8 of line 2 are "two", at UTF-16 offsets 5 to 8.
+    expect(calls).toEqual([{ from: { line: 1, ch: 5 }, to: { line: 1, ch: 8 } }]);
+  });
+
+  it('opens the canvas a uid names and selects text inside one node', async () => {
+    const selected: string[][] = [];
+    const calls: Array<{ from: any; to: any }> = [];
+    const text = 'First line\nsecond line here';
+    const nodeEditor: any = {
+      lineCount: () => text.split('\n').length,
+      getLine: (line: number) => text.split('\n')[line] ?? '',
+      setSelection: (from: any, to: any) => calls.push({ from, to }),
+      scrollIntoView: () => undefined,
+      focus: () => undefined
+    };
+    const node: any = {
+      type: 'text',
+      text,
+      editing: false,
+      startEditing() {
+        this.editing = true;
+        this.child = { editor: nodeEditor };
+      }
+    };
+    const canvas = { nodes: new Map([['a1', node]]), selectOnly: (ids: string[]) => selected.push(ids) };
+    const { harness } = await fixture({
+      leafViewFor: (path) => ({ getViewType: () => 'canvas', file: { path }, canvas })
+    });
+    await harness.protocolHandlers.get('obts')!({ uid: CANVAS_UID, nodes: 'a1', lines: '2:8-2:11' });
+    expect(harness.openedFiles).toEqual(['Boards/Board.canvas']);
+    expect(selected).toEqual([['a1']]);
+    expect(calls).toEqual([{ from: { line: 1, ch: 7 }, to: { line: 1, ch: 11 } }]);
+  });
+
+  it('selects the node alone when its text cannot be selected', async () => {
+    const selected: string[][] = [];
+    const canvas = {
+      nodes: new Map([['a1', { type: 'text', text: 'A', editing: false }]]),
+      selectOnly: (ids: string[]) => selected.push(ids)
+    };
+    const { harness } = await fixture({
+      leafViewFor: (path) => ({ getViewType: () => 'canvas', file: { path }, canvas })
+    });
+    await harness.protocolHandlers.get('obts')!({ uid: CANVAS_UID, nodes: 'a1', lines: '1:1-1:1' });
+    expect(selected).toEqual([['a1'], ['a1']]);
+    expect(harness.notices.some((notice) => notice.includes('does not let obts select text inside a canvas node'))).toBe(true);
+  });
+
+  it('selects a node that is not a text node when a text range names it', async () => {
+    const selected: string[][] = [];
+    const canvas = {
+      nodes: new Map([['a1', { type: 'file', file: 'Attachments/diagram.png' }]]),
+      selectOnly: (ids: string[]) => selected.push(ids)
+    };
+    const { harness } = await fixture({
+      leafViewFor: (path) => ({ getViewType: () => 'canvas', file: { path }, canvas })
+    });
+    await harness.protocolHandlers.get('obts')!({ uid: CANVAS_UID, nodes: 'a1', lines: '1' });
+    expect(selected).toEqual([['a1']]);
+    expect(harness.notices.some((notice) => notice.includes('is not a text node'))).toBe(true);
   });
 
   it('opens the canvas a uid names and selects its nodes', async () => {
@@ -221,6 +331,11 @@ describe('obsidian://obts handler', () => {
   it('refuses a link the grammar does not allow', async () => {
     const { harness } = await fixture();
     await harness.protocolHandlers.get('obts')!({ uid: UID, path: 'Notes/Addressed.md' });
+    expect(harness.openedFiles).toEqual([]);
+    expect(harness.notices.at(-1)).toContain('not both');
+
+    // Lines address one node's text; several nodes have no one text.
+    await harness.protocolHandlers.get('obts')!({ uid: CANVAS_UID, nodes: 'a1,b2', lines: '1' });
     expect(harness.openedFiles).toEqual([]);
     expect(harness.notices.at(-1)).toContain('not both');
   });

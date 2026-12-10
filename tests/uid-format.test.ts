@@ -5,12 +5,23 @@ import { describe, expect, it } from 'vitest';
 
 const require = createRequire(import.meta.url);
 
+type LineRange = {
+  start: number;
+  end: number;
+  startColumn: number | null;
+  endColumn: number | null;
+};
 type Reference = {
   uid: string | null;
   path: string | null;
-  lines: { start: number; end: number } | null;
+  lines: LineRange | null;
   nodes: string[] | null;
   vault: string | null;
+};
+type EditorPosition = { line: number; ch: number };
+type EditorLike = {
+  lineCount: () => number;
+  getLine: (line: number) => string;
 };
 type UidCandidates = {
   path: string;
@@ -30,7 +41,9 @@ type AssignmentInput = {
 const {
   ObtsReferenceError,
   buildObtsReference,
+  canvasNodeEditor,
   canvasUid,
+  editorPositionsForRange,
   isUid,
   markdownUid,
   newUid,
@@ -38,7 +51,9 @@ const {
   parseObtsReference,
   planDuplicateUids,
   readCanvasSelection,
-  selectionLines,
+  readCanvasTextSelection,
+  referenceLineOffset,
+  selectionReferenceRange,
   serializeCanvas,
   uidAssignmentDecision,
   uidFileKind,
@@ -46,8 +61,10 @@ const {
   withMarkdownUid
 } = require('../obsidian-plugin/src/uid.cjs') as {
   ObtsReferenceError: new (code: string, message: string) => Error & { code: string };
-  buildObtsReference: (reference: { uid?: string; path?: string; lines?: { start: number; end: number }; nodes?: string[]; vault?: string }) => string;
+  buildObtsReference: (reference: { uid?: string; path?: string; lines?: LineRange | { start: number; end: number }; nodes?: string[]; vault?: string }) => string;
+  canvasNodeEditor: (node: unknown) => EditorLike | null;
   canvasUid: (content: string) => string | null;
+  editorPositionsForRange: (editor: EditorLike, range: LineRange) => { from: EditorPosition; to: EditorPosition } | null;
   isUid: (value: unknown) => boolean;
   markdownUid: (content: string) => string | null;
   newUid: (now?: number, randomBytes?: Uint8Array) => string;
@@ -55,7 +72,9 @@ const {
   parseObtsReference: (link: string) => Reference;
   planDuplicateUids: (entries: UidCandidates[]) => { keep: Map<string, string>; reassign: Array<{ path: string; uid: string }> };
   readCanvasSelection: (view: unknown) => string[] | null;
-  selectionLines: (from: { line: number } | null, to: { line: number } | null) => { start: number; end: number } | null;
+  readCanvasTextSelection: (view: unknown) => { node: string; range: LineRange } | null;
+  referenceLineOffset: (editor: EditorLike) => number;
+  selectionReferenceRange: (editor: EditorLike, from: EditorPosition | null, to: EditorPosition | null) => LineRange | null;
   serializeCanvas: (document: unknown) => string;
   uidAssignmentDecision: (input: AssignmentInput) => { action: 'skip' | 'defer' | 'write'; reason: string };
   uidFileKind: (path: string) => 'md' | 'canvas' | null;
@@ -72,6 +91,12 @@ const canvasWithUid = (uid: string): string => serializeCanvas({
   edges: [],
   metadata: { version: '1.0-1.0', frontmatter: { uid } }
 });
+
+/** A minimal editor: the interface the line/column conversion reads. */
+const editorOf = (value: string): EditorLike => {
+  const lines = value.split('\n');
+  return { lineCount: () => lines.length, getLine: (line: number) => lines[line] ?? '' };
+};
 
 const codeOf = (run: () => unknown): string => {
   try {
@@ -226,6 +251,9 @@ describe('uid insertion in canvases', () => {
   });
 });
 
+const wholeLines = (start: number, end: number): LineRange => ({ start, end, startColumn: null, endColumn: null });
+const characters = (start: number, startColumn: number, end: number, endColumn: number): LineRange => ({ start, startColumn, end, endColumn });
+
 describe('obsidian://obts references', () => {
   it('builds and parses a uid reference', () => {
     const link = buildObtsReference({ uid: UID });
@@ -244,7 +272,7 @@ describe('obsidian://obts references', () => {
   it('carries a line range, canvas nodes and the vault name', () => {
     const lines = buildObtsReference({ uid: UID, lines: { start: 12, end: 18 } });
     expect(lines).toBe(`obsidian://obts?uid=${UID}&lines=12-18`);
-    expect(parseObtsReference(lines).lines).toEqual({ start: 12, end: 18 });
+    expect(parseObtsReference(lines).lines).toEqual(wholeLines(12, 18));
 
     const nodes = buildObtsReference({ uid: UID, nodes: ['8f2a1c', 'b71e40'], vault: 'Vault & Co' });
     expect(nodes).toBe(`obsidian://obts?uid=${UID}&nodes=8f2a1c,b71e40&vault=Vault%20%26%20Co`);
@@ -254,18 +282,59 @@ describe('obsidian://obts references', () => {
   });
 
   it('accepts a single line number as a one-line selection', () => {
-    expect(parseObtsReference(`obsidian://obts?uid=${UID}&lines=7`).lines).toEqual({ start: 7, end: 7 });
+    expect(parseObtsReference(`obsidian://obts?uid=${UID}&lines=7`).lines).toEqual(wholeLines(7, 7));
   });
 
   it('percent-decodes the line range like the node ids', () => {
-    expect(parseObtsReference(`obsidian://obts?uid=${UID}&lines=12%2D18`).lines).toEqual({ start: 12, end: 18 });
+    expect(parseObtsReference(`obsidian://obts?uid=${UID}&lines=12%2D18`).lines).toEqual(wholeLines(12, 18));
     expect(codeOf(() => parseObtsReference(`obsidian://obts?uid=${UID}&lines=18%2D12`))).toBe('invalid_lines');
-    expect(codeOf(() => parseObtsReference(`obsidian://obts?uid=${UID}&lines=1%2D2&nodes=a1`))).toBe('conflicting_selection');
+    expect(codeOf(() => parseObtsReference(`obsidian://obts?uid=${UID}&lines=1%2D2&nodes=a1%2Cb2`))).toBe('conflicting_selection');
+  });
+
+  it('carries an exact character range with its columns', () => {
+    const link = buildObtsReference({ uid: UID, lines: characters(12, 5, 12, 80) });
+    expect(link).toBe(`obsidian://obts?uid=${UID}&lines=12:5-12:80`);
+    expect(parseObtsReference(link).lines).toEqual(characters(12, 5, 12, 80));
+    // A multi-line range, a single character, and the raw and encoded colon.
+    expect(parseObtsReference(`obsidian://obts?uid=${UID}&lines=12:5-14:2`).lines).toEqual(characters(12, 5, 14, 2));
+    expect(parseObtsReference(`obsidian://obts?uid=${UID}&lines=12:5-12:5`).lines).toEqual(characters(12, 5, 12, 5));
+    expect(parseObtsReference(`obsidian://obts?uid=${UID}&lines=12%3A5-12%3A80`).lines).toEqual(characters(12, 5, 12, 80));
+  });
+
+  it('refuses a range whose columns or order do not make sense', () => {
+    for (const value of ['12:5-14', '12-14:2', '12:5', '12:0-12:4', '12:5-12:0', '12:80-12:5', '14:2-12:5']) {
+      expect([value, codeOf(() => parseObtsReference(`obsidian://obts?uid=${UID}&lines=${value}`))]).toEqual([value, 'invalid_lines']);
+    }
+    expect(codeOf(() => buildObtsReference({ uid: UID, lines: characters(12, 80, 12, 5) }))).toBe('invalid_lines');
+    expect(codeOf(() => buildObtsReference({ uid: UID, lines: { start: 12, end: 14, startColumn: 5, endColumn: null } }))).toBe('invalid_lines');
+  });
+
+  it('addresses one canvas node\'s text with nodes plus lines', () => {
+    const link = buildObtsReference({ path: 'Boards/Board.canvas', nodes: ['a1'], lines: characters(2, 1, 2, 9) });
+    expect(link).toBe('obsidian://obts?path=Boards%2FBoard.canvas&lines=2:1-2:9&nodes=a1');
+    expect(parseObtsReference(link)).toEqual({
+      uid: null,
+      path: 'Boards/Board.canvas',
+      lines: characters(2, 1, 2, 9),
+      nodes: ['a1'],
+      vault: null
+    });
+    expect(parseObtsReference(`obsidian://obts?uid=${UID}&nodes=a1&lines=3`).lines).toEqual(wholeLines(3, 3));
+    // A repeated id names the same node, which is what the Bridge dedups to.
+    expect(parseObtsReference(`obsidian://obts?uid=${UID}&nodes=a1%2Ca1&lines=3`)).toEqual({
+      uid: UID,
+      path: null,
+      lines: wholeLines(3, 3),
+      nodes: ['a1', 'a1'],
+      vault: null
+    });
   });
 
   it('refuses to build a link with two selections', () => {
-    expect(codeOf(() => buildObtsReference({ uid: UID, lines: { start: 1, end: 2 }, nodes: ['a1'] }))).toBe('conflicting_selection');
-    expect(codeOf(() => buildObtsReference({ path: 'Notes/Plan.md', lines: { start: 1, end: 2 }, nodes: ['a1'] }))).toBe('conflicting_selection');
+    // One node plus a range is a node text selection; several nodes have no one
+    // text to address.
+    expect(codeOf(() => buildObtsReference({ uid: UID, lines: wholeLines(1, 2), nodes: ['a1', 'b2'] }))).toBe('conflicting_selection');
+    expect(codeOf(() => buildObtsReference({ path: 'Notes/Plan.md', lines: wholeLines(1, 2), nodes: ['a1', 'b2'] }))).toBe('conflicting_selection');
     // An empty node list is not a selection, so it cannot conflict with one.
     expect(buildObtsReference({ uid: UID, lines: { start: 1, end: 2 }, nodes: [] })).toBe(`obsidian://obts?uid=${UID}&lines=1-2`);
   });
@@ -281,7 +350,8 @@ describe('obsidian://obts references', () => {
       [`obsidian://obts?uid=${UID}&lines=0-3`, 'invalid_lines'],
       [`obsidian://obts?uid=${UID}&lines=abc`, 'invalid_lines'],
       [`obsidian://obts?uid=${UID}&nodes=a1,..%2Fescape`, 'invalid_nodes'],
-      [`obsidian://obts?uid=${UID}&lines=1-2&nodes=a1`, 'conflicting_selection'],
+      [`obsidian://obts?uid=${UID}&lines=1-2&nodes=a1,b2`, 'conflicting_selection'],
+      [`obsidian://obts?uid=${UID}&lines=1:2-3`, 'invalid_lines'],
       [`obsidian://obts?uid=${UID}&limit=10`, 'unknown_parameter'],
       // Names every object inherits are unknown parameters, not duplicates.
       [`obsidian://obts?uid=${UID}&constructor=1`, 'unknown_parameter'],
@@ -296,20 +366,90 @@ describe('obsidian://obts references', () => {
   });
 
   it('validates the already-decoded parameters the protocol handler receives', () => {
-    expect(parseObtsParams({ uid: UID, lines: '3-4' })).toEqual({ uid: UID, path: null, lines: { start: 3, end: 4 }, nodes: null, vault: null });
+    expect(parseObtsParams({ uid: UID, lines: '3-4' })).toEqual({ uid: UID, path: null, lines: wholeLines(3, 4), nodes: null, vault: null });
+    expect(parseObtsParams({ uid: UID, lines: '3:2-3:9' })).toEqual({ uid: UID, path: null, lines: characters(3, 2, 3, 9), nodes: null, vault: null });
     expect(parseObtsParams({ path: 'Areas/Project & Co/brief.md' }).path).toBe('Areas/Project & Co/brief.md');
     expect(codeOf(() => parseObtsParams({ path: 'a.md', lines: '5-1' }))).toBe('invalid_lines');
   });
 
-  it('turns an editor selection into a 1-based inclusive range', () => {
-    expect(selectionLines({ line: 11 }, { line: 17 })).toEqual({ start: 12, end: 18 });
-    expect(selectionLines({ line: 17 }, { line: 11 })).toEqual({ start: 12, end: 18 });
-    expect(selectionLines({ line: 4 }, { line: 4 })).toEqual({ start: 5, end: 5 });
-    expect(selectionLines(null, { line: 4 })).toBeNull();
+  it('turns an editor selection into a reference range', () => {
+    // A selection that covers whole lines stays a line range, and one that stops
+    // at the start of a line does not include it.
+    expect(selectionReferenceRange(editorOf('one\ntwo three\nfour'), { line: 0, ch: 0 }, { line: 1, ch: 9 })).toEqual(wholeLines(1, 2));
+    expect(selectionReferenceRange(editorOf('one\ntwo three\nfour'), { line: 1, ch: 0 }, { line: 2, ch: 0 })).toEqual(wholeLines(2, 2));
+    // Anywhere else the selection is an exact character range, swapped when it
+    // was made backwards.
+    expect(selectionReferenceRange(editorOf('one\ntwo three\nfour'), { line: 1, ch: 4 }, { line: 1, ch: 9 })).toEqual(characters(2, 5, 2, 9));
+    expect(selectionReferenceRange(editorOf('one\ntwo three\nfour'), { line: 1, ch: 0 }, { line: 1, ch: 3 })).toEqual(characters(2, 1, 2, 3));
+    expect(selectionReferenceRange(editorOf('one\ntwo three\nfour'), { line: 2, ch: 3 }, { line: 1, ch: 4 })).toEqual(characters(2, 5, 3, 3));
+    // A start inside the first line and an end at a later line start runs to the
+    // end of the line before it.
+    expect(selectionReferenceRange(editorOf('one\ntwo three\nfour'), { line: 0, ch: 1 }, { line: 2, ch: 0 })).toEqual(characters(1, 2, 2, 9));
+    expect(selectionReferenceRange(editorOf('one'), null, { line: 0, ch: 1 })).toBeNull();
+  });
+
+  it('counts selection columns in code points, not UTF-16 units', () => {
+    // "é" is one code point and two UTF-16 units, the emoji two of each.
+    const line = 'the café 😀 spot';
+    // 12 UTF-16 units in, at the space after the emoji, is code point 12.
+    expect(selectionReferenceRange(editorOf(line), { line: 0, ch: 12 }, { line: 0, ch: 16 })).toEqual(characters(1, 12, 1, 15));
+    // Starting on the "é", which is the eighth code point.
+    expect(selectionReferenceRange(editorOf(line), { line: 0, ch: 7 }, { line: 0, ch: 9 })).toEqual(characters(1, 8, 1, 9));
   });
 });
 
-describe('canvas selection', () => {
+/** A canvas text node as Obsidian holds it: an internal object with an editor. */
+const canvasTextNode = (editor: unknown, overrides: Record<string, unknown> = {}) => ({
+  type: 'text',
+  text: 'x',
+  editing: true,
+  child: { editor },
+  ...overrides
+});
+
+const nodeEditor = (
+  value: string,
+  from: EditorPosition,
+  to: EditorPosition
+): EditorLike & { getSelection: () => string; getCursor: (which: string) => EditorPosition; setSelection: () => void } => {
+  const lines = value.split('\n');
+  return {
+    lineCount: () => lines.length,
+    getLine: (line: number) => lines[line] ?? '',
+    getSelection: () => 'selection',
+    getCursor: (which: string) => (which === 'from' ? from : to),
+    setSelection: () => undefined
+  };
+};
+
+describe('editor positions of a reference range', () => {
+  it('maps whole lines onto the editor and clamps past its end', () => {
+    const editor = editorOf('a\nbb\nccc');
+    expect(editorPositionsForRange(editor, wholeLines(2, 2))).toEqual({ from: { line: 1, ch: 0 }, to: { line: 1, ch: 2 } });
+    expect(editorPositionsForRange(editor, wholeLines(2, 99))).toEqual({ from: { line: 1, ch: 0 }, to: { line: 2, ch: 3 } });
+  });
+
+  it('converts code-point columns to the editor UTF-16 offsets', () => {
+    const editor = editorOf('the café 😀 spot');
+    // Columns 8 to 10 are "é 😀": one code point each, four UTF-16 units in all.
+    expect(editorPositionsForRange(editor, characters(1, 8, 1, 10))).toEqual({ from: { line: 0, ch: 7 }, to: { line: 0, ch: 11 } });
+    // A column past the end of the line stops at its end.
+    expect(editorPositionsForRange(editor, characters(1, 12, 1, 99))).toEqual({ from: { line: 0, ch: 12 }, to: { line: 0, ch: 16 } });
+  });
+
+  it('refuses an editor it cannot read', () => {
+    expect(editorPositionsForRange(null as unknown as EditorLike, wholeLines(1, 1))).toBeNull();
+    expect(editorPositionsForRange({ lineCount: () => 0, getLine: () => '' }, wholeLines(1, 1))).toBeNull();
+  });
+
+  it('reads the line base from one place', () => {
+    // Today an editor line is its reference line. The frontmatter base is a
+    // product decision that lives only in referenceLineOffset.
+    expect(referenceLineOffset(editorOf('a\nb'))).toBe(0);
+  });
+});
+
+describe('canvas text selection', () => {
   // Obsidian has no public canvas selection API; this is the internal view shape
   // the plugin reads. A different shape must fail here instead of quietly
   // copying a reference without the selected nodes.
@@ -329,6 +469,35 @@ describe('canvas selection', () => {
     expect(readCanvasSelection({ canvas: {} })).toBeNull();
     expect(readCanvasSelection({ canvas: { selection: ['8f2a1c'] } })).toBeNull();
     expect(readCanvasSelection({ canvas: { selection: new Set(['8f2a1c', 7]) } })).toBeNull();
+  });
+
+  it('reads the range selected inside the node being edited', () => {
+    const editor = nodeEditor('First line\nsecond line here', { line: 1, ch: 7 }, { line: 1, ch: 11 });
+    const view = { getViewType: () => 'canvas', canvas: { nodes: new Map([['a1', canvasTextNode(editor)]]) } };
+    expect(canvasNodeEditor(canvasTextNode(editor))).toBe(editor);
+    expect(readCanvasTextSelection(view)).toEqual({
+      node: 'a1',
+      range: { start: 2, end: 2, startColumn: 8, endColumn: 11 }
+    });
+  });
+
+  it('reports nothing it cannot read instead of guessing', () => {
+    const editor = nodeEditor('one', { line: 0, ch: 0 }, { line: 0, ch: 3 });
+    expect(readCanvasTextSelection(null)).toBeNull();
+    expect(readCanvasTextSelection({ canvas: { nodes: new Map() } })).toBeNull();
+    expect(readCanvasTextSelection({ canvas: { nodes: [] } })).toBeNull();
+    // Not editing, not a text node, no readable editor, and an empty selection.
+    expect(readCanvasTextSelection({ canvas: { nodes: new Map([['a1', canvasTextNode(editor, { editing: false })]]) } })).toBeNull();
+    expect(readCanvasTextSelection({ canvas: { nodes: new Map([['a1', canvasTextNode(editor, { editing: undefined })]]) } })).toBeNull();
+    expect(readCanvasTextSelection({ canvas: { nodes: new Map([['a1', canvasTextNode(editor, { type: 'file' })]]) } })).toBeNull();
+    expect(readCanvasTextSelection({ canvas: { nodes: new Map([['a1', { type: 'text', editing: true }]]) } })).toBeNull();
+    expect(readCanvasTextSelection({
+      canvas: {
+        nodes: new Map([['a1', canvasTextNode({ ...editor, getSelection: () => '' })]])
+      }
+    })).toBeNull();
+    expect(canvasNodeEditor({ type: 'text' })).toBeNull();
+    expect(canvasNodeEditor(null)).toBeNull();
   });
 });
 

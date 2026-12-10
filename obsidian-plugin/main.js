@@ -23311,7 +23311,7 @@ var require_uid = __commonJS({
     var TOP_LEVEL_UID_KEY = /^uid[ \t]*:/mu;
     var MAX_REFERENCE_NODES = 500;
     var NODE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
-    var LINE_RANGE_PATTERN = /^(\d{1,7})(?:-(\d{1,7}))?$/u;
+    var LINE_RANGE_PATTERN = /^(\d{1,7})(?::(\d{1,7}))?(?:-(\d{1,7})(?::(\d{1,7}))?)?$/u;
     var BOM = "\uFEFF";
     var ObtsReferenceError = class extends Error {
       constructor(code, message) {
@@ -23587,25 +23587,42 @@ var require_uid = __commonJS({
     function buildObtsReference2(reference) {
       const params = [];
       const nodes = reference.nodes && reference.nodes.length > 0 ? reference.nodes : null;
-      if (reference.lines && nodes) {
+      if (reference.lines && nodes && distinctNodeCount(nodes) > 1) {
         throw new ObtsReferenceError("conflicting_selection", "A reference selects lines or canvas nodes, not both.");
       }
       if (isUid2(reference.uid)) params.push(`uid=${encodeURIComponent(reference.uid)}`);
       else if (typeof reference.path === "string" && reference.path.trim()) params.push(`path=${encodeURIComponent(reference.path)}`);
       else throw new ObtsReferenceError("missing_target", "A reference needs a uid or a vault path.");
-      if (reference.lines) {
-        const { start, end } = reference.lines;
-        if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) {
-          throw new ObtsReferenceError("invalid_lines", `"${start}-${end}" is not a line range.`);
-        }
-        params.push(`lines=${start}-${end}`);
-      }
+      if (reference.lines) params.push(`lines=${formatLineRange(reference.lines)}`);
       if (nodes) {
         validateNodeIds(nodes);
         params.push(`nodes=${nodes.map((id) => encodeURIComponent(id)).join(",")}`);
       }
       if (typeof reference.vault === "string" && reference.vault.trim()) params.push(`vault=${encodeURIComponent(reference.vault)}`);
       return `obsidian://obts?${params.join("&")}`;
+    }
+    function formatLineRange(range) {
+      const { start, end } = range;
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) {
+        throw new ObtsReferenceError("invalid_lines", `"${start}-${end}" is not a line range.`);
+      }
+      const startColumn = referenceColumn(range.startColumn);
+      const endColumn = referenceColumn(range.endColumn);
+      if (startColumn === null !== (endColumn === null)) {
+        throw new ObtsReferenceError("invalid_lines", `"${start}:${range.startColumn}-${end}:${range.endColumn}" needs a column on both ends or on neither.`);
+      }
+      if (startColumn === null) return start === end ? `${start}` : `${start}-${end}`;
+      if (startColumn < 1 || endColumn < 1 || end === start && endColumn < startColumn) {
+        throw new ObtsReferenceError("invalid_lines", `"${start}:${startColumn}-${end}:${endColumn}" is not a forward character range.`);
+      }
+      return `${start}:${startColumn}-${end}:${endColumn}`;
+    }
+    function referenceColumn(value) {
+      if (value === null || value === void 0) return null;
+      if (!Number.isInteger(value) || value < 1) {
+        throw new ObtsReferenceError("invalid_lines", `"${value}" is not a 1-based column.`);
+      }
+      return value;
     }
     function parseObtsReference(link) {
       if (typeof link !== "string") throw new ObtsReferenceError("not_obts_reference", "A reference must be a string.");
@@ -23643,7 +23660,7 @@ var require_uid = __commonJS({
       if (uid && !isUid2(uid)) throw new ObtsReferenceError("invalid_uid", `"${uid}" is not a uid.`);
       const lines = typeof params.lines === "string" ? parseLineRange(decode(params.lines)) : null;
       const nodes = typeof params.nodes === "string" ? parseNodeIds(params.nodes, decode) : null;
-      if (lines && nodes) throw new ObtsReferenceError("conflicting_selection", "A reference selects lines or canvas nodes, not both.");
+      if (lines && nodes && distinctNodeCount(nodes) > 1) throw new ObtsReferenceError("conflicting_selection", "A reference selects lines or canvas nodes, not both.");
       const vault = typeof params.vault === "string" ? decode(params.vault).trim() : null;
       if (vault === "") throw new ObtsReferenceError("invalid_vault", "A reference's vault name cannot be empty.");
       return { uid: uid || null, path: path2 || null, lines, nodes, vault };
@@ -23652,14 +23669,25 @@ var require_uid = __commonJS({
       const match = LINE_RANGE_PATTERN.exec(raw.trim());
       if (!match) throw new ObtsReferenceError("invalid_lines", `"${raw}" is not a line range.`);
       const start = Number(match[1]);
-      const end = match[2] === void 0 ? start : Number(match[2]);
+      const end = match[3] === void 0 ? start : Number(match[3]);
+      const startColumn = match[2] === void 0 ? null : Number(match[2]);
+      const endColumn = match[4] === void 0 ? null : Number(match[4]);
+      if (startColumn === null !== (endColumn === null)) {
+        throw new ObtsReferenceError("invalid_lines", `"${raw}" needs a column on both ends or on neither.`);
+      }
       if (start < 1 || end < start) throw new ObtsReferenceError("invalid_lines", `"${raw}" is not a line range.`);
-      return { start, end };
+      if (startColumn !== null && (startColumn < 1 || endColumn < 1 || end === start && endColumn < startColumn)) {
+        throw new ObtsReferenceError("invalid_lines", `"${raw}" is not a forward character range.`);
+      }
+      return { start, end, startColumn, endColumn };
     }
     function parseNodeIds(raw, decode) {
       const ids = raw.replace(/%2c/giu, ",").split(",").map((id) => decode(id).trim()).filter(Boolean);
       validateNodeIds(ids);
       return ids;
+    }
+    function distinctNodeCount(ids) {
+      return new Set(ids).size;
     }
     function validateNodeIds(ids) {
       if (!Array.isArray(ids) || ids.length === 0) throw new ObtsReferenceError("invalid_nodes", "A node selection needs at least one node id.");
@@ -23668,11 +23696,103 @@ var require_uid = __commonJS({
         if (typeof id !== "string" || !NODE_ID_PATTERN.test(id)) throw new ObtsReferenceError("invalid_nodes", `"${id}" is not a canvas node id.`);
       }
     }
-    function selectionLines2(from, to) {
+    function referenceLineOffset(editor) {
+      return 0;
+    }
+    function referenceLineForEditorLine(editorLine, editor) {
+      return editorLine + 1 - referenceLineOffset(editor);
+    }
+    function editorLineForReferenceLine(referenceLine, editor, lineCount) {
+      const last = Number.isInteger(lineCount) && lineCount > 0 ? lineCount - 1 : 0;
+      return Math.max(0, Math.min(referenceLine - 1 + referenceLineOffset(editor), last));
+    }
+    function editorLineText(editor, line) {
+      const value = editor && typeof editor.getLine === "function" ? editor.getLine(line) : "";
+      return typeof value === "string" ? value : "";
+    }
+    function codePointsBefore(line, offset) {
+      if (typeof line !== "string") return 0;
+      return Array.from(line.slice(0, Math.max(0, offset))).length;
+    }
+    function utf16OffsetForColumn(line, column) {
+      if (typeof line !== "string") return 0;
+      const characters = Array.from(line);
+      const index2 = Math.max(0, Math.min(column, characters.length + 1) - 1);
+      return characters.slice(0, index2).join("").length;
+    }
+    function selectionReferenceRange2(editor, from, to) {
       if (!from || !to || !Number.isInteger(from.line) || !Number.isInteger(to.line)) return null;
-      const start = Math.min(from.line, to.line) + 1;
-      const end = Math.max(from.line, to.line) + 1;
-      return { start, end };
+      const reversed = to.line < from.line || to.line === from.line && to.ch < from.ch;
+      const start = reversed ? to : from;
+      const end = reversed ? from : to;
+      const endsAtLineStart = end.ch === 0 && end.line > start.line;
+      const endEditorLine = endsAtLineStart ? end.line - 1 : end.line;
+      const startLine = referenceLineForEditorLine(start.line, editor);
+      const endLine = referenceLineForEditorLine(endEditorLine, editor);
+      if (startLine < 1 || endLine < startLine) return null;
+      const startText = editorLineText(editor, start.line);
+      const endText = editorLineText(editor, endEditorLine);
+      const coversWholeLines = start.ch === 0 && (endsAtLineStart || end.ch >= endText.length);
+      if (coversWholeLines) return { start: startLine, end: endLine, startColumn: null, endColumn: null };
+      const startColumn = codePointsBefore(startText, start.ch) + 1;
+      const endColumn = codePointsBefore(endText, endsAtLineStart ? endText.length : end.ch);
+      return {
+        start: startLine,
+        end: endLine,
+        startColumn,
+        // A range cannot end before it starts; on one line the start wins.
+        endColumn: endLine === startLine ? Math.max(startColumn, endColumn) : endColumn
+      };
+    }
+    function editorPositionsForRange2(editor, range) {
+      if (!editor || !range || !Number.isInteger(range.start) || !Number.isInteger(range.end)) return null;
+      if (typeof editor.lineCount !== "function" || typeof editor.getLine !== "function") return null;
+      const lineCount = editor.lineCount();
+      if (!Number.isInteger(lineCount) || lineCount < 1) return null;
+      const startLine = editorLineForReferenceLine(range.start, editor, lineCount);
+      const endLine = editorLineForReferenceLine(range.end, editor, lineCount);
+      const startText = editorLineText(editor, startLine);
+      const endText = editorLineText(editor, endLine);
+      const from = {
+        line: startLine,
+        ch: range.startColumn ? utf16OffsetForColumn(startText, range.startColumn) : 0
+      };
+      const to = {
+        line: endLine,
+        // An inclusive end column ends after its last character.
+        ch: range.endColumn ? utf16OffsetForColumn(endText, range.endColumn + 1) : endText.length
+      };
+      return { from, to };
+    }
+    function canvasNodeEditor2(node) {
+      if (!node || typeof node !== "object") return null;
+      const child = node.child && typeof node.child === "object" ? node.child : null;
+      for (const candidate of [node.editor, child && child.editor]) {
+        if (candidate && typeof candidate === "object" && typeof candidate.getLine === "function" && typeof candidate.lineCount === "function") {
+          return candidate;
+        }
+      }
+      return null;
+    }
+    function canvasNodeIsEditing2(node) {
+      if (!node || typeof node !== "object") return null;
+      if (typeof node.editing === "boolean") return node.editing;
+      if (typeof node.isEditing === "boolean") return node.isEditing;
+      return null;
+    }
+    function readCanvasTextSelection2(view) {
+      const canvas = view && view.canvas;
+      if (!canvas || typeof canvas !== "object" || !(canvas.nodes instanceof Map)) return null;
+      for (const [id, node] of canvas.nodes) {
+        if (typeof id !== "string" || !node || node.type !== "text") continue;
+        if (canvasNodeIsEditing2(node) !== true) continue;
+        const editor = canvasNodeEditor2(node);
+        if (!editor || typeof editor.getSelection !== "function" || typeof editor.getCursor !== "function") continue;
+        if (!editor.getSelection()) continue;
+        const range = selectionReferenceRange2(editor, editor.getCursor("from"), editor.getCursor("to"));
+        if (range) return { node: id, range };
+      }
+      return null;
     }
     function readCanvasSelection2(view) {
       const canvas = view && view.canvas;
@@ -23740,7 +23860,10 @@ var require_uid = __commonJS({
       MAX_REFERENCE_NODES,
       UID_PATTERN,
       buildObtsReference: buildObtsReference2,
+      canvasNodeEditor: canvasNodeEditor2,
+      canvasNodeIsEditing: canvasNodeIsEditing2,
       canvasUid: canvasUid2,
+      editorPositionsForRange: editorPositionsForRange2,
       fileUidMetadata: fileUidMetadata2,
       isUid: isUid2,
       markdownUid: markdownUid2,
@@ -23749,7 +23872,9 @@ var require_uid = __commonJS({
       parseObtsReference,
       planDuplicateUids: planDuplicateUids2,
       readCanvasSelection: readCanvasSelection2,
-      selectionLines: selectionLines2,
+      readCanvasTextSelection: readCanvasTextSelection2,
+      referenceLineOffset,
+      selectionReferenceRange: selectionReferenceRange2,
       serializeCanvas,
       uidAssignmentDecision: uidAssignmentDecision2,
       uidFileKind: uidFileKind2,
@@ -23780,7 +23905,10 @@ var { createRootIgnorePolicy, MAX_ROOT_IGNORE_BYTES } = require_rootIgnore();
 var { findUnportablePaths, isRestrictedNamePlatform, segmentHasReservedCharacters } = require_namePortability();
 var {
   buildObtsReference,
+  canvasNodeEditor,
+  canvasNodeIsEditing,
   canvasUid,
+  editorPositionsForRange,
   fileUidMetadata,
   isUid,
   markdownUid,
@@ -23788,14 +23916,15 @@ var {
   parseObtsParams,
   planDuplicateUids,
   readCanvasSelection,
-  selectionLines,
+  readCanvasTextSelection,
+  selectionReferenceRange,
   uidAssignmentDecision,
   uidFileKind,
   withCanvasUid,
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.8.1";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.0";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -24450,10 +24579,11 @@ module.exports = class ObtsPlugin extends Plugin {
     return outcome;
   }
   /**
-   * obts#80: "Copy obts reference" builds the link that names this file, its
-   * selected lines or its selected canvas nodes, and puts it on the clipboard.
-   * A file without a uid gets one on the spot, because a path reference dies at
-   * the next rename.
+   * obts#80: "Copy obts reference" builds the link that names this file and what
+   * is selected in it — whole lines, an exact character range, a canvas text
+   * node's text, or a set of canvas nodes — and puts it on the clipboard. A file
+   * without a uid gets one on the spot, because a path reference dies at the
+   * next rename.
    */
   async copyObtsReference(context = {}) {
     const file = context.file || this.obtsReferenceFile(context);
@@ -24479,7 +24609,7 @@ module.exports = class ObtsPlugin extends Plugin {
       new Notice(`obts: could not use the clipboard. The reference is ${reference.link}`, 15e3);
       return;
     }
-    const selection = reference.lines ? ` (lines ${reference.lines.start}-${reference.lines.end})` : reference.nodes && reference.nodes.length > 0 ? ` (${reference.nodes.length} node${reference.nodes.length === 1 ? "" : "s"})` : "";
+    const selection = reference.nodes && reference.lines ? " (text in a canvas node)" : reference.lines ? ` (${describeReferenceRange(reference.lines)})` : reference.nodes && reference.nodes.length > 0 ? ` (${reference.nodes.length} node${reference.nodes.length === 1 ? "" : "s"})` : "";
     new Notice(`obts: copied the reference to ${file.path}${selection}.`, 8e3);
   }
   obtsReferenceFile(context) {
@@ -24506,8 +24636,18 @@ module.exports = class ObtsPlugin extends Plugin {
         new Notice(`obts: added a uid to ${file.path}.`, 8e3);
       }
     }
-    const lines = kind === "md" ? this.selectionLinesFor(context) : null;
-    const nodes = kind === "canvas" ? this.canvasSelectionFor(context.view || this.activeLeafView()) : null;
+    const view = context.view || this.activeLeafView();
+    let lines = kind === "md" ? this.selectionRangeFor(context) : null;
+    let nodes = null;
+    if (kind === "canvas") {
+      const text = this.canvasTextSelectionFor(view);
+      if (text) {
+        lines = text.range;
+        nodes = [text.node];
+      } else {
+        nodes = this.canvasSelectionFor(view);
+      }
+    }
     return {
       uid,
       lines,
@@ -24517,11 +24657,11 @@ module.exports = class ObtsPlugin extends Plugin {
       link: buildObtsReference({ uid, path: file.path, lines: lines || void 0, nodes: nodes && nodes.length > 0 ? nodes : void 0 })
     };
   }
-  selectionLinesFor(context) {
+  selectionRangeFor(context) {
     const editor = context.editor || this.selectionEditor();
     if (!editor || typeof editor.getCursor !== "function" || typeof editor.getSelection !== "function") return null;
     if (!editor.getSelection()) return null;
-    return selectionLines(editor.getCursor("from"), editor.getCursor("to"));
+    return selectionReferenceRange(editor, editor.getCursor("from"), editor.getCursor("to"));
   }
   selectionEditor() {
     const view = this.activeLeafView();
@@ -24541,6 +24681,10 @@ module.exports = class ObtsPlugin extends Plugin {
       return null;
     }
     return nodes;
+  }
+  canvasTextSelectionFor(view) {
+    if (!view || typeof view.getViewType !== "function" || view.getViewType() !== "canvas") return null;
+    return readCanvasTextSelection(view);
   }
   /** Opens the file a reference names, then its line range or canvas nodes. */
   async handleObtsReference(params) {
@@ -24563,8 +24707,13 @@ module.exports = class ObtsPlugin extends Plugin {
     }
     const leaf = this.app.workspace.getLeaf(false);
     await leaf.openFile(file);
-    if (reference.lines) await this.selectReferenceLines(leaf, reference.lines);
-    if (reference.nodes) await this.selectReferenceNodes(leaf, reference.nodes);
+    if (reference.lines && reference.nodes && reference.nodes.length === 1) {
+      await this.selectReferenceNodeText(leaf, reference.nodes[0], reference.lines);
+    } else if (reference.lines) {
+      await this.selectReferenceLines(leaf, reference.lines);
+    } else if (reference.nodes) {
+      await this.selectReferenceNodes(leaf, reference.nodes);
+    }
   }
   // A `path` reference names one vault path, exactly as the bridge resolves it.
   // Falling back to Obsidian's link resolution would open a different file than
@@ -24610,6 +24759,7 @@ module.exports = class ObtsPlugin extends Plugin {
     }
     return matches.sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
   }
+  /** Selects a reference's line or character range in the open editor. */
   async selectReferenceLines(leaf, lines) {
     const view = leaf && leaf.view;
     const editor = view && view.editor;
@@ -24617,37 +24767,117 @@ module.exports = class ObtsPlugin extends Plugin {
       new Notice("obts: that reference selects lines, but the file is not open in an editor.", 15e3);
       return;
     }
-    const lineCount = typeof editor.lineCount === "function" ? editor.lineCount() : null;
-    const lastLine = Number.isFinite(lineCount) && lineCount > 0 ? Math.min(lines.end, lineCount) - 1 : lines.end - 1;
-    const from = { line: Math.max(0, Math.min(lines.start - 1, lastLine)), ch: 0 };
-    const to = { line: Math.max(0, lastLine), ch: typeof editor.getLine === "function" ? (editor.getLine(Math.max(0, lastLine)) || "").length : 0 };
-    editor.setSelection(from, to);
-    if (typeof editor.scrollIntoView === "function") editor.scrollIntoView({ from, to }, true);
+    const positions = editorPositionsForRange(editor, lines);
+    if (!positions) {
+      new Notice("obts: this Obsidian version does not let obts select that range in the editor.", 15e3);
+      return;
+    }
+    editor.setSelection(positions.from, positions.to);
+    if (typeof editor.scrollIntoView === "function") editor.scrollIntoView(positions, true);
     if (typeof view.focus === "function") view.focus();
   }
   async selectReferenceNodes(leaf, ids) {
-    const deadline = Date.now() + 2e3;
-    while (Date.now() < deadline && !(leaf && leaf.view && leaf.view.canvas)) {
-      await new Promise((resolve) => window.setTimeout(resolve, 25));
-    }
-    const canvas = leaf && leaf.view && leaf.view.canvas;
-    if (!canvas || typeof canvas !== "object") {
+    const canvas = await this.canvasFor(leaf);
+    if (!canvas) {
       new Notice("obts: that reference selects canvas nodes, but the canvas is not open.", 15e3);
       return;
     }
     const known = canvas.nodes instanceof Map ? [...canvas.nodes.keys()] : null;
     const missing = known ? ids.filter((id) => !known.includes(id)) : [];
     const found = known ? ids.filter((id) => known.includes(id)) : ids;
-    if (typeof canvas.selectOnly === "function") canvas.selectOnly(found);
-    else if (canvas.selection instanceof Set) {
-      canvas.selection.clear();
-      for (const id of found) canvas.selection.add(id);
-      if (typeof canvas.requestSave === "function") canvas.requestSave();
-    } else {
+    if (!this.selectCanvasNodes(canvas, found)) {
       new Notice("obts: this Obsidian version does not let obts select canvas nodes.", 15e3);
       return;
     }
     if (missing.length > 0) new Notice(`obts: ${missing.length} of ${ids.length} selected nodes are not on this canvas.`, 15e3);
+  }
+  /**
+   * Selects a range inside one canvas text node: the node, its edit mode and
+   * then the range in the node's own editor. Obsidian publishes none of that, so
+   * every member is feature-detected and anything unexpected selects the node
+   * alone with a notice, which is the same fallback as an unreadable selection.
+   */
+  async selectReferenceNodeText(leaf, nodeId, lines) {
+    const canvas = await this.canvasFor(leaf);
+    if (!canvas) {
+      new Notice("obts: that reference selects text in a canvas node, but the canvas is not open.", 15e3);
+      return;
+    }
+    const node = canvas.nodes instanceof Map ? canvas.nodes.get(nodeId) : void 0;
+    const selectNodeOnly = (message) => {
+      this.selectCanvasNodes(canvas, [nodeId]);
+      new Notice(message, 15e3);
+    };
+    if (!node || typeof node !== "object" || node.type !== "text") {
+      selectNodeOnly(`obts: node ${nodeId} is not a text node, so obts selected the node instead of text inside it.`);
+      return;
+    }
+    this.selectCanvasNodes(canvas, [nodeId]);
+    if (!this.startCanvasNodeEditing(canvas, node)) {
+      selectNodeOnly(`obts: this Obsidian version does not let obts select text inside a canvas node, so it selected node ${nodeId} instead.`);
+      return;
+    }
+    const editor = await this.canvasNodeEditorFor(node);
+    const positions = editor && typeof editor.setSelection === "function" ? editorPositionsForRange(editor, lines) : null;
+    if (!positions) {
+      selectNodeOnly(`obts: this Obsidian version does not let obts select text inside a canvas node, so it selected node ${nodeId} instead.`);
+      return;
+    }
+    editor.setSelection(positions.from, positions.to);
+    if (typeof editor.scrollIntoView === "function") editor.scrollIntoView(positions, true);
+    if (typeof editor.focus === "function") editor.focus();
+  }
+  /** The open canvas of a leaf, waiting for it when the view is still mounting. */
+  async canvasFor(leaf) {
+    const deadline = Date.now() + 2e3;
+    while (Date.now() < deadline && !(leaf && leaf.view && leaf.view.canvas)) {
+      await new Promise((resolve) => window.setTimeout(resolve, 25));
+    }
+    const canvas = leaf && leaf.view && leaf.view.canvas;
+    return canvas && typeof canvas === "object" ? canvas : null;
+  }
+  /** Selects canvas nodes through whichever internal entry point exists. */
+  selectCanvasNodes(canvas, ids) {
+    if (typeof canvas.selectOnly === "function") {
+      canvas.selectOnly(ids);
+      return true;
+    }
+    if (canvas.selection instanceof Set) {
+      canvas.selection.clear();
+      for (const id of ids) canvas.selection.add(id);
+      if (typeof canvas.requestSave === "function") canvas.requestSave();
+      return true;
+    }
+    return false;
+  }
+  /** Puts a canvas node into editing mode through whichever entry point exists. */
+  startCanvasNodeEditing(canvas, node) {
+    if (canvasNodeIsEditing(node) === true) return true;
+    const candidates = [
+      [node.startEditing, node],
+      [node.edit, node],
+      [canvas.startEditing, canvas, node]
+    ];
+    for (const [method, self, argument] of candidates) {
+      if (typeof method !== "function") continue;
+      try {
+        method.call(self, argument);
+        return true;
+      } catch {
+        continue;
+      }
+    }
+    return false;
+  }
+  /** The node's embedded editor, waiting for it while Obsidian creates it. */
+  async canvasNodeEditorFor(node) {
+    const deadline = Date.now() + 2e3;
+    let editor = canvasNodeEditor(node);
+    while (!editor && Date.now() < deadline) {
+      await new Promise((resolve) => window.setTimeout(resolve, 25));
+      editor = canvasNodeEditor(node);
+    }
+    return editor;
   }
   retirePathMutationGate() {
     const lease = operationRegistry().get(this.app.vault.adapter);
@@ -38071,6 +38301,12 @@ function isReportableOperationStatus(label) {
 }
 function shouldShowRoutineStatusNotice(label) {
   return !isPersistentAttentionStatus(statusBaseLabel(label));
+}
+function describeReferenceRange(range) {
+  if (range.startColumn === null || range.startColumn === void 0) {
+    return range.start === range.end ? `lines ${range.start}` : `lines ${range.start}-${range.end}`;
+  }
+  return `characters ${range.start}:${range.startColumn}-${range.end}:${range.endColumn}`;
 }
 function samePairedDeviceState(left, right) {
   return Boolean(
