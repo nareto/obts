@@ -97,9 +97,11 @@ obsidian://obts?uid=01JF8Z3T9K4Q7X2V6MB1NC5RTA&vault=Notes
 
 ### Line ranges
 
-Line numbers are **body** lines, 1-based and inclusive: Obsidian's editor hides frontmatter, so the
-plugin counts the lines the user sees. A range that runs past the end of the file is clamped to the
-last line rather than rejected, and a read reports `truncated: true`.
+Line numbers are **file** lines, 1-based and inclusive: line 1 is the file's first line, frontmatter
+included, which is the first line Obsidian's editor shows and the first line of the `content` the same
+read returns. A reference therefore counts the same lines as the editor it was copied from, even when a
+note carries frontmatter. A range that runs past the end of the file is clamped to the last line rather
+than rejected, and a read reports `truncated: true`.
 
 A character range such as `12:5-12:80` names characters 5 through 80 of line 12, both inclusive: one
 sentence instead of its whole paragraph. Columns are 1-based and counted in **Unicode code points**, not

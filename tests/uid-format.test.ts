@@ -447,10 +447,14 @@ describe('editor positions of a reference range', () => {
     expect(editorPositionsForRange({ lineCount: () => 0, getLine: () => '' }, wholeLines(1, 1))).toBeNull();
   });
 
-  it('reads the line base from one place', () => {
-    // Today an editor line is its reference line. The frontmatter base is a
-    // product decision that lives only in referenceLineOffset.
-    expect(referenceLineOffset(editorOf('a\nb'))).toBe(0);
+  it('counts file lines, frontmatter included', () => {
+    // Line 1 of the file is line 1 of the editor, the opening `---`, so the
+    // reference base is 0 and the conversion is the identity.
+    const editor = editorOf('---\nuid: 01JF8Z3T9K4Q7X2V6MB1NC5RTA\n---\nbody');
+    expect(referenceLineOffset(editor)).toBe(0);
+    expect(selectionReferenceRange(editor, { line: 0, ch: 0 }, { line: 1, ch: 0 })).toEqual(wholeLines(1, 1));
+    expect(selectionReferenceRange(editor, { line: 3, ch: 0 }, { line: 3, ch: 4 })).toEqual(wholeLines(4, 4));
+    expect(editorPositionsForRange(editor, wholeLines(1, 1))).toEqual({ from: { line: 0, ch: 0 }, to: { line: 0, ch: 3 } });
   });
 });
 

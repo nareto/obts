@@ -2929,7 +2929,9 @@ mod reference_api_tests {
             &fixture.app,
             &format!(
                 "/api/v1/vault-files/{}",
-                urlencoding::encode(&format!("obsidian://obts?uid={NOTE_UID}&lines=1:3-1:6"))
+                // The note's "# Plan" heading is line 5 of the file: the
+                // frontmatter takes lines 1 to 3 and line 4 is blank.
+                urlencoding::encode(&format!("obsidian://obts?uid={NOTE_UID}&lines=5:3-5:6"))
             ),
             &[],
         )
@@ -2937,8 +2939,8 @@ mod reference_api_tests {
         assert_eq!(status, StatusCode::OK);
         let body: Value = serde_json::from_slice(&body).expect("json body");
         assert_eq!(body["selection"]["kind"], "lines");
-        assert_eq!(body["selection"]["start"], 1);
-        assert_eq!(body["selection"]["end"], 1);
+        assert_eq!(body["selection"]["start"], 5);
+        assert_eq!(body["selection"]["end"], 5);
         assert_eq!(body["selection"]["start_column"], 3);
         assert_eq!(body["selection"]["end_column"], 6);
         assert_eq!(body["selection"]["text"], "Plan");

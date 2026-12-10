@@ -2972,8 +2972,8 @@ impl VaultBridgeService {
                             .to_string(),
                     ));
                 }
-                let text = crate::selection::reference_text(&file.content, file.file_type);
-                let slice = crate::selection::slice(&text, *lines);
+                let text = crate::selection::reference_text(&file.content);
+                let slice = crate::selection::slice(text, *lines);
                 Ok(Some(SelectionResult::Lines {
                     start: slice.start,
                     end: slice.end,
@@ -6552,7 +6552,73 @@ mod reference_tests {
     }
 
     #[tokio::test]
-    async fn reference_line_selection_clamps_at_the_end_of_the_body() {
+    async fn reference_line_selection_counts_the_files_own_lines() {
+        let vault = vault().await;
+        // The file is the frontmatter, a blank line, then the body, so line 1 is
+        // the opening delimiter exactly as an Obsidian editor shows it.
+        let content = note_with_uid(NOTE_UID, "# Plan\n\nline two");
+        vault.file("Areas/Project/Plan.md", &content).await;
+
+        let selected = |range: &'static str| {
+            let vault = &vault;
+            async move {
+                let resolved = vault
+                    .service
+                    .resolve_file_reference(
+                        &admin(),
+                        &format!("obsidian://obts?uid={NOTE_UID}&lines={range}"),
+                    )
+                    .await
+                    .unwrap();
+                vault
+                    .service
+                    .read_vault_file(&admin(), resolved, VaultFileReadOptions::default())
+                    .await
+                    .unwrap()
+                    .read
+                    .selection
+                    .expect("a selection")
+            }
+        };
+
+        assert_eq!(
+            selected("1-1").await,
+            SelectionResult::Lines {
+                start: 1,
+                end: 1,
+                start_column: None,
+                end_column: None,
+                text: "---".to_string(),
+                truncated: false,
+            }
+        );
+        assert_eq!(
+            selected("2").await,
+            SelectionResult::Lines {
+                start: 2,
+                end: 2,
+                start_column: None,
+                end_column: None,
+                text: format!("uid: {NOTE_UID}"),
+                truncated: false,
+            }
+        );
+        // The body starts at line 5, because the frontmatter is lines 1 to 3.
+        assert_eq!(
+            selected("5").await,
+            SelectionResult::Lines {
+                start: 5,
+                end: 5,
+                start_column: None,
+                end_column: None,
+                text: "# Plan".to_string(),
+                truncated: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn reference_line_selection_clamps_at_the_end_of_the_file() {
         let vault = vault().await;
         let body = "# Plan\n\nline two\nline three\nline four";
         vault
@@ -6584,10 +6650,10 @@ mod reference_tests {
             read.read.selection,
             Some(SelectionResult::Lines {
                 start: 2,
-                end: 5,
+                end: 9,
                 start_column: None,
                 end_column: None,
-                text: "\nline two\nline three\nline four".to_string(),
+                text: format!("uid: {NOTE_UID}\n---\n\n# Plan\n\nline two\nline three\nline four"),
                 truncated: true,
             })
         );
@@ -6696,13 +6762,15 @@ mod reference_tests {
             }
         };
 
+        // Line numbers are the file's own, so the note's first body line is line
+        // 5: the frontmatter takes lines 1 to 3 and line 4 is blank.
         // Columns count code points, so "é" is one column and the emoji is one
         // column although it is two UTF-16 units.
         assert_eq!(
-            selected("1:5-1:8").await,
+            selected("5:5-5:8").await,
             SelectionResult::Lines {
-                start: 1,
-                end: 1,
+                start: 5,
+                end: 5,
                 start_column: Some(5),
                 end_column: Some(8),
                 text: "café".to_string(),
@@ -6710,24 +6778,23 @@ mod reference_tests {
             }
         );
         assert_eq!(
-            selected("1:10-2:6").await,
+            selected("5:10-6:6").await,
             SelectionResult::Lines {
-                start: 1,
-                end: 2,
+                start: 5,
+                end: 6,
                 start_column: Some(10),
                 end_column: Some(6),
                 text: "😀 marks the spot\nsecond".to_string(),
                 truncated: false,
             }
         );
-        // The frontmatter is not part of the counted lines, so line 3 is the
-        // note's third body line. A column past the line clamps and says so.
-        let clamped = selected("1:8-1:99").await;
+        // A column past the line clamps and says so.
+        let clamped = selected("5:8-5:99").await;
         assert_eq!(
             clamped,
             SelectionResult::Lines {
-                start: 1,
-                end: 1,
+                start: 5,
+                end: 5,
                 start_column: Some(8),
                 end_column: Some(25),
                 text: "é 😀 marks the spot".to_string(),
@@ -6735,13 +6802,25 @@ mod reference_tests {
             }
         );
         assert_eq!(
-            selected("3:1-3:5").await,
+            selected("7:1-7:5").await,
             SelectionResult::Lines {
-                start: 3,
-                end: 3,
+                start: 7,
+                end: 7,
                 start_column: Some(1),
                 end_column: Some(5),
                 text: "third".to_string(),
+                truncated: false,
+            }
+        );
+        // The frontmatter itself is selectable: line 1 is the opening delimiter.
+        assert_eq!(
+            selected("1:1-1:3").await,
+            SelectionResult::Lines {
+                start: 1,
+                end: 1,
+                start_column: Some(1),
+                end_column: Some(3),
+                text: "---".to_string(),
                 truncated: false,
             }
         );

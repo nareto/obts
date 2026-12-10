@@ -163,8 +163,8 @@ pub(crate) fn openapi_spec() -> Value {
                     "required": ["kind"],
                     "properties": {
                         "kind": {"type": "string", "enum": ["lines", "node_text", "nodes"]},
-                        "start": {"type": "integer", "minimum": 1, "description": "First selected line, 1-based and inclusive (lines, node_text). A node_text range counts lines of that node's text."},
-                        "end": {"type": "integer", "minimum": 1, "description": "Last selected line, inclusive (lines, node_text)."},
+                        "start": {"type": "integer", "minimum": 1, "description": "First selected line, 1-based and inclusive (lines, node_text). A line is a line of the file, frontmatter included, so line 1 is the file's first line, as in Obsidian's editor and in `content`; a node_text range counts lines of that node's text instead."},
+                        "end": {"type": "integer", "minimum": 1, "description": "Last selected line, inclusive (lines, node_text), counted the same way as `start`."},
                         "start_column": {"type": "integer", "minimum": 1, "description": "First selected column of `start`, 1-based and inclusive, counted in Unicode code points (lines, node_text). Absent when the reference selected whole lines."},
                         "end_column": {"type": "integer", "minimum": 1, "description": "Last selected column of `end`, inclusive, counted in Unicode code points (lines, node_text). Absent when the reference selected whole lines."},
                         "text": {"type": "string", "description": "The exact selected text (lines, node_text)."},

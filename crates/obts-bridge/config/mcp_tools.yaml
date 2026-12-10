@@ -212,7 +212,7 @@ tools:
 
   - id: get_vault_file
     name: get_vault_file
-    description: "Read one vault file: Markdown, Bases, canvas, opaque bytes, or a `png`/`jpg`/`jpeg`/`gif`/`webp` image. `id` is a vault path, bare uid or `obsidian://obts` reference; `raw: true` skips embedded image stripping. A read returns `uid`, `content` and the whole-file `revision`; a selection returns `selection` instead of `content` unless `include_content`. `lines` selects whole lines (`12-18`), a code-point range (`12:5-12:80`), or, with one `nodes` id, text in that node. Non-UTF-8 bytes come back as `encoding: base64` in `content_base64`, refused above 1 MiB, so read those over REST. A 404 means missing or unreadable. Example: `{ \"id\": \"Areas/Board.canvas\", \"include_images\": true }`."
+    description: "Read one vault file: Markdown, Bases, canvas, opaque bytes, or a `png`/`jpg`/`jpeg`/`gif`/`webp` image. `id` is a vault path, bare uid or `obsidian://obts` reference; `raw: true` skips embedded image stripping. A read returns `uid`, `content` and the whole-file `revision`; a selection returns `selection` instead of `content` unless `include_content`. `lines` selects lines of the file, frontmatter included (`12`, `12-18`, `12:5-12:80`), or, with one `nodes` id, text in that node. Non-UTF-8 bytes come back as `encoding: base64` in `content_base64`, refused above 1 MiB; read those over REST. A 404 means missing or unreadable. Example: `{ \"id\": \"Areas/Board.canvas\", \"include_images\": true }`."
     inputSchema:
       type: object
       properties:

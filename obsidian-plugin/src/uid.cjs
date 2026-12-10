@@ -493,11 +493,11 @@ function validateNodeIds(ids) {
 /**
  * How many editor lines a reference line number does not count.
  *
- * The reference counts body lines, because the Bridge reads a note's body with
- * its frontmatter removed, while Obsidian's editor renders the frontmatter as
- * lines of its own. Both directions of that conversion read this one value, so
- * the agreement is settled here and nowhere else. While it is 0 an editor line is
- * its reference line, which is what the two sides do today.
+ * A reference line number is a file line: line 1 is the file's first line,
+ * frontmatter included, which is the first line Obsidian's editor shows and the
+ * first line of the `content` the Bridge returns. An editor line is therefore its
+ * reference line, and both directions of that conversion read this one value, so
+ * the agreement is settled here and nowhere else.
  */
 function referenceLineOffset(editor) {
   return 0;

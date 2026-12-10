@@ -1,27 +1,22 @@
 //! The exact text a reference's `lines=` selection names.
 //!
-//! A reference line number counts the text that reference indexes: body lines for
-//! Markdown, because Obsidian's editor hides the frontmatter, and every line of a
-//! Bases file or of a canvas node's `text`. Columns count Unicode code points,
-//! 1-based and inclusive at both ends, so a selection is the characters a client
-//! saw rather than a byte or UTF-16 offset. Ranges are clamped to the text they
-//! are applied to and report that they were, because a reference ages.
+//! A reference line number is a line of the file: line 1 is the file's first
+//! line, frontmatter included, which is the line Obsidian's editor shows first
+//! and the line the read's own `content` carries. A canvas node's text counts the
+//! same way from its own first line. Columns count Unicode code points, 1-based
+//! and inclusive at both ends, so a selection is the characters a client saw
+//! rather than a byte or UTF-16 offset. Ranges are clamped to the text they are
+//! applied to and report that they were, because a reference ages.
 
-use std::borrow::Cow;
-
-use crate::new_note::NewNoteFileType;
 use crate::reference::LineRange;
 
 /// The text a reference's line numbers index into.
 ///
-/// This is the one place that decides where a reference's line 1 starts, so the
-/// counting can change here alone.
-pub fn reference_text<'a>(content: &'a str, file_type: NewNoteFileType) -> Cow<'a, str> {
-    if file_type.is_markdown() {
-        Cow::Owned(crate::markdown::parse_frontmatter(content).1)
-    } else {
-        Cow::Borrowed(content)
-    }
+/// Line 1 is the file's first line, frontmatter included: the counting an
+/// Obsidian editor uses and the counting the read's own `content` has. This is
+/// the one place that decides where a reference's line 1 starts.
+pub fn reference_text(content: &str) -> &str {
+    content
 }
 
 /// The selected text, with the range it actually covered after clamping.
@@ -123,18 +118,17 @@ mod tests {
     }
 
     #[test]
-    fn a_note_indexes_the_body_lines_the_editor_shows() {
-        let note = "---\nuid: 01JF8Z3T9K4Q7X2V6MB1NC5RTA\n---\n# Plan\nsecond line\n";
-        let body = reference_text(note, NewNoteFileType::Md);
-        assert_eq!(body.as_ref(), "# Plan\nsecond line\n");
-        assert_eq!(slice_lines(&body, 1, 1).text, "# Plan");
-
-        let base = "views:\n  - type: table\n";
+    fn a_note_indexes_the_files_own_lines_frontmatter_included() {
+        let note = "---\nuid: 01JF8Z3T9K4Q7X2V6MB1NC5RTA\ntags: [a]\n---\n# Plan\nsecond line\n";
+        let text = reference_text(note);
+        assert_eq!(text, note, "line 1 is the file's first line");
+        assert_eq!(slice_lines(text, 1, 1).text, "---");
         assert_eq!(
-            reference_text(base, NewNoteFileType::Base).as_ref(),
-            base,
-            "a Bases file has no frontmatter to skip"
+            slice_lines(text, 2, 2).text,
+            "uid: 01JF8Z3T9K4Q7X2V6MB1NC5RTA"
         );
+        assert_eq!(slice_lines(text, 5, 5).text, "# Plan");
+        assert_eq!(slice_characters(text, 1, 1, 1, 3).text, "---");
     }
 
     #[test]
