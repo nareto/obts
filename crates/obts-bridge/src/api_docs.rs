@@ -159,14 +159,17 @@ pub(crate) fn openapi_spec() -> Value {
                 },
                 "VaultFileSelection": {
                     "type": "object",
-                    "description": "The part of the file an `obsidian://obts` reference selected. `content` stays whole-file or is omitted.",
+                    "description": "The part of the file an `obsidian://obts` reference selected. `content` stays whole-file or is omitted. A range is clamped to the text it applies to rather than rejected, and `truncated` reports that.",
                     "required": ["kind"],
                     "properties": {
-                        "kind": {"type": "string", "enum": ["lines", "nodes"]},
-                        "start": {"type": "integer", "minimum": 1, "description": "First selected body line, 1-based and inclusive (lines)."},
-                        "end": {"type": "integer", "minimum": 1, "description": "Last selected body line, inclusive (lines)."},
-                        "text": {"type": "string", "description": "The exact selected lines (lines)."},
-                        "truncated": {"type": "boolean", "description": "The requested range extended past the end of the file (lines)."},
+                        "kind": {"type": "string", "enum": ["lines", "node_text", "nodes"]},
+                        "start": {"type": "integer", "minimum": 1, "description": "First selected line, 1-based and inclusive (lines, node_text). A node_text range counts lines of that node's text."},
+                        "end": {"type": "integer", "minimum": 1, "description": "Last selected line, inclusive (lines, node_text)."},
+                        "start_column": {"type": "integer", "minimum": 1, "description": "First selected column of `start`, 1-based and inclusive, counted in Unicode code points (lines, node_text). Absent when the reference selected whole lines."},
+                        "end_column": {"type": "integer", "minimum": 1, "description": "Last selected column of `end`, inclusive, counted in Unicode code points (lines, node_text). Absent when the reference selected whole lines."},
+                        "text": {"type": "string", "description": "The exact selected text (lines, node_text)."},
+                        "truncated": {"type": "boolean", "description": "The requested range extended past the end of the text or of its lines (lines, node_text)."},
+                        "node_id": {"type": "string", "description": "The canvas node whose `text` was selected (node_text)."},
                         "nodes": {"type": "array", "items": {}, "description": "Selected canvas node objects in document order (nodes)."},
                         "edges": {"type": "array", "items": {}, "description": "Canvas edges whose both endpoints are selected (nodes)."},
                         "missing_nodes": {"type": "array", "items": {"type": "string"}, "description": "Requested canvas node ids the file no longer carries (nodes)."}
@@ -1481,7 +1484,7 @@ pub(crate) fn openapi_spec() -> Value {
                 "get": {
                     "tags": ["obts_bridge"],
                     "summary": "Read a raw vault file or an image attachment",
-                    "description": "`id` is a percent-encoded vault path, a bare 26-character uid, or an `obsidian://obts?uid=...|path=...&lines=...|nodes=...` reference. Any file the bridge does not parse is readable too, as `file_type: other` with `encoding: base64` and `content_base64` when its bytes are not valid UTF-8; its `revision` is the whole-file revision a later replace sends back as `expected_revision`, and a path that is not there is the ordinary `404`. A `png`/`jpg`/`jpeg`/`gif`/`webp` attachment returns its bytes with the matching `Content-Type` and an `ETag`.",
+                    "description": "`id` is a percent-encoded vault path, a bare 26-character uid, or an `obsidian://obts?uid=...|path=...&lines=...|nodes=...` reference. A `lines` value is a line number, a line range, or an exact character range such as `12:5-12:80`; with exactly one `nodes` id it addresses that canvas node's text instead of the file. Any file the bridge does not parse is readable too, as `file_type: other` with `encoding: base64` and `content_base64` when its bytes are not valid UTF-8; its `revision` is the whole-file revision a later replace sends back as `expected_revision`, and a path that is not there is the ordinary `404`. A `png`/`jpg`/`jpeg`/`gif`/`webp` attachment returns its bytes with the matching `Content-Type` and an `ETag`.",
                     "security": [{"api_key": []}],
                     "parameters": [
                         {
@@ -1506,7 +1509,7 @@ pub(crate) fn openapi_spec() -> Value {
                     "responses": {
                         "200": read_json_response("#/components/schemas/VaultFile", "Raw vault file, or image bytes with their content type"),
                         "304": {"description": "The image ETag matches If-None-Match", "headers": {"ETag": {"schema": {"type": "string"}}}},
-                        "400": json_response("#/components/schemas/ApiError", "Malformed reference, or a selection on a surface that takes the whole file"),
+                        "400": json_response("#/components/schemas/ApiError", "Malformed reference, a selection on a surface that takes the whole file, or a canvas node a text range cannot address"),
                         "401": json_response("#/components/schemas/ApiError", "Missing or invalid API key"),
                         "404": json_response("#/components/schemas/ApiError", "File not found, not visible, or referenced by a file this context cannot read"),
                         "409": json_response("#/components/schemas/ApiError", "The uid is ambiguous: several readable files carry it"),
