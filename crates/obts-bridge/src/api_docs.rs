@@ -607,7 +607,7 @@ pub(crate) fn openapi_spec() -> Value {
                             "properties": {
                                 "op": {"type": "string", "const": "move_file"},
                                 "id": {"type": "string", "description": "File ID: a vault-relative path, a bare 26-character uid, or an obsidian://obts reference without a selection, resolved against the vault as it stands before this batch."},
-                                "to_folder": {"type": "string"},
+                                "to_folder": {"type": "string", "description": "Destination folder that exists or is created earlier in the batch; \"\" or \"/\" is the vault root."},
                                 "expected_revision": {"type": "string"}
                             }
                         },
@@ -639,7 +639,7 @@ pub(crate) fn openapi_spec() -> Value {
                             "properties": {
                                 "op": {"type": "string", "const": "move_folder"},
                                 "path": {"type": "string"},
-                                "parent": {"type": "string"}
+                                "parent": {"type": "string", "description": "Destination parent folder; \"\" or \"/\" moves the folder to the top level."}
                             }
                         },
                         {
@@ -742,7 +742,7 @@ pub(crate) fn openapi_spec() -> Value {
                     "required": ["id", "to_folder"],
                     "properties": {
                         "id": {"type": "string", "description": "File ID: a vault-relative path, a bare 26-character uid, or an obsidian://obts reference without a lines or nodes selection."},
-                        "to_folder": {"type": "string", "description": "Existing destination folder."},
+                        "to_folder": {"type": "string", "description": "Existing destination folder; \"\" or \"/\" is the vault root."},
                         "expected_revision": {"type": "string", "pattern": "^v1:sha256:[0-9a-f]{64}$", "description": "Optional revision of the source bytes."}
                     }
                 },
@@ -798,7 +798,7 @@ pub(crate) fn openapi_spec() -> Value {
                     "required": ["path", "parent"],
                     "properties": {
                         "path": {"type": "string"},
-                        "parent": {"type": "string", "description": "Existing destination parent folder."}
+                        "parent": {"type": "string", "description": "Existing destination parent folder; \"\" or \"/\" moves the folder to the top level."}
                     }
                 },
                 "VaultFileRelocationResponse": {

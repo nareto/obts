@@ -782,6 +782,33 @@ mod tests {
     }
 
     #[test]
+    fn the_vault_root_is_the_empty_folder_path_at_depth_zero() {
+        let root = folder("");
+        assert_eq!(path_depth(""), 0);
+        assert!(AccessMatcher::allow_all().matches_target(root, "agent", Utc::now()));
+        assert!(AccessMatcher::default().matches_target(root, "agent", Utc::now()));
+        // `min_depth: 1` is how a context is kept off the root.
+        let below_root = AccessMatcher {
+            min_depth: Some(1),
+            ..AccessMatcher::default()
+        };
+        assert!(!below_root.matches_target(root, "agent", Utc::now()));
+        assert!(below_root.matches_target(folder("Areas"), "agent", Utc::now()));
+        let in_areas = AccessMatcher {
+            path_prefix: Some("Areas".to_string()),
+            ..AccessMatcher::default()
+        };
+        assert!(!in_areas.matches_target(root, "agent", Utc::now()));
+        // A glob that matches every path matches the root too, so a glob is no
+        // way to exclude it; `min_depth` is.
+        let any_path = AccessMatcher {
+            path_glob: Some("**/*".to_string()),
+            ..AccessMatcher::default()
+        };
+        assert!(any_path.matches_target(root, "agent", Utc::now()));
+    }
+
+    #[test]
     fn path_glob_does_not_cross_separators() {
         let nested_only = AccessMatcher {
             path_glob: Some("Areas/*".to_string()),

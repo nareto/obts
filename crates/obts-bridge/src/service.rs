@@ -280,6 +280,25 @@ fn validate_folder_target(path: &str) -> Result<String, WriteError> {
     crate::new_note::validate_folder_path(path)
 }
 
+/// A folder something moves into. The vault root is a valid destination,
+/// spelled `""` or `/`, and comes back as `""`; policy decides whether a
+/// context may use it.
+fn validate_destination_folder(path: &str) -> Result<String, WriteError> {
+    if path.trim().trim_matches('/').is_empty() {
+        return Ok(String::new());
+    }
+    validate_folder_target(path)
+}
+
+/// The path of `name` inside `folder`, where `""` is the vault root.
+fn path_in_folder(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_string()
+    } else {
+        format!("{folder}/{name}")
+    }
+}
+
 /// Parent folder of a vault path, or the path itself when it has none.
 fn parent_of(path: &str) -> String {
     match path.rfind('/') {
@@ -1449,16 +1468,17 @@ impl VaultBridgeService {
             .await
     }
 
-    /// Moves one folder under another existing folder.
+    /// Moves one folder under another existing folder, or to the top level of
+    /// the vault when `parent` is the vault root.
     pub async fn move_vault_folder(
         &self,
         auth: &AuthContext,
         request: MoveVaultFolderRequest,
     ) -> Result<VaultFolderResponse, ServiceError> {
         let path = validate_folder_target(&request.path).map_err(ServiceError::Write)?;
-        let parent = validate_folder_target(&request.parent).map_err(ServiceError::Write)?;
+        let parent = validate_destination_folder(&request.parent).map_err(ServiceError::Write)?;
         let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-        let destination = format!("{parent}/{name}");
+        let destination = path_in_folder(&parent, &name);
         if destination == path || destination.starts_with(&format!("{path}/")) {
             return Err(ServiceError::Write(WriteError::InvalidUpdate {
                 reason: "a folder cannot be moved into itself".to_string(),
@@ -1771,7 +1791,8 @@ impl VaultBridgeService {
         })
     }
 
-    /// Moves one file into an existing folder, keeping its name.
+    /// Moves one file into an existing folder or the vault root, keeping its
+    /// name.
     pub async fn move_vault_file(
         &self,
         auth: &AuthContext,
@@ -1779,14 +1800,15 @@ impl VaultBridgeService {
     ) -> Result<VaultFileRelocationResponse, ServiceError> {
         let file_id = self.resolve_file_id(auth, &request.id).await?;
         let file_id = &file_id;
-        let folder = validate_folder_target(&request.to_folder).map_err(ServiceError::Write)?;
+        let folder =
+            validate_destination_folder(&request.to_folder).map_err(ServiceError::Write)?;
         let name = file_id
             .as_str()
             .rsplit('/')
             .next()
             .unwrap_or(file_id.as_str())
             .to_string();
-        let destination = format!("{folder}/{name}");
+        let destination = path_in_folder(&folder, &name);
         self.relocate_vault_file(
             auth,
             file_id,
@@ -1886,8 +1908,10 @@ impl VaultBridgeService {
         }
         let filesystem = self.filesystem()?.clone();
         // After authorization: a caller that may not move into a folder learns
-        // that from the policy, never from whether the folder exists.
+        // that from the policy, never from whether the folder exists. The vault
+        // root always exists.
         if let Some(folder) = destination_folder.as_deref()
+            && !folder.is_empty()
             && !filesystem
                 .dir_exists(folder)
                 .await
@@ -2354,8 +2378,9 @@ impl VaultBridgeService {
                 to_folder,
                 expected_revision,
             } => {
-                let folder = validate_folder_target(to_folder).map_err(ServiceError::Write)?;
-                if !directory_creates.iter().any(|created| *created == folder)
+                let folder = validate_destination_folder(to_folder).map_err(ServiceError::Write)?;
+                if !folder.is_empty()
+                    && !directory_creates.iter().any(|created| *created == folder)
                     && !filesystem
                         .dir_exists(&folder)
                         .await
@@ -2367,7 +2392,7 @@ impl VaultBridgeService {
                 }
                 let source = self.resolve_batch_item_source(auth, renames, id).await?;
                 let name = source.rsplit('/').next().unwrap_or(&source).to_string();
-                let destination = format!("{folder}/{name}");
+                let destination = path_in_folder(&folder, &name);
                 self.plan_batch_file_relocation(
                     auth,
                     filesystem,
@@ -2438,9 +2463,9 @@ impl VaultBridgeService {
             }
             VaultChangeItem::MoveFolder { path, parent } => {
                 let path = validate_folder_target(path).map_err(ServiceError::Write)?;
-                let parent = validate_folder_target(parent).map_err(ServiceError::Write)?;
+                let parent = validate_destination_folder(parent).map_err(ServiceError::Write)?;
                 let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-                let destination = format!("{parent}/{name}");
+                let destination = path_in_folder(&parent, &name);
                 if destination == path || destination.starts_with(&format!("{path}/")) {
                     return Err(ServiceError::Write(WriteError::InvalidUpdate {
                         reason: "a folder cannot be moved into itself".to_string(),
@@ -7148,6 +7173,279 @@ done"#,
             );
             assert_eq!(vault_snapshot(denied.root.path()), before, "{right:?}");
         }
+    }
+
+    // The vault root as a target.
+
+    fn root_policy(rule: AccessMatcher) -> AccessPolicy {
+        AccessPolicy {
+            read: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            r#move: vec![AccessRule::allow(rule.clone())],
+            folders: crate::authorization::FolderPolicy {
+                create: vec![AccessRule::allow(rule.clone())],
+                rename: vec![AccessRule::allow(rule.clone())],
+                r#move: vec![AccessRule::allow(rule.clone())],
+                delete: vec![AccessRule::allow(rule)],
+            },
+            ..AccessPolicy::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_moves_to_the_vault_root_when_policy_allows_it() {
+        let fixture = fixture(root_policy(AccessMatcher::allow_all())).await;
+        add_file(&fixture, "Notes/Alpha.md", "# Alpha\n").await;
+        add_file(&fixture, "Notes/Beta.md", "# Beta\n").await;
+        add_file(&fixture, "Notes/Index.md", "See [[Notes/Alpha]].\n").await;
+
+        let moved = fixture
+            .service
+            .move_vault_file(
+                &fixture.auth,
+                MoveVaultFileRequest {
+                    id: "Notes/Alpha.md".to_string(),
+                    to_folder: String::new(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect("the root is a destination");
+        assert_eq!(moved.id.as_str(), "Alpha.md");
+        assert!(fixture.root.path().join("Alpha.md").exists());
+        assert!(!fixture.root.path().join("Notes/Alpha.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Notes/Index.md")).unwrap(),
+            "See [[Alpha]].\n"
+        );
+
+        // `/` names the root too.
+        let moved = fixture
+            .service
+            .move_vault_file(
+                &fixture.auth,
+                MoveVaultFileRequest {
+                    id: "Notes/Beta.md".to_string(),
+                    to_folder: "/".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect("the root spelled as a slash");
+        assert_eq!(moved.id.as_str(), "Beta.md");
+    }
+
+    #[tokio::test]
+    async fn min_depth_keeps_a_context_off_the_vault_root() {
+        let fixture = fixture(root_policy(AccessMatcher {
+            min_depth: Some(1),
+            ..Default::default()
+        }))
+        .await;
+        add_file(&fixture, "Notes/Alpha.md", "# Alpha\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+
+        let error = fixture
+            .service
+            .move_vault_file(
+                &fixture.auth,
+                MoveVaultFileRequest {
+                    id: "Notes/Alpha.md".to_string(),
+                    to_folder: String::new(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect_err("the root is depth 0");
+        assert!(
+            matches!(
+                &error,
+                ServiceError::Write(WriteError::PolicyDenied { operation: "move", reason, .. })
+                    if reason.contains("vault root")
+            ),
+            "{error:?}"
+        );
+        assert!(fixture.root.path().join("Notes/Alpha.md").exists());
+
+        // The same rule still moves the file into a top-level folder.
+        fixture
+            .service
+            .move_vault_file(
+                &fixture.auth,
+                MoveVaultFileRequest {
+                    id: "Notes/Alpha.md".to_string(),
+                    to_folder: "Areas".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect("a top-level folder is depth 1");
+    }
+
+    #[tokio::test]
+    async fn top_level_folder_operations_follow_policy() {
+        // Allowed everywhere: a folder moves to the top level, and top-level
+        // folders are created, renamed and deleted.
+        let fixture = fixture(root_policy(AccessMatcher::allow_all())).await;
+        add_file(&fixture, "Areas/Project/Note.md", "# Note\n").await;
+        let moved = fixture
+            .service
+            .move_vault_folder(
+                &fixture.auth,
+                MoveVaultFolderRequest {
+                    path: "Areas/Project".to_string(),
+                    parent: String::new(),
+                },
+            )
+            .await
+            .expect("a folder moves to the top level");
+        assert_eq!(moved.path, "Project");
+        assert!(fixture.root.path().join("Project/Note.md").exists());
+        fixture
+            .service
+            .create_vault_folder(
+                &fixture.auth,
+                CreateVaultFolderRequest {
+                    path: "Inbox".to_string(),
+                },
+            )
+            .await
+            .expect("top-level create");
+        let renamed = fixture
+            .service
+            .rename_vault_folder(
+                &fixture.auth,
+                RenameVaultFolderRequest {
+                    path: "Inbox".to_string(),
+                    name: "Intake".to_string(),
+                },
+            )
+            .await
+            .expect("top-level rename");
+        assert_eq!(renamed.path, "Intake");
+        fixture
+            .service
+            .delete_vault_folder(&fixture.auth, "Intake")
+            .await
+            .expect("top-level delete");
+        assert!(!fixture.root.path().join("Intake").exists());
+
+        // `min_depth: 2` refuses each of them, because a top-level folder is
+        // depth 1.
+        let locked = fixture_with_top_level_locked().await;
+        add_file(&locked, "Areas/Project/Note.md", "# Note\n").await;
+        std::fs::create_dir_all(locked.root.path().join("Top")).unwrap();
+        let refusals = [
+            (
+                "folders:move",
+                locked
+                    .service
+                    .move_vault_folder(
+                        &locked.auth,
+                        MoveVaultFolderRequest {
+                            path: "Areas/Project".to_string(),
+                            parent: "/".to_string(),
+                        },
+                    )
+                    .await
+                    .map(drop),
+            ),
+            (
+                "folders:create",
+                locked
+                    .service
+                    .create_vault_folder(
+                        &locked.auth,
+                        CreateVaultFolderRequest {
+                            path: "Inbox".to_string(),
+                        },
+                    )
+                    .await
+                    .map(drop),
+            ),
+            (
+                "folders:rename",
+                locked
+                    .service
+                    .rename_vault_folder(
+                        &locked.auth,
+                        RenameVaultFolderRequest {
+                            path: "Top".to_string(),
+                            name: "Renamed".to_string(),
+                        },
+                    )
+                    .await
+                    .map(drop),
+            ),
+            (
+                "folders:delete",
+                locked
+                    .service
+                    .delete_vault_folder(&locked.auth, "Top")
+                    .await
+                    .map(drop),
+            ),
+        ];
+        for (operation, result) in refusals {
+            let error = result.expect_err(operation);
+            assert!(
+                matches!(&error, ServiceError::Write(WriteError::PolicyDenied { operation: denied, .. }) if *denied == operation),
+                "{operation}: {error:?}"
+            );
+        }
+        assert!(locked.root.path().join("Areas/Project/Note.md").exists());
+        assert!(locked.root.path().join("Top").is_dir());
+        assert!(!locked.root.path().join("Inbox").exists());
+    }
+
+    async fn fixture_with_top_level_locked() -> Fixture {
+        fixture(root_policy(AccessMatcher {
+            min_depth: Some(2),
+            ..Default::default()
+        }))
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_batch_moves_files_and_folders_to_the_vault_root() {
+        let fixture = fixture(root_policy(AccessMatcher::allow_all())).await;
+        add_file(&fixture, "Notes/Alpha.md", "# Alpha\n").await;
+        add_file(&fixture, "Areas/Project/Note.md", "# Note\n").await;
+        let items = || {
+            vec![
+                batch_item(serde_json::json!({
+                    "op": "move_file",
+                    "id": "Notes/Alpha.md",
+                    "to_folder": "",
+                })),
+                batch_item(serde_json::json!({
+                    "op": "move_folder",
+                    "path": "Areas/Project",
+                    "parent": "/",
+                })),
+            ]
+        };
+
+        let dry_run = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                crate::batch_api::ApplyVaultChangesRequest {
+                    dry_run: true,
+                    items: items(),
+                },
+            )
+            .await
+            .expect("dry run");
+        assert_eq!(dry_run.summary.destination_folders.get(""), Some(&1));
+
+        fixture
+            .service
+            .apply_vault_changes(&fixture.auth, batch_request(items()))
+            .await
+            .expect("batch");
+        assert!(fixture.root.path().join("Alpha.md").exists());
+        assert!(fixture.root.path().join("Project/Note.md").exists());
+        assert!(!fixture.root.path().join("Areas/Project").exists());
     }
 }
 

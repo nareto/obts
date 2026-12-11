@@ -4036,7 +4036,11 @@ impl VaultStore {
             return Err(WriteError::PolicyDenied {
                 operation: "move",
                 path: destination_folder.to_string(),
-                reason: "no matching move rule for the destination folder".to_string(),
+                reason: if destination_folder.is_empty() {
+                    "no matching move rule for the vault root".to_string()
+                } else {
+                    "no matching move rule for the destination folder".to_string()
+                },
             });
         }
         let mut destination_note = note;
@@ -5868,9 +5872,14 @@ fn apply_markdown_tag_update(
 }
 
 /// The vault path a file would have inside `folder`, keeping its file name.
+/// The path a file keeps its name at inside `folder`; `""` is the vault root.
 fn destination_path_in(folder: &str, path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
-    format!("{folder}/{name}")
+    if folder.is_empty() {
+        name.to_string()
+    } else {
+        format!("{folder}/{name}")
+    }
 }
 
 pub(crate) fn raw_file_policy_note(

@@ -318,7 +318,7 @@ tools:
 
   - id: move_vault_file
     name: move_vault_file
-    description: "Move one readable vault file into another existing folder, keeping its name, if the context's `move` rules allow the source file and the destination folder. Links to the file are rewritten across the vault, including in files this context cannot read; those are reported only as a count. Moving never changes content other than those link rewrites. Optional `expected_revision` is the revision of the source bytes. Example: `{ \"id\": \"Notes/Inbox/Note.md\", \"to_folder\": \"Areas/Project\" }`."
+    description: "Move one readable vault file into another existing folder or the vault root, keeping its name, if the context's `move` rules allow the source file and the destination folder. Links to the file are rewritten across the vault, including in files this context cannot read; those are reported only as a count. Moving never changes content other than those link rewrites. Optional `expected_revision` is the revision of the source bytes. Example: `{ \"id\": \"Notes/Inbox/Note.md\", \"to_folder\": \"Areas/Project\" }`."
     inputSchema:
       type: object
       additionalProperties: false
@@ -328,7 +328,7 @@ tools:
           description: "File ID: a vault-relative path, a bare 26-character uid, or an `obsidian://obts` reference without a lines or nodes selection"
         to_folder:
           type: string
-          description: "Existing destination folder"
+          description: "Existing destination folder; `\"\"` or `/` is the vault root"
         expected_revision:
           type: string
           description: "Optional opaque revision of the source bytes"
@@ -397,7 +397,7 @@ tools:
 
   - id: move_vault_folder
     name: move_vault_folder
-    description: "Move one folder under another existing folder if `folders.move` allows the folder and its destination. Every file inside moves with it and its links are rewritten across the vault. Refused, without naming any file, when the folder holds a file this context cannot read. Example: `{ \"path\": \"Areas/Project\", \"parent\": \"Archive\" }`."
+    description: "Move one folder under another existing folder, or to the top level with `parent` `\"\"`, if `folders.move` allows the folder and its destination. Every file inside moves with it and its links are rewritten across the vault. Refused, without naming any file, when the folder holds a file this context cannot read. Example: `{ \"path\": \"Areas/Project\", \"parent\": \"Archive\" }`."
     inputSchema:
       type: object
       additionalProperties: false
@@ -407,7 +407,7 @@ tools:
           description: "Vault-relative folder path to move"
         parent:
           type: string
-          description: "Existing destination parent folder"
+          description: "Existing destination parent folder; `\"\"` or `/` moves the folder to the top level"
       required: [path, parent]
 
   - id: delete_vault_folder
