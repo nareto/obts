@@ -5795,8 +5795,17 @@ mod relocation_tests {
         format!("obsidian://obts?uid={uid}")
     }
 
-    fn refusing_link(uid: &str) -> String {
-        format!("obsidian://obts?uid={uid}&lines=1-2")
+    /// Every reference form that selects part of a file: the whole-line form the
+    /// bridge has always read, the exact character range, canvas node text, and a
+    /// character range on a path spelled with a redundant separator and a `.`
+    /// segment, which names the same file as the spellings around it.
+    fn selection_links(uid: &str, spelled_path: &str) -> Vec<String> {
+        vec![
+            format!("obsidian://obts?uid={uid}&lines=1-2"),
+            format!("obsidian://obts?uid={uid}&lines=1:1-2:3"),
+            format!("obsidian://obts?uid={uid}&nodes=card&lines=1"),
+            format!("obsidian://obts?path={spelled_path}&lines=1:1-2:3"),
+        ]
     }
 
     #[tokio::test]
@@ -5991,7 +6000,7 @@ mod relocation_tests {
 
     #[tokio::test]
     async fn a_selection_is_refused_on_every_rights_write() {
-        let fixture = fixture(move_and_edit_policy_with_tags()).await;
+        let fixture = fixture(delete_policy()).await;
         add_file(
             &fixture,
             "Notes/Inbox/ByUid.md",
@@ -6001,68 +6010,90 @@ mod relocation_tests {
         std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
         let revision = revision_of(&fixture, "Notes/Inbox/ByUid.md").await;
 
-        let moved = fixture
-            .service
-            .move_vault_file(
-                &fixture.auth,
-                MoveVaultFileRequest {
-                    id: refusing_link(MOVED_UID),
-                    to_folder: "Areas".to_string(),
-                    expected_revision: None,
-                },
-            )
-            .await
-            .expect_err("a move takes the whole file");
-        assert!(matches!(moved, ServiceError::BadRequest(_)), "{moved:?}");
+        for id in selection_links(MOVED_UID, "Notes//Inbox/./ByUid.md") {
+            let moved = fixture
+                .service
+                .move_vault_file(
+                    &fixture.auth,
+                    MoveVaultFileRequest {
+                        id: id.clone(),
+                        to_folder: "Areas".to_string(),
+                        expected_revision: None,
+                    },
+                )
+                .await
+                .expect_err("a move takes the whole file");
+            assert!(
+                matches!(moved, ServiceError::BadRequest(_)),
+                "{id}: {moved:?}"
+            );
 
-        let renamed = fixture
-            .service
-            .rename_vault_file(
-                &fixture.auth,
-                RenameVaultFileRequest {
-                    id: refusing_link(MOVED_UID),
-                    name: "Renamed".to_string(),
-                    expected_revision: None,
-                },
-            )
-            .await
-            .expect_err("a rename takes the whole file");
-        assert!(
-            matches!(renamed, ServiceError::BadRequest(_)),
-            "{renamed:?}"
-        );
+            let renamed = fixture
+                .service
+                .rename_vault_file(
+                    &fixture.auth,
+                    RenameVaultFileRequest {
+                        id: id.clone(),
+                        name: "Renamed".to_string(),
+                        expected_revision: None,
+                    },
+                )
+                .await
+                .expect_err("a rename takes the whole file");
+            assert!(
+                matches!(renamed, ServiceError::BadRequest(_)),
+                "{id}: {renamed:?}"
+            );
 
-        let tagged = fixture
-            .service
-            .update_vault_file_tags(
-                &fixture.auth,
-                tag_request(
-                    &refusing_link(MOVED_UID),
-                    &["space/work"],
-                    &[],
-                    Some(&revision),
-                ),
-            )
-            .await
-            .expect_err("a tag write takes the whole file");
-        assert!(matches!(tagged, ServiceError::BadRequest(_)), "{tagged:?}");
+            let tagged = fixture
+                .service
+                .update_vault_file_tags(
+                    &fixture.auth,
+                    tag_request(&id, &["space/work"], &[], Some(&revision)),
+                )
+                .await
+                .expect_err("a tag write takes the whole file");
+            assert!(
+                matches!(tagged, ServiceError::BadRequest(_)),
+                "{id}: {tagged:?}"
+            );
 
-        let batch = fixture
-            .service
-            .apply_vault_changes(
-                &fixture.auth,
-                batch_request(vec![batch_item(serde_json::json!({
-                    "op": "move_file",
-                    "id": refusing_link(MOVED_UID),
-                    "to_folder": "Areas",
-                }))]),
-            )
-            .await
-            .expect_err("a batch item takes the whole file");
-        let message = format!("{batch:?}");
-        assert!(message.contains("drop lines="), "{message}");
+            let deleted = fixture
+                .service
+                .delete_vault_file(&fixture.auth, delete_request(&id, Some(&revision)))
+                .await
+                .expect_err("a delete takes the whole file");
+            assert!(
+                matches!(deleted, ServiceError::BadRequest(_)),
+                "{id}: {deleted:?}"
+            );
+
+            for item in [
+                serde_json::json!({"op": "move_file", "id": id, "to_folder": "Areas"}),
+                serde_json::json!({
+                    "op": "delete_file",
+                    "id": id,
+                    "expected_revision": revision,
+                }),
+            ] {
+                let batch = fixture
+                    .service
+                    .apply_vault_changes(&fixture.auth, batch_request(vec![batch_item(item)]))
+                    .await
+                    .expect_err("a batch item takes the whole file");
+                let message = format!("{batch:?}");
+                assert!(message.contains("drop lines="), "{id}: {message}");
+            }
+        }
+
         assert!(fixture.root.path().join("Notes/Inbox/ByUid.md").exists());
         assert!(!fixture.root.path().join("Areas/ByUid.md").exists());
+        assert!(!fixture.root.path().join("Notes/Inbox/Renamed.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Notes/Inbox/ByUid.md")).unwrap(),
+            noting(MOVED_UID, "# By uid\n"),
+            "a refused selection must leave the file exactly as it was"
+        );
     }
 
     // File deletes.
@@ -7527,13 +7558,13 @@ mod path_spelling_tests {
     use super::{
         CreateVaultFolderRequest, DeleteVaultFileRequest, MoveVaultFileRequest,
         MoveVaultFolderRequest, RenameVaultFileRequest, RenameVaultFolderRequest, ServiceError,
-        VaultBridgeService,
+        VaultBridgeService, VaultFileReadOptions,
     };
     use crate::authorization::{
         AccessMatcher, AccessPolicy, AccessRule, AuthContext, ContextName, FolderPolicy,
     };
     use crate::filesystem::FilesystemSource;
-    use crate::model::NoteId;
+    use crate::model::{NoteId, SelectionResult};
     use crate::new_note::{
         NewNoteFileType, NewNoteRequest, UpdateVaultFileTagsRequest, WriteError,
     };
@@ -7743,6 +7774,125 @@ mod path_spelling_tests {
             assert!(
                 matches!(error, ServiceError::NotFound),
                 "{spelling}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_selection_is_decided_on_the_file_a_redundant_spelling_names() {
+        // The reference grammar decides which characters, or which canvas node
+        // text, a read returns; the spelling of the path must not decide which
+        // file those characters come from.
+        let note = "one\ntwo\nthree\n";
+        let canvas = serde_json::json!({
+            "nodes": [
+                {"id": "n1", "type": "text", "text": "hello world", "x": 0, "y": 0, "width": 10, "height": 10}
+            ],
+            "edges": []
+        })
+        .to_string();
+
+        let allowed = fixture(all_rights_policy()).await;
+        add_file(&allowed, "Protected/Sensitive/Note.md", note).await;
+        add_file(&allowed, "Protected/Sensitive/Board.canvas", &canvas).await;
+        for spelling in spellings("Protected/Sensitive/Note.md") {
+            let reference = format!("obsidian://obts?path={spelling}&lines=2:1-2:3");
+            let resolved = allowed
+                .service
+                .resolve_file_reference(&allowed.auth, &reference)
+                .await
+                .unwrap_or_else(|error| panic!("{spelling}: {error:?}"));
+            assert_eq!(
+                resolved.id.as_str(),
+                "Protected/Sensitive/Note.md",
+                "{spelling}"
+            );
+            let read = allowed
+                .service
+                .read_vault_file(&allowed.auth, resolved, VaultFileReadOptions::default())
+                .await
+                .unwrap_or_else(|error| panic!("{spelling}: {error:?}"));
+            let Some(SelectionResult::Lines {
+                start,
+                end,
+                start_column,
+                end_column,
+                text,
+                truncated,
+            }) = read.read.selection
+            else {
+                panic!("{spelling}: expected a character range");
+            };
+            assert_eq!(
+                (start, end, start_column, end_column, truncated),
+                (2, 2, Some(1), Some(3), false),
+                "{spelling}"
+            );
+            assert_eq!(text, "two", "{spelling}");
+        }
+        for spelling in spellings("Protected/Sensitive/Board.canvas") {
+            let reference = format!("obsidian://obts?path={spelling}&nodes=n1&lines=1:1-1:5");
+            let resolved = allowed
+                .service
+                .resolve_file_reference(&allowed.auth, &reference)
+                .await
+                .unwrap_or_else(|error| panic!("{spelling}: {error:?}"));
+            assert_eq!(
+                resolved.id.as_str(),
+                "Protected/Sensitive/Board.canvas",
+                "{spelling}"
+            );
+            let read = allowed
+                .service
+                .read_vault_file(&allowed.auth, resolved, VaultFileReadOptions::default())
+                .await
+                .unwrap_or_else(|error| panic!("{spelling}: {error:?}"));
+            let Some(SelectionResult::NodeText {
+                node_id,
+                start,
+                end,
+                start_column,
+                end_column,
+                text,
+                truncated,
+            }) = read.read.selection
+            else {
+                panic!("{spelling}: expected canvas node text");
+            };
+            assert_eq!(
+                (start, end, start_column, end_column, truncated),
+                (1, 1, Some(1), Some(5), false),
+                "{spelling}"
+            );
+            assert_eq!(
+                (node_id.as_str(), text.as_str()),
+                ("n1", "hello"),
+                "{spelling}"
+            );
+        }
+
+        let denied = fixture(protected_policy()).await;
+        add_file(&denied, "Protected/Sensitive/Note.md", note).await;
+        add_file(&denied, "Protected/Sensitive/Board.canvas", &canvas).await;
+        for reference in [
+            "obsidian://obts?path=Protected//Sensitive/Note.md&lines=2:1-2:3".to_string(),
+            "obsidian://obts?path=Protected/./Sensitive/Note.md&lines=2:1-2:3".to_string(),
+            "obsidian://obts?path=Protected//Sensitive/Board.canvas&nodes=n1&lines=1:1-1:5"
+                .to_string(),
+        ] {
+            let resolved = denied
+                .service
+                .resolve_file_reference(&denied.auth, &reference)
+                .await
+                .expect("the spelling names the file");
+            let error = denied
+                .service
+                .read_vault_file(&denied.auth, resolved, VaultFileReadOptions::default())
+                .await
+                .expect_err("the deny rule hides the file");
+            assert!(
+                matches!(error, ServiceError::NotFound),
+                "{reference}: {error:?}"
             );
         }
     }
