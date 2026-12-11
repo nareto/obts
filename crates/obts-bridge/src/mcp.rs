@@ -2865,6 +2865,15 @@ mod tests {
     }
 
     #[test]
+    fn server_instructions_name_the_uid_reference_forms() {
+        let instructions = server_definition().instructions;
+        assert!(instructions.contains("stable `uid`"));
+        assert!(instructions.contains("vault path, a bare uid"));
+        assert!(instructions.contains("obsidian://obts"));
+        assert!(instructions.contains("survive a move or a rename"));
+    }
+
+    #[test]
     fn assemble_context_is_not_exposed_as_mcp_tool() {
         assert!(
             tool_definitions()
