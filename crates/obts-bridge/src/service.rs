@@ -290,6 +290,13 @@ fn validate_destination_folder(path: &str) -> Result<String, WriteError> {
     validate_folder_target(path)
 }
 
+/// A request path in the one spelling the vault uses, so a policy rule, the read
+/// and the write it authorizes all name the same file.
+fn resolve_request_path(input: &str) -> Result<String, ServiceError> {
+    normalize_vault_path(input)
+        .ok_or_else(|| ServiceError::BadRequest(format!("'{input}' is not a vault-relative path")))
+}
+
 /// The path of `name` inside `folder`, where `""` is the vault root.
 fn path_in_folder(folder: &str, name: &str) -> String {
     if folder.is_empty() {
@@ -1304,7 +1311,7 @@ impl VaultBridgeService {
         file_id: &NoteId,
         request: UpdateNoteRequest,
     ) -> Result<UpdateNoteResponse, ServiceError> {
-        let path = file_id.as_str().to_string();
+        let requested = file_id.as_str().to_string();
         if request.content_patch.is_some() || request.tags.is_some() || request.metadata.is_some() {
             return Err(ServiceError::Write(WriteError::InvalidUpdate {
                 reason: "a file the bridge does not parse (md, base, canvas) takes a whole-content replace only: drop content_patch, tags and metadata"
@@ -1336,7 +1343,7 @@ impl VaultBridgeService {
         let mut headless_guard = self.lock_headless_write(deadline).await?;
         let _projection_guard = filesystem.projection_lock.write().await;
         let current = filesystem
-            .read_raw(&path)
+            .read_raw(&requested)
             .await
             .map_err(|error| match error {
                 FilesystemError::NotFound | FilesystemError::UnsupportedPath(_) => {
@@ -1344,6 +1351,10 @@ impl VaultBridgeService {
                 }
                 other => ServiceError::FilesystemWrite(other),
             })?;
+        // The path the read returned is the file that will be rewritten, so the
+        // policy is decided on that path, never on the request spelling it was
+        // asked with.
+        let path = current.path.clone();
         // An unreadable file is not editable, and it is answered as missing so a
         // write cannot probe paths the context may not read.
         if !self
@@ -1369,7 +1380,7 @@ impl VaultBridgeService {
         filesystem.finish_local_projection(&path, true);
         drop(headless_guard);
         Ok(UpdateNoteResponse {
-            id: file_id.clone(),
+            id: NoteId::new(path.clone()),
             revision: whole_file_revision_bytes(&bytes),
             status: "updated",
             local_projection: "applied",
@@ -2515,17 +2526,21 @@ impl VaultBridgeService {
                 {
                     return Err(ServiceError::Write(WriteError::RevisionMismatch));
                 }
+                // The override is keyed by the path the read returned, which is
+                // the path the relocation plan iterates: the request spelling
+                // would authorize one file and rewrite nothing.
+                let path = file.path.clone();
                 let base = overrides
-                    .get(&source)
+                    .get(&path)
                     .cloned()
                     .unwrap_or_else(|| file.content.clone());
                 let updated = self
                     .store
                     .apply_tag_change(
                         auth,
-                        &source,
+                        &path,
                         &base,
-                        crate::store::file_type_from_path(&source),
+                        crate::store::file_type_from_path(&path),
                         file.created_at,
                         file.updated_at,
                         add,
@@ -2534,7 +2549,7 @@ impl VaultBridgeService {
                     )
                     .await
                     .map_err(ServiceError::Write)?;
-                overrides.insert(source, updated);
+                overrides.insert(path, updated);
                 for tag in add {
                     *summary
                         .added_tags
@@ -2668,7 +2683,8 @@ impl VaultBridgeService {
         expected_revision: Option<&str>,
         now: chrono::DateTime<Utc>,
     ) -> Result<(), ServiceError> {
-        if is_opaque_path(source) {
+        let source = resolve_request_path(source)?;
+        if is_opaque_path(&source) {
             return Err(ServiceError::Write(WriteError::InvalidUpdate {
                 reason: format!(
                     "'{source}' is not a note, Base or canvas; the bridge only moves and renames the files it parses"
@@ -2676,7 +2692,7 @@ impl VaultBridgeService {
             }));
         }
         let file = SourceFileSnapshot::take(
-            self.ensure_vault_file_available(auth, &NoteId::new(source.to_string()))
+            self.ensure_vault_file_available(auth, &NoteId::new(source.clone()))
                 .await?,
         );
         if let Some(expected) = expected_revision
@@ -2726,7 +2742,10 @@ impl VaultBridgeService {
                 path: destination,
             }));
         }
-        renames.insert(source.to_string(), destination);
+        // Keyed by the path the read returned: the relocation plan iterates the
+        // files the vault holds, so a request spelling as the key would rename
+        // the destination and leave the source in place.
+        renames.insert(file.path.clone(), destination);
         Ok(())
     }
 
@@ -3182,6 +3201,11 @@ impl VaultBridgeService {
     /// Resolves any file id a caller supplied: a vault path, a bare uid or an
     /// `obsidian://obts` link, including the selection it may carry.
     ///
+    /// A path id is normalized here, once, so every surface that resolves an id
+    /// decides its rights on the file the vault holds rather than on the
+    /// spelling the request used: `A//B.md`, `A/./B.md` and `A/B.md/` all name
+    /// `A/B.md`, and a deny rule on `A/B.md` answers all three.
+    ///
     /// A uid resolves to the single readable file that carries it. Nothing
     /// readable is not found; several readable files is an ambiguity that names
     /// only the readable candidates.
@@ -3194,7 +3218,7 @@ impl VaultBridgeService {
             .map_err(|error| ServiceError::BadRequest(error.to_string()))?;
         let Some(reference) = parsed.reference() else {
             return Ok(ResolvedFileReference {
-                id: NoteId::new(input),
+                id: NoteId::new(resolve_request_path(input)?),
                 selection: None,
             });
         };
@@ -3220,7 +3244,9 @@ impl VaultBridgeService {
             (None, None) => None,
         };
         let id = match &reference.target {
-            crate::reference::ReferenceTarget::Path(path) => NoteId::new(path.clone()),
+            crate::reference::ReferenceTarget::Path(path) => {
+                NoteId::new(resolve_request_path(path)?)
+            }
             crate::reference::ReferenceTarget::Uid(uid) => {
                 let mut targets = self.store.uid_targets_for_policy(auth, uid).await;
                 match targets.len() {
@@ -7500,12 +7526,19 @@ mod path_spelling_tests {
     use chrono::Utc;
     use tempfile::tempdir;
 
-    use super::{DeleteVaultFileRequest, ServiceError, VaultBridgeService};
+    use super::{
+        CreateVaultFolderRequest, DeleteVaultFileRequest, MoveVaultFileRequest,
+        MoveVaultFolderRequest, RenameVaultFileRequest, RenameVaultFolderRequest, ServiceError,
+        VaultBridgeService,
+    };
     use crate::authorization::{
         AccessMatcher, AccessPolicy, AccessRule, AuthContext, ContextName, FolderPolicy,
     };
     use crate::filesystem::FilesystemSource;
-    use crate::new_note::{NewNoteFileType, WriteError};
+    use crate::model::NoteId;
+    use crate::new_note::{
+        NewNoteFileType, NewNoteRequest, UpdateVaultFileTagsRequest, WriteError,
+    };
     use crate::store::{RecoveredVaultFileState, VaultStore};
 
     /// The folder every right's deny rule names, two segments deep so a spelling
@@ -7644,6 +7677,15 @@ mod path_spelling_tests {
         )
     }
 
+    fn is_refused(error: &ServiceError) -> bool {
+        matches!(
+            error,
+            ServiceError::Write(WriteError::InvalidUpdate { .. })
+                | ServiceError::Write(WriteError::InvalidCreate { .. })
+                | ServiceError::BadRequest(_)
+        )
+    }
+
     fn batch_item(json: serde_json::Value) -> crate::batch_api::VaultChangeItem {
         serde_json::from_value(json).expect("item parses")
     }
@@ -7655,6 +7697,150 @@ mod path_spelling_tests {
             dry_run: false,
             items,
         }
+    }
+
+    fn create_request(value: serde_json::Value) -> NewNoteRequest {
+        serde_json::from_value(value).expect("request parses")
+    }
+
+    fn edit_request(content: &str, revision: Option<&str>) -> crate::new_note::UpdateNoteRequest {
+        serde_json::from_value(serde_json::json!({
+            "content": content,
+            "expected_revision": revision,
+        }))
+        .expect("request parses")
+    }
+
+    #[tokio::test]
+    async fn a_read_is_decided_on_the_file_a_redundant_spelling_names() {
+        let allowed = fixture(all_rights_policy()).await;
+        add_file(&allowed, "Protected/Sensitive/Note.md", "# Note\n").await;
+        for spelling in spellings("Protected/Sensitive/Note.md") {
+            let id = allowed
+                .service
+                .resolve_file_id(&allowed.auth, &spelling)
+                .await
+                .unwrap_or_else(|error| panic!("{spelling}: {error:?}"));
+            let file = allowed
+                .service
+                .get_vault_file(&allowed.auth, &id)
+                .await
+                .unwrap_or_else(|error| panic!("{spelling}: {error:?}"));
+            assert_eq!(file.path, "Protected/Sensitive/Note.md", "{spelling}");
+        }
+
+        let denied = fixture(protected_policy()).await;
+        add_file(&denied, "Protected/Sensitive/Note.md", "# Note\n").await;
+        for spelling in spellings("Protected/Sensitive/Note.md") {
+            let id = denied
+                .service
+                .resolve_file_id(&denied.auth, &spelling)
+                .await
+                .expect("the spelling names the file");
+            let error = denied
+                .service
+                .get_vault_file(&denied.auth, &id)
+                .await
+                .expect_err("the deny rule hides the file");
+            assert!(
+                matches!(error, ServiceError::NotFound),
+                "{spelling}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_opaque_read_is_decided_on_the_file_a_redundant_spelling_names() {
+        // A file the bridge does not parse is read straight from disk, so this is
+        // the only read path that decides its policy without the note index.
+        let allowed = fixture(all_rights_policy()).await;
+        std::fs::create_dir_all(allowed.root.path().join("Protected/Sensitive")).unwrap();
+        std::fs::write(
+            allowed.root.path().join("Protected/Sensitive/data.json"),
+            "{\"a\":1}\n",
+        )
+        .unwrap();
+        for spelling in spellings("Protected/Sensitive/data.json") {
+            let id = allowed
+                .service
+                .resolve_file_id(&allowed.auth, &spelling)
+                .await
+                .unwrap_or_else(|error| panic!("{spelling}: {error:?}"));
+            let file = allowed
+                .service
+                .get_vault_file(&allowed.auth, &id)
+                .await
+                .unwrap_or_else(|error| panic!("{spelling}: {error:?}"));
+            assert_eq!(file.path, "Protected/Sensitive/data.json", "{spelling}");
+        }
+
+        let denied = fixture(protected_policy()).await;
+        std::fs::create_dir_all(denied.root.path().join("Protected/Sensitive")).unwrap();
+        std::fs::write(
+            denied.root.path().join("Protected/Sensitive/data.json"),
+            "{\"a\":1}\n",
+        )
+        .unwrap();
+        for spelling in spellings("Protected/Sensitive/data.json") {
+            let id = denied
+                .service
+                .resolve_file_id(&denied.auth, &spelling)
+                .await
+                .expect("the spelling names the file");
+            let error = denied
+                .service
+                .get_vault_file(&denied.auth, &id)
+                .await
+                .expect_err("the deny rule hides the file");
+            assert!(
+                matches!(error, ServiceError::NotFound),
+                "{spelling}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_refuses_a_spelling_that_names_a_denied_folder() {
+        let fixture = fixture(protected_policy()).await;
+
+        // An exact path is validated, so a redundant separator never reaches the
+        // create rule as a path of its own.
+        let by_path = fixture
+            .service
+            .create_vault_file(
+                &fixture.auth,
+                create_request(serde_json::json!({
+                    "title": "New",
+                    "content": "# New\n",
+                    "path": "Protected//Sensitive/New.md",
+                })),
+            )
+            .await
+            .expect_err("the spelling is not a vault path");
+        assert!(is_refused(&by_path), "{by_path:?}");
+
+        // A chosen folder trims its separators before the policy sees it, and the
+        // deny rule still refuses the folder it names.
+        let by_folder = fixture
+            .service
+            .create_vault_file(
+                &fixture.auth,
+                create_request(serde_json::json!({
+                    "title": "New",
+                    "content": "# New\n",
+                    "folder": "/Protected/Sensitive/",
+                })),
+            )
+            .await
+            .expect_err("the deny rule protects the folder");
+        assert!(is_denied(&by_folder, "create"), "{by_folder:?}");
+        assert!(
+            !fixture
+                .root
+                .path()
+                .join("Protected/Sensitive/New.md")
+                .exists()
+        );
     }
 
     #[tokio::test]
@@ -7769,6 +7955,530 @@ mod path_spelling_tests {
                 .join("Protected/Sensitive/Note.md")
                 .exists()
         );
+    }
+
+    #[tokio::test]
+    async fn an_edit_is_denied_however_the_path_is_spelled_and_writes_the_real_path() {
+        let denied = fixture(protected_policy_with_read()).await;
+        add_file(&denied, "Protected/Sensitive/Note.md", "# Note\n").await;
+        let revision = revision_of(&denied, "Protected/Sensitive/Note.md").await;
+        let id = denied
+            .service
+            .resolve_file_id(&denied.auth, "Protected//Sensitive/Note.md")
+            .await
+            .expect("the spelling names the file");
+        let error = denied
+            .service
+            .edit_vault_file(
+                &denied.auth,
+                &id,
+                edit_request("# Changed\n", Some(&revision)),
+            )
+            .await
+            .expect_err("the deny rule protects the file");
+        assert!(is_denied(&error, "edit"), "{error:?}");
+        assert_eq!(
+            std::fs::read_to_string(denied.root.path().join("Protected/Sensitive/Note.md"))
+                .unwrap(),
+            "# Note\n"
+        );
+
+        let allowed = fixture(all_rights_policy()).await;
+        add_file(&allowed, "Protected/Sensitive/Note.md", "# Note\n").await;
+        let revision = revision_of(&allowed, "Protected/Sensitive/Note.md").await;
+        let id = allowed
+            .service
+            .resolve_file_id(&allowed.auth, "Protected//Sensitive/Note.md")
+            .await
+            .expect("the spelling names the file");
+        let response = allowed
+            .service
+            .edit_vault_file(
+                &allowed.auth,
+                &id,
+                edit_request("# Changed\n", Some(&revision)),
+            )
+            .await
+            .expect("edit");
+        assert_eq!(response.id.as_str(), "Protected/Sensitive/Note.md");
+        let content =
+            std::fs::read_to_string(allowed.root.path().join("Protected/Sensitive/Note.md"))
+                .unwrap();
+        assert!(content.contains("# Changed"), "{content}");
+        // The edit must not project a second file under the request spelling.
+        assert!(
+            allowed
+                .store
+                .get_vault_file_for_policy(
+                    &allowed.auth,
+                    &NoteId::new("Protected//Sensitive/Note.md".to_string())
+                )
+                .await
+                .is_none(),
+            "the request spelling became a projection row"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_opaque_edit_is_denied_however_the_path_is_spelled() {
+        let denied = fixture(protected_policy()).await;
+        std::fs::create_dir_all(denied.root.path().join("Protected/Sensitive")).unwrap();
+        std::fs::write(
+            denied.root.path().join("Protected/Sensitive/data.json"),
+            "{\"a\":1}\n",
+        )
+        .unwrap();
+        let revision = crate::store::whole_file_revision_bytes(b"{\"a\":1}\n");
+
+        for spelling in spellings("Protected/Sensitive/data.json") {
+            let error = denied
+                .service
+                .edit_vault_file(
+                    &denied.auth,
+                    &NoteId::new(spelling.clone()),
+                    edit_request("{\"a\":2}\n", Some(&revision)),
+                )
+                .await
+                .expect_err("the deny rule protects the file");
+            assert!(
+                matches!(error, ServiceError::NotFound) || is_denied(&error, "edit"),
+                "{spelling}: {error:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(denied.root.path().join("Protected/Sensitive/data.json"))
+                    .unwrap(),
+                "{\"a\":1}\n",
+                "{spelling} rewrote a file the deny rule protects"
+            );
+        }
+
+        // An edit right over the whole vault does not let the same spelling
+        // rewrite a file the context cannot read.
+        let read_denied = fixture(AccessPolicy {
+            edit: vec![allow()],
+            ..protected_policy()
+        })
+        .await;
+        std::fs::create_dir_all(read_denied.root.path().join("Protected/Sensitive")).unwrap();
+        std::fs::write(
+            read_denied
+                .root
+                .path()
+                .join("Protected/Sensitive/data.json"),
+            "{\"a\":1}\n",
+        )
+        .unwrap();
+        let error = read_denied
+            .service
+            .edit_vault_file(
+                &read_denied.auth,
+                &NoteId::new("Protected//Sensitive/data.json".to_string()),
+                edit_request("{\"a\":2}\n", Some(&revision)),
+            )
+            .await
+            .expect_err("an unreadable file is not editable");
+        assert!(matches!(error, ServiceError::NotFound), "{error:?}");
+        assert_eq!(
+            std::fs::read_to_string(
+                read_denied
+                    .root
+                    .path()
+                    .join("Protected/Sensitive/data.json")
+            )
+            .unwrap(),
+            "{\"a\":1}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rename_is_denied_however_the_path_is_spelled() {
+        let denied = fixture(protected_policy_with_read()).await;
+        add_file(&denied, "Protected/Sensitive/Note.md", "# Note\n").await;
+        for spelling in spellings("Protected/Sensitive/Note.md") {
+            let error = denied
+                .service
+                .rename_vault_file(
+                    &denied.auth,
+                    RenameVaultFileRequest {
+                        id: spelling.clone(),
+                        name: "Renamed".to_string(),
+                        expected_revision: None,
+                    },
+                )
+                .await
+                .expect_err("the deny rule protects the file");
+            assert!(is_denied(&error, "rename"), "{spelling}: {error:?}");
+            assert!(
+                denied
+                    .root
+                    .path()
+                    .join("Protected/Sensitive/Note.md")
+                    .exists()
+            );
+            assert!(
+                !denied
+                    .root
+                    .path()
+                    .join("Protected/Sensitive/Renamed.md")
+                    .exists()
+            );
+        }
+
+        let allowed = fixture(all_rights_policy()).await;
+        add_file(&allowed, "Protected/Sensitive/Note.md", "# Note\n").await;
+        let response = allowed
+            .service
+            .rename_vault_file(
+                &allowed.auth,
+                RenameVaultFileRequest {
+                    id: "Protected//Sensitive/Note.md".to_string(),
+                    name: "Renamed".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect("rename");
+        assert_eq!(response.id.as_str(), "Protected/Sensitive/Renamed.md");
+    }
+
+    #[tokio::test]
+    async fn a_move_is_denied_however_the_source_and_destination_are_spelled() {
+        let fixture = fixture(protected_policy_with_read()).await;
+        add_file(&fixture, "Protected/Sensitive/Note.md", "# Note\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+        std::fs::create_dir_all(fixture.root.path().join("Protected/Sensitive/Inner")).unwrap();
+        add_file(&fixture, "Areas/Mover.md", "# Mover\n").await;
+
+        for spelling in spellings("Protected/Sensitive/Note.md") {
+            let error = fixture
+                .service
+                .move_vault_file(
+                    &fixture.auth,
+                    MoveVaultFileRequest {
+                        id: spelling.clone(),
+                        to_folder: "Areas".to_string(),
+                        expected_revision: None,
+                    },
+                )
+                .await
+                .expect_err("the deny rule protects the file");
+            assert!(is_denied(&error, "move"), "{spelling}: {error:?}");
+            assert!(
+                fixture
+                    .root
+                    .path()
+                    .join("Protected/Sensitive/Note.md")
+                    .exists()
+            );
+            assert!(!fixture.root.path().join("Areas/Note.md").exists());
+        }
+
+        // A destination folder is validated, so a redundant separator cannot
+        // reach inside the folder the deny rule protects.
+        let error = fixture
+            .service
+            .move_vault_file(
+                &fixture.auth,
+                MoveVaultFileRequest {
+                    id: "Areas/Mover.md".to_string(),
+                    to_folder: "Protected//Sensitive/Inner".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect_err("the destination is not a vault folder path");
+        assert!(is_refused(&error), "{error:?}");
+        assert!(fixture.root.path().join("Areas/Mover.md").exists());
+    }
+
+    #[tokio::test]
+    async fn a_tag_update_is_denied_however_the_path_is_spelled() {
+        let fixture = fixture(protected_policy_with_read()).await;
+        add_file(&fixture, "Protected/Sensitive/Note.md", "# Note\n").await;
+        let revision = revision_of(&fixture, "Protected/Sensitive/Note.md").await;
+
+        for spelling in spellings("Protected/Sensitive/Note.md") {
+            let error = fixture
+                .service
+                .update_vault_file_tags(
+                    &fixture.auth,
+                    UpdateVaultFileTagsRequest {
+                        id: spelling.clone(),
+                        add: vec!["space/work".to_string()],
+                        remove: Vec::new(),
+                        expected_revision: Some(revision.clone()),
+                    },
+                )
+                .await
+                .expect_err("the deny rule protects the file");
+            assert!(is_denied(&error, "tag"), "{spelling}: {error:?}");
+            assert_eq!(
+                std::fs::read_to_string(fixture.root.path().join("Protected/Sensitive/Note.md"))
+                    .unwrap(),
+                "# Note\n"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn folder_operations_refuse_a_spelling_that_names_a_denied_folder() {
+        let fixture = fixture(protected_policy()).await;
+        std::fs::create_dir_all(fixture.root.path().join("Protected/Sensitive/Empty")).unwrap();
+
+        let created = fixture
+            .service
+            .create_vault_folder(
+                &fixture.auth,
+                CreateVaultFolderRequest {
+                    path: "Protected//Sensitive/New".to_string(),
+                },
+            )
+            .await
+            .expect_err("the spelling is not a vault folder path");
+        assert!(is_refused(&created), "{created:?}");
+        let renamed = fixture
+            .service
+            .rename_vault_folder(
+                &fixture.auth,
+                RenameVaultFolderRequest {
+                    path: "Protected//Sensitive/Empty".to_string(),
+                    name: "Renamed".to_string(),
+                },
+            )
+            .await
+            .expect_err("the spelling is not a vault folder path");
+        assert!(is_refused(&renamed), "{renamed:?}");
+        let moved = fixture
+            .service
+            .move_vault_folder(
+                &fixture.auth,
+                MoveVaultFolderRequest {
+                    path: "Protected//Sensitive/Empty".to_string(),
+                    parent: String::new(),
+                },
+            )
+            .await
+            .expect_err("the spelling is not a vault folder path");
+        assert!(is_refused(&moved), "{moved:?}");
+        let deleted = fixture
+            .service
+            .delete_vault_folder(&fixture.auth, "Protected//Sensitive/Empty")
+            .await
+            .expect_err("the spelling is not a vault folder path");
+        assert!(is_refused(&deleted), "{deleted:?}");
+        assert!(
+            fixture
+                .root
+                .path()
+                .join("Protected/Sensitive/Empty")
+                .is_dir()
+        );
+
+        // The separators a folder operation trims are a spelling of the same
+        // denied folder, and the deny rule still refuses it.
+        let trimmed = fixture
+            .service
+            .delete_vault_folder(&fixture.auth, "/Protected/Sensitive/Empty/")
+            .await
+            .expect_err("the deny rule protects the folder");
+        assert!(is_denied(&trimmed, "folders:delete"), "{trimmed:?}");
+        assert!(
+            fixture
+                .root
+                .path()
+                .join("Protected/Sensitive/Empty")
+                .is_dir()
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_items_that_take_an_id_are_denied_however_the_id_is_spelled() {
+        let fixture = fixture(protected_policy_with_read()).await;
+        add_file(&fixture, "Protected/Sensitive/Note.md", "# Note\n").await;
+        add_file(&fixture, "Protected/Sensitive/Mover.md", "# Mover\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+        let revision = revision_of(&fixture, "Protected/Sensitive/Note.md").await;
+
+        for item in [
+            serde_json::json!({
+                "op": "move_file",
+                "id": "Protected//Sensitive/Mover.md",
+                "to_folder": "Areas",
+            }),
+            serde_json::json!({
+                "op": "rename_file",
+                "id": "Protected//Sensitive/Note.md",
+                "name": "Renamed",
+            }),
+            serde_json::json!({
+                "op": "update_tags",
+                "id": "Protected//Sensitive/Note.md",
+                "add": ["space/work"],
+                "expected_revision": revision,
+            }),
+            serde_json::json!({
+                "op": "delete_file",
+                "id": "Protected//Sensitive/Note.md",
+                "expected_revision": revision,
+            }),
+        ] {
+            let error = fixture
+                .service
+                .apply_vault_changes(&fixture.auth, batch_request(vec![batch_item(item.clone())]))
+                .await
+                .expect_err("the deny rule protects the file");
+            let detail = format!("{error:?}");
+            assert!(detail.contains("denied"), "{item}: {detail}");
+            assert!(
+                fixture
+                    .root
+                    .path()
+                    .join("Protected/Sensitive/Mover.md")
+                    .exists()
+            );
+            assert!(
+                fixture
+                    .root
+                    .path()
+                    .join("Protected/Sensitive/Note.md")
+                    .exists()
+            );
+            assert!(!fixture.root.path().join("Areas/Mover.md").exists());
+            assert!(
+                !fixture
+                    .root
+                    .path()
+                    .join("Protected/Sensitive/Renamed.md")
+                    .exists()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_items_that_take_a_path_refuse_a_spelling_inside_a_denied_folder() {
+        let fixture = fixture(protected_policy()).await;
+        std::fs::create_dir_all(fixture.root.path().join("Protected/Sensitive/Empty")).unwrap();
+        std::fs::create_dir_all(fixture.root.path().join("Areas/Mover")).unwrap();
+
+        for item in [
+            serde_json::json!({
+                "op": "write_file",
+                "path": "Protected//Sensitive/new.json",
+                "content": "{}\n",
+            }),
+            serde_json::json!({"op": "create_folder", "path": "Protected//Sensitive/New"}),
+            serde_json::json!({
+                "op": "rename_folder",
+                "path": "Protected//Sensitive/Empty",
+                "name": "Renamed",
+            }),
+            serde_json::json!({"op": "move_folder", "path": "Areas//Mover", "parent": ""}),
+            serde_json::json!({"op": "delete_folder", "path": "Protected//Sensitive/Empty"}),
+        ] {
+            let error = fixture
+                .service
+                .apply_vault_changes(&fixture.auth, batch_request(vec![batch_item(item.clone())]))
+                .await
+                .expect_err("the spelling is not a vault path");
+            let detail = format!("{error:?}");
+            assert!(detail.contains("not a valid vault"), "{item}: {detail}");
+        }
+        assert!(
+            !fixture
+                .root
+                .path()
+                .join("Protected/Sensitive/new.json")
+                .exists()
+        );
+        assert!(!fixture.root.path().join("Protected/Sensitive/New").exists());
+        assert!(
+            fixture
+                .root
+                .path()
+                .join("Protected/Sensitive/Empty")
+                .is_dir()
+        );
+        assert!(fixture.root.path().join("Areas/Mover").is_dir());
+    }
+
+    #[tokio::test]
+    async fn a_batch_move_and_rename_apply_to_the_file_a_redundant_spelling_names() {
+        let fixture = fixture(all_rights_policy()).await;
+        add_file(&fixture, "Protected/Sensitive/Mover.md", "# Mover\n").await;
+        add_file(&fixture, "Protected/Sensitive/Renamed.md", "# Rename\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+
+        let response = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                batch_request(vec![
+                    batch_item(serde_json::json!({
+                        "op": "move_file",
+                        "id": "Protected//Sensitive/Mover.md",
+                        "to_folder": "Areas",
+                    })),
+                    batch_item(serde_json::json!({
+                        "op": "rename_file",
+                        "id": "Protected//Sensitive/Renamed.md",
+                        "name": "Done",
+                    })),
+                ]),
+            )
+            .await
+            .expect("the spelling names the file");
+
+        assert_eq!(response.items_applied, 2);
+        assert!(fixture.root.path().join("Areas/Mover.md").exists());
+        assert!(
+            !fixture
+                .root
+                .path()
+                .join("Protected/Sensitive/Mover.md")
+                .exists()
+        );
+        assert!(
+            fixture
+                .root
+                .path()
+                .join("Protected/Sensitive/Done.md")
+                .exists()
+        );
+        assert!(
+            !fixture
+                .root
+                .path()
+                .join("Protected/Sensitive/Renamed.md")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_tag_update_applies_to_the_file_a_redundant_spelling_names() {
+        let fixture = fixture(all_rights_policy()).await;
+        add_file(&fixture, "Protected/Sensitive/Note.md", "# Note\n").await;
+        let revision = revision_of(&fixture, "Protected/Sensitive/Note.md").await;
+
+        let response = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                batch_request(vec![batch_item(serde_json::json!({
+                    "op": "update_tags",
+                    "id": "Protected//Sensitive/Note.md",
+                    "add": ["space/work"],
+                    "expected_revision": revision,
+                }))]),
+            )
+            .await
+            .expect("the spelling names the file");
+
+        assert_eq!(response.items_applied, 1);
+        assert_eq!(response.summary.added_tags.get("space/work"), Some(&1));
+        let content =
+            std::fs::read_to_string(fixture.root.path().join("Protected/Sensitive/Note.md"))
+                .unwrap();
+        assert!(content.contains("space/work"), "{content}");
     }
 }
 
