@@ -36,7 +36,7 @@ static MARKDOWN_TITLE_RE: Lazy<Regex> = Lazy::new(|| {
 });
 
 static TAG_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?m)(?:^|\s)#([A-Za-z0-9_\-/]+)").expect("valid tag regex"));
+    Lazy::new(|| Regex::new(r"(?m)(?:^|\s)#([\p{L}\p{N}_\-/]+)").expect("valid tag regex"));
 static FRONTMATTER_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?s)\A(?:\u{feff})?---\r?\n(.*?)\r?\n---(?:\r?\n|$)")
         .expect("valid frontmatter regex")
@@ -298,16 +298,25 @@ pub fn extract_context_window(content: &str, start: usize, end: usize, window: u
     content[safe_left..safe_right].trim().replace("\n", " ")
 }
 
+/// Inline `#tags` in `content`: letters, digits, underscore, hyphen and slash
+/// after a line start or whitespace, minus the segments that are code or raw
+/// HTML and minus the tags that are all numeric, which is what Obsidian
+/// accepts.
 pub fn extract_tags(content: &str) -> Vec<String> {
-    let code_ranges = find_code_ranges(content);
+    let excluded = find_tag_excluded_ranges(content);
     let mut tags = TAG_RE
         .captures_iter(content)
         .filter_map(|cap| {
             let m = cap.get(0)?;
-            if code_ranges.iter().any(|range| range.contains(&m.start())) {
+            if excluded.iter().any(|range| range.contains(&m.start())) {
                 return None;
             }
-            cap.get(1).map(|x| x.as_str().to_string())
+            let tag = cap.get(1)?.as_str();
+            // An issue number such as `#199` is not a tag; a tag needs at least
+            // one character that is not a number.
+            tag.chars()
+                .any(|c| !c.is_numeric())
+                .then(|| tag.to_string())
         })
         .collect::<Vec<_>>();
 
@@ -488,6 +497,27 @@ fn push_tag(tags: &mut Vec<String>, raw: &str) {
 
 /// AST-driven code range detection for fenced/inline code segments.
 fn find_code_ranges(content: &str) -> Vec<Range<usize>> {
+    find_node_ranges(content, |value| {
+        matches!(value, NodeValue::CodeBlock(_) | NodeValue::Code(_))
+    })
+}
+
+/// Segments where a `#` does not open an inline tag: code, and raw HTML blocks
+/// and inline HTML, so a `style="color: #fff"` or a tag-like word inside a raw
+/// `<div>` block is not indexed.
+fn find_tag_excluded_ranges(content: &str) -> Vec<Range<usize>> {
+    find_node_ranges(content, |value| {
+        matches!(
+            value,
+            NodeValue::CodeBlock(_)
+                | NodeValue::Code(_)
+                | NodeValue::HtmlBlock(_)
+                | NodeValue::HtmlInline(_)
+        )
+    })
+}
+
+fn find_node_ranges(content: &str, include: impl Fn(&NodeValue) -> bool) -> Vec<Range<usize>> {
     if content.is_empty() {
         return Vec::new();
     }
@@ -500,8 +530,7 @@ fn find_code_ranges(content: &str) -> Vec<Range<usize>> {
 
     for node in root.descendants() {
         let data = node.data.borrow();
-        let is_code = matches!(&data.value, NodeValue::CodeBlock(_) | NodeValue::Code(_));
-        if !is_code {
+        if !include(&data.value) {
             continue;
         }
         if let Some(range) = sourcepos_to_byte_range(content, &line_starts, data.sourcepos) {
@@ -1004,9 +1033,41 @@ pub fn breadcrumb_prefix(note_path: &str, note_title: &str, heading_path: &[Head
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_frontmatter_tags, extract_image_embeds, extract_wikilinks, only_tags_changed,
-        parse_frontmatter, set_frontmatter_tags,
+        extract_frontmatter_tags, extract_image_embeds, extract_tags, extract_wikilinks,
+        only_tags_changed, parse_frontmatter, set_frontmatter_tags,
     };
+
+    #[test]
+    fn inline_tags_need_a_character_that_is_not_a_number_and_keep_unicode() {
+        let body = concat!(
+            "Issues #199 and #42, releases #v2 and #2026-plan,\n",
+            "#snake_case #deep/nested #perché #über #日本語 #\u{fb01}x\n",
+        );
+        let mut expected = vec![
+            "2026-plan",
+            "v2",
+            "snake_case",
+            "deep/nested",
+            "perché",
+            "über",
+            "日本語",
+            "\u{fb01}x",
+        ];
+        expected.sort();
+        assert_eq!(extract_tags(body), expected);
+    }
+
+    #[test]
+    fn inline_tags_ignore_code_and_raw_html() {
+        let body = concat!(
+            "<div style=\"background: #abc\">\n",
+            "Inside a raw block #alsoHidden\n",
+            "</div>\n\n",
+            "Prose with <span style=\"color: #fff\">colour</span> keeps #shown.\n\n",
+            "`#inlineCode` and\n\n```\n#fencedCode\n```\n",
+        );
+        assert_eq!(extract_tags(body), ["shown"]);
+    }
 
     #[test]
     fn wikilink_targets_are_link_paths_without_alias_heading_or_block() {

@@ -4143,3 +4143,67 @@ async fn postgres_upgrade_reprojects_links_written_as_raw_text() {
     );
     f.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_upgrade_repurges_tags_indexed_from_raw_text() {
+    let f = Fixture::new().await;
+    std::fs::write(
+        f.root.path().join("Issue.md"),
+        "# Issue\n\nSaw #199 and #v2, #2026-plan and #perché.\n\nA <span style=\"color: #fff\">raw</span> one.\n",
+    )
+    .unwrap();
+    f.project().await;
+    let pool = &f.service.store.db().pool;
+    // Recreate the pre-0026 tag set of the same body: the numeric-only and raw
+    // HTML tags the old extractor accepted, and the ASCII prefix it kept of a
+    // Unicode tag.
+    sqlx::raw_sql("INSERT INTO tags(note_id,tag,policy_tag) VALUES('Issue.md','199','199'),('Issue.md','fff','fff'),('Issue.md','perch','perch'); UPDATE vault_files SET projected_row_count=projected_row_count+3 WHERE path='Issue.md'; DELETE FROM _sqlx_migrations WHERE version=26;")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        f.service
+            .store
+            .sql_revisions()
+            .await
+            .unwrap()
+            .values()
+            .all(|revision| !revision.is_empty())
+    );
+    f.service.store.db().migrate().await.unwrap();
+    assert!(
+        f.service
+            .store
+            .sql_revisions()
+            .await
+            .unwrap()
+            .values()
+            .all(String::is_empty)
+    );
+    f.project().await;
+    let written: Vec<(String,)> =
+        sqlx::query_as("SELECT tag FROM tags WHERE note_id='Issue.md' ORDER BY tag COLLATE \"C\"")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        written,
+        [
+            ("2026-plan".to_string(),),
+            ("perché".to_string(),),
+            ("v2".to_string(),)
+        ]
+    );
+    let listed = f
+        .service
+        .list_tags(&admin(), NoteTimeFilter::default())
+        .await
+        .unwrap()
+        .tags
+        .into_iter()
+        .map(|tag| tag.tag)
+        .collect::<Vec<_>>();
+    assert_eq!(listed, ["2026-plan", "perché", "v2"]);
+    f.cleanup().await;
+}
