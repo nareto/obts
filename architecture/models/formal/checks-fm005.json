@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "modelId": "OBTS-FM-005",
-  "architectureRevision": 12,
+  "architectureRevision": 84,
   "architectureStatus": "accepted",
   "tooling": {
     "workers": 1,
@@ -233,6 +233,70 @@
       "expectedInvariant": "ExportCompleteSafe",
       "requiredWitness": "CompleteWithLease",
       "minimumTraceDepth": 4
+    },
+    {
+      "id": "fm005-delete-safety",
+      "config": "fm005-delete-safety.cfg",
+      "kind": "positive-safety",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 10000,
+      "maximumDepth": 100,
+      "baseline": {"generated": 8, "distinct": 4, "depth": 4, "minGenerated": 4, "minDistinct": 2, "minDepth": 2}
+    },
+    {
+      "id": "fm005-delete-liveness",
+      "config": "fm005-delete-liveness.cfg",
+      "kind": "positive-liveness",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 10000,
+      "maximumDepth": 100,
+      "baseline": {"generated": 8, "distinct": 4, "depth": 4, "minGenerated": 4, "minDistinct": 2, "minDepth": 2}
+    },
+    {
+      "id": "fm005-delete-drift-safety",
+      "config": "fm005-delete-drift-safety.cfg",
+      "kind": "positive-safety",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 10000,
+      "maximumDepth": 100,
+      "baseline": {"generated": 12, "distinct": 6, "depth": 5, "minGenerated": 6, "minDistinct": 3, "minDepth": 2}
+    },
+    {
+      "id": "fm005-delete-unsettled-safety",
+      "config": "fm005-delete-unsettled-safety.cfg",
+      "kind": "positive-safety",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 10000,
+      "maximumDepth": 100,
+      "baseline": {"generated": 6, "distinct": 3, "depth": 3, "minGenerated": 3, "minDistinct": 1, "minDepth": 1}
+    },
+    {
+      "id": "fm005-reach-delete-unsettled-rejection",
+      "config": "fm005-reach-delete-unsettled-rejection.cfg",
+      "kind": "reachability",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 10000,
+      "maximumDepth": 100,
+      "expectedInvariant": "NeverRejected",
+      "requiredWitness": "RejectUnsettledDelete",
+      "minimumTraceDepth": 3
+    },
+    {
+      "id": "fm005-negative-delete-unsettled-bypass",
+      "config": "fm005-negative-delete-unsettled-bypass.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 10000,
+      "maximumDepth": 100,
+      "expectedInvariant": "DeleteKeepsHistory",
+      "requiredWitness": "DeleteOverUnsettledWork",
+      "minimumTraceDepth": 3
     }
   ]
 }

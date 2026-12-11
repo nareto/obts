@@ -2,11 +2,14 @@
 EXTENDS FiniteSets, Naturals, Sequences, TLC
 
 (***************************************************************************
-OBTS-FM-005, architecture revision 12. This focused bounded model separates
+OBTS-FM-005, architecture revision 84. This focused bounded model separates
 mandatory caller revision admission from the source-revision CAS seam, and
-policy selection from bounded Markdown export hydration/serialization. It is
-not a hashing, ZIP, SQL-policy, filesystem-permission, HTTP-streaming, or
-implementation-conformance proof.
+policy selection from bounded Markdown export hydration/serialization. The
+delete lane runs the same revision protocol for a file delete, whose outcome
+is absence, and refuses a delete while the file's current bytes are not yet
+captured in local history or the device's own proposal awaits conflict
+review. It is not a hashing, ZIP, SQL-policy, filesystem-permission,
+HTTP-streaming, Git-capture, or implementation-conformance proof.
 ***************************************************************************)
 
 CONSTANTS FileA, FileB, DeniedFile, NoFile,
@@ -20,7 +23,21 @@ TerminalPhases == {"Written", "Rejected", "Ready", "FailedReleased"}
 ASSUME FileA # FileB /\ FileA # DeniedFile /\ FileB # DeniedFile
 ASSUME NoFile \notin Corpus
 ASSUME Cardinality({Revision0, Revision1, Revision2, NoRevision}) = 4
-ASSUME Mode \in {"revision", "export"}
+ASSUME Mode \in {"revision", "delete", "export"}
+
+RevisionModes == {"revision", "delete"}
+Deleted == "deleted"
+ASSUME Deleted \notin {Revision0, Revision1, Revision2, NoRevision}
+
+\* Revision0 is the file's current bytes. Under "uncaptured" a Bridge write
+\* produced them and the headless client has not committed them yet, so local
+\* history does not hold them; under "conflicted" the device's own proposal
+\* awaits conflict review. Revision1 only ever arrives from history.
+UncapturedLocalWork == FaultMode \in {"uncaptured", "uncaptured-bypass"}
+ConflictedLocalWork == FaultMode = "conflicted"
+LocalWorkSettled == ~UncapturedLocalWork /\ ~ConflictedLocalWork
+InHistory(revision) == revision # Revision0 \/ ~UncapturedLocalWork
+MutationOutcome == IF Mode = "delete" THEN Deleted ELSE Revision2
 
 VARIABLES phase, currentRevision, expectedRevision, capturedRevision,
           writeAuthorized, seamMatched, mutationCount,
@@ -52,7 +69,7 @@ Init ==
   /\ lastAction = "Init"
 
 BeginRevision ==
-  /\ Mode = "revision" /\ phase = "Idle"
+  /\ Mode \in RevisionModes /\ phase = "Idle"
   /\ phase' = "Read"
   /\ lastAction' = "BeginRevision"
   /\ UNCHANGED <<currentRevision, expectedRevision, capturedRevision,
@@ -60,9 +77,10 @@ BeginRevision ==
        bodyLease, manifestWritten, archived, cleanupDone>>
 
 ValidateRevision ==
-  /\ Mode = "revision" /\ phase = "Read"
+  /\ Mode \in RevisionModes /\ phase = "Read"
   /\ expectedRevision # NoRevision
   /\ expectedRevision = currentRevision
+  /\ Mode = "delete" => LocalWorkSettled
   /\ phase' = "Prepared"
   /\ capturedRevision' = currentRevision
   /\ writeAuthorized' = TRUE
@@ -71,7 +89,7 @@ ValidateRevision ==
        candidates, spooled, bodyLease, manifestWritten, archived, cleanupDone>>
 
 RejectRevision ==
-  /\ Mode = "revision" /\ phase = "Read"
+  /\ Mode \in RevisionModes /\ phase = "Read"
   /\ expectedRevision = NoRevision \/ expectedRevision # currentRevision
   /\ phase' = "Rejected"
   /\ cleanupDone' = TRUE
@@ -80,8 +98,22 @@ RejectRevision ==
        writeAuthorized, seamMatched, mutationCount, candidates, spooled,
        bodyLease, manifestWritten, archived>>
 
+\* A matching delete is still refused while removing the bytes could lose
+\* them from history or stack the delete on unreviewed conflict work.
+RejectUnsettledDelete ==
+  /\ Mode = "delete" /\ phase = "Read"
+  /\ expectedRevision # NoRevision
+  /\ expectedRevision = currentRevision
+  /\ ~LocalWorkSettled
+  /\ phase' = "Rejected"
+  /\ cleanupDone' = TRUE
+  /\ lastAction' = "RejectUnsettledDelete"
+  /\ UNCHANGED <<currentRevision, expectedRevision, capturedRevision,
+       writeAuthorized, seamMatched, mutationCount, candidates, spooled,
+       bodyLease, manifestWritten, archived>>
+
 ExternalChange ==
-  /\ Mode = "revision" /\ phase = "Prepared"
+  /\ Mode \in RevisionModes /\ phase = "Prepared"
   /\ FaultMode \in {"drift", "drift-bypass"}
   /\ currentRevision = Revision0
   /\ currentRevision' = Revision1
@@ -91,10 +123,10 @@ ExternalChange ==
        manifestWritten, archived, cleanupDone>>
 
 AtomicRevisionWrite ==
-  /\ Mode = "revision" /\ phase = "Prepared"
+  /\ Mode \in RevisionModes /\ phase = "Prepared"
   /\ capturedRevision = currentRevision
   /\ phase' = "Written"
-  /\ currentRevision' = Revision2
+  /\ currentRevision' = MutationOutcome
   /\ seamMatched' = TRUE
   /\ mutationCount' = mutationCount + 1
   /\ cleanupDone' = TRUE
@@ -103,7 +135,7 @@ AtomicRevisionWrite ==
        candidates, spooled, bodyLease, manifestWritten, archived>>
 
 RejectRevisionDrift ==
-  /\ Mode = "revision" /\ phase = "Prepared"
+  /\ Mode \in RevisionModes /\ phase = "Prepared"
   /\ capturedRevision # currentRevision
   /\ phase' = "Rejected"
   /\ cleanupDone' = TRUE
@@ -113,11 +145,11 @@ RejectRevisionDrift ==
        bodyLease, manifestWritten, archived>>
 
 WriteWithoutPrecondition ==
-  /\ Mode = "revision" /\ phase = "Read"
+  /\ Mode \in RevisionModes /\ phase = "Read"
   /\ FaultMode \in {"missing-bypass", "stale-bypass"}
   /\ expectedRevision = NoRevision \/ expectedRevision # currentRevision
   /\ phase' = "Written"
-  /\ currentRevision' = Revision2
+  /\ currentRevision' = MutationOutcome
   /\ mutationCount' = mutationCount + 1
   /\ cleanupDone' = TRUE
   /\ lastAction' = "WriteWithoutPrecondition"
@@ -125,16 +157,34 @@ WriteWithoutPrecondition ==
        seamMatched, candidates, spooled, bodyLease, manifestWritten, archived>>
 
 WriteAfterDrift ==
-  /\ Mode = "revision" /\ phase = "Prepared"
+  /\ Mode \in RevisionModes /\ phase = "Prepared"
   /\ FaultMode = "drift-bypass"
   /\ capturedRevision # currentRevision
   /\ phase' = "Written"
-  /\ currentRevision' = Revision2
+  /\ currentRevision' = MutationOutcome
   /\ mutationCount' = mutationCount + 1
   /\ cleanupDone' = TRUE
   /\ lastAction' = "WriteAfterDrift"
   /\ UNCHANGED <<expectedRevision, capturedRevision, writeAuthorized,
        seamMatched, candidates, spooled, bodyLease, manifestWritten, archived>>
+
+\* Negative control: a revision-matched delete that skips the local-work
+\* check removes bytes history does not hold.
+DeleteOverUnsettledWork ==
+  /\ Mode = "delete" /\ phase = "Read"
+  /\ FaultMode = "uncaptured-bypass"
+  /\ expectedRevision # NoRevision
+  /\ expectedRevision = currentRevision
+  /\ phase' = "Written"
+  /\ capturedRevision' = currentRevision
+  /\ writeAuthorized' = TRUE
+  /\ seamMatched' = TRUE
+  /\ currentRevision' = Deleted
+  /\ mutationCount' = mutationCount + 1
+  /\ cleanupDone' = TRUE
+  /\ lastAction' = "DeleteOverUnsettledWork"
+  /\ UNCHANGED <<expectedRevision, candidates, spooled, bodyLease,
+       manifestWritten, archived>>
 
 BeginExport ==
   /\ Mode = "export" /\ phase = "Idle"
@@ -248,9 +298,10 @@ CompleteWithLease ==
        bodyLease, manifestWritten, archived, cleanupDone>>
 
 RevisionCoreNext ==
-  BeginRevision \/ ValidateRevision \/ RejectRevision \/ ExternalChange
-  \/ AtomicRevisionWrite \/ RejectRevisionDrift
-RevisionFaultNext == WriteWithoutPrecondition \/ WriteAfterDrift
+  BeginRevision \/ ValidateRevision \/ RejectRevision \/ RejectUnsettledDelete
+  \/ ExternalChange \/ AtomicRevisionWrite \/ RejectRevisionDrift
+RevisionFaultNext ==
+  WriteWithoutPrecondition \/ WriteAfterDrift \/ DeleteOverUnsettledWork
 RevisionNext == RevisionCoreNext \/ RevisionFaultNext \/ UNCHANGED vars
 
 ExportCoreNext ==
@@ -264,10 +315,14 @@ ExportNext == ExportCoreNext \/ ExportFaultNext \/ UNCHANGED vars
 RevisionMutationAuthorized ==
   phase = "Written" =>
     writeAuthorized /\ seamMatched /\ expectedRevision = capturedRevision
-    /\ mutationCount = 1 /\ currentRevision = Revision2
+    /\ mutationCount = 1 /\ currentRevision = MutationOutcome
 RejectedWritePreservesSource ==
   phase = "Rejected" => mutationCount = 0 /\ currentRevision \in {Revision0, Revision1}
-AllRevisionSafety == RevisionMutationAuthorized /\ RejectedWritePreservesSource
+DeleteKeepsHistory ==
+  (Mode = "delete" /\ phase = "Written") =>
+    LocalWorkSettled /\ InHistory(capturedRevision)
+AllRevisionSafety ==
+  RevisionMutationAuthorized /\ RejectedWritePreservesSource /\ DeleteKeepsHistory
 
 PolicyBeforeHydration == bodyLease = NoFile \/ bodyLease \in candidates
 DeniedFileNotSelected == DeniedFile \notin candidates
@@ -292,10 +347,10 @@ NeverCompleteWithLease == lastAction # "CompleteWithLease"
 RevisionSpec == Init /\ [][RevisionNext]_vars
 RevisionLiveSpec == RevisionSpec
   /\ WF_vars(BeginRevision) /\ WF_vars(ValidateRevision)
-  /\ WF_vars(RejectRevision) /\ WF_vars(AtomicRevisionWrite)
-  /\ WF_vars(RejectRevisionDrift)
+  /\ WF_vars(RejectRevision) /\ WF_vars(RejectUnsettledDelete)
+  /\ WF_vars(AtomicRevisionWrite) /\ WF_vars(RejectRevisionDrift)
 RevisionSettles ==
-  (Mode = "revision" /\ phase = "Idle") ~> (phase \in {"Written", "Rejected"})
+  (Mode \in RevisionModes /\ phase = "Idle") ~> (phase \in {"Written", "Rejected"})
 
 ExportSpec == Init /\ [][ExportNext]_vars
 ExportLiveSpec == ExportSpec

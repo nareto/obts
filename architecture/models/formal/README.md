@@ -580,19 +580,21 @@ Independent review approved this evidence for the repository gate. FM004 accepta
 | Field | Value |
 | --- | --- |
 | Status | Accepted focused bounded model |
-| Architecture revision | 12 |
-| Refined contracts | `OBTS-BRG-WRITE-001`, `OBTS-BRG-EXPORT-001`, export ownership aspects of `OBTS-BRG-BODY-001` |
+| Architecture revision | 84 (delete lane; revision and export lanes unchanged since 12) |
+| Refined contracts | `OBTS-BRG-WRITE-001`, `OBTS-BRG-DEL-001`, `OBTS-BRG-EXPORT-001`, export ownership aspects of `OBTS-BRG-BODY-001` |
 | Specification | `OBTSBridgeExternalProtocol.tla` |
-| Check matrix | `checks-fm005.json` (20 required checks) |
+| Check matrix | `checks-fm005.json` (26 required checks) |
 | Executable check | `npm run test:formal:bridge-protocol`; included in the Bridge and repository formal entry points |
 
 The revision lane separates caller admission from the atomic source-revision seam. Matching preconditions authorize one mutation; missing and stale inputs reject without mutation; a source change after preparation rejects at the seam. Three controls deliberately accept missing, stale, or post-validation-drift writes and must violate `RevisionMutationAuthorized`.
 
+The delete lane (`Mode = "delete"`, revision 84) runs the same admission and seam actions for a file delete, whose outcome is absence rather than new bytes, so matching, drift and liveness carry over unchanged. Its fault modes describe the file's local work: `uncaptured` current bytes that a Bridge write produced and the client has not committed, and `conflicted` device work awaiting review. A matching delete over either is rejected without mutation (`RejectUnsettledDelete`), and `DeleteKeepsHistory` requires every delete to remove only bytes that history holds while local work is settled. The control `DeleteOverUnsettledWork` skips that check and must violate `DeleteKeepsHistory`.
+
 The export lane selects the policy-visible candidate set before hydration, owns at most one candidate body, releases it after private spooling, writes the manifest before entries, and reaches terminal state only after archive completion or cancellation drain. Three controls deliberately hydrate a denied file, write an entry before the manifest, or claim completion while retaining a body lease.
 
-Actual TLC 2.19 used one worker and fingerprint polynomial 0. Nine positive safety/liveness checks passed; five reachability checks and six negative controls produced their declared invariant witnesses. The largest positive search was 50 generated / 24 distinct states at depth 11. Revision safety/liveness used 8/4/4; missing 7/3/3; stale 6/3/3; drift 12/6/5; export safety/liveness 20/10/10; export cancellation safety/drain 50/24/11. SANY passed before the matrix.
+Actual TLC 2.19 used one worker and fingerprint polynomial 0. Thirteen positive safety/liveness checks passed; six reachability checks and seven negative controls produced their declared invariant witnesses. The largest positive search was 50 generated / 24 distinct states at depth 11. Revision safety/liveness used 8/4/4; missing 7/3/3; stale 6/3/3; drift 12/6/5; export safety/liveness 20/10/10; export cancellation safety/drain 50/24/11; delete safety/liveness 8/4/4; delete drift 12/6/5; delete over uncaptured work 6/3/3. The conflicted-work rejection witness and the unsettled-delete control are reached at depth 3. SANY passed before the matrix.
 
-The model assumes a finite two-file visible export plus one denied file, one export body slot, deterministic eventual progress, and one symbolic external source change. It does not model token hashing, file bytes, SQL policy compilation, ZIP/path implementation, disk permissions/capacity, HTTP response-drop mechanics, timestamps, ETag parsing, database isolation, filesystem durability, or runtime conformance. Those remain executable and operational evidence obligations.
+The model assumes a finite two-file visible export plus one denied file, one export body slot, deterministic eventual progress, and one symbolic external source change. Local work is a per-run constant: the model does not explore a capture that settles it during the request, the client queue read, batch composition, or Git capture itself. It does not model token hashing, file bytes, SQL policy compilation, ZIP/path implementation, disk permissions/capacity, HTTP response-drop mechanics, timestamps, ETag parsing, database isolation, filesystem durability, or runtime conformance. Those remain executable and operational evidence obligations.
 
 ## OBTS-FM-006: Durable Browser-Assisted Onboarding
 

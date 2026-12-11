@@ -1,5 +1,5 @@
 schema_version: 1
-revision: 83
+revision: 84
 status: current
 updated: 2026-12-11
 authoritative_artifacts:
@@ -94,10 +94,11 @@ formal_models:
   - id: OBTS-FM-005
     status: accepted
     path: architecture/models/formal/OBTSBridgeExternalProtocol.tla
-    architecture_revision: 12
+    architecture_revision: 84
     checks: architecture/models/formal/checks-fm005.json
     refines:
       - OBTS-BRG-WRITE-001
+      - OBTS-BRG-DEL-001
       - OBTS-BRG-EXPORT-001
       - OBTS-BRG-BODY-001
   - id: OBTS-FM-006

@@ -31,6 +31,12 @@ const requiredChecks = [
   'fm005-negative-denied-hydration',
   'fm005-negative-entry-before-manifest',
   'fm005-negative-export-lease',
+  'fm005-delete-safety',
+  'fm005-delete-liveness',
+  'fm005-delete-drift-safety',
+  'fm005-delete-unsettled-safety',
+  'fm005-reach-delete-unsettled-rejection',
+  'fm005-negative-delete-unsettled-bypass',
 ];
 
 try {
@@ -72,12 +78,12 @@ function requireFile(path, label) {
 }
 
 function validateManifest(manifest) {
-  if (manifest.schemaVersion !== 1 || manifest.modelId !== 'OBTS-FM-005' || manifest.architectureRevision !== 12 || manifest.architectureStatus !== 'accepted') {
-    throw new Error('checks-fm005.json must describe accepted OBTS-FM-005 at architecture revision 12.');
+  if (manifest.schemaVersion !== 1 || manifest.modelId !== 'OBTS-FM-005' || manifest.architectureRevision !== 84 || manifest.architectureStatus !== 'accepted') {
+    throw new Error('checks-fm005.json must describe accepted OBTS-FM-005 at architecture revision 84.');
   }
   const architectureManifest = readFileSync(architectureManifestPath, 'utf8');
-  if (!/id: OBTS-FM-005[\s\S]*?architecture_revision: 12/u.test(architectureManifest)) {
-    throw new Error('architecture/manifest.yaml does not register OBTS-FM-005 at revision 12.');
+  if (!/id: OBTS-FM-005[\s\S]*?architecture_revision: 84/u.test(architectureManifest)) {
+    throw new Error('architecture/manifest.yaml does not register OBTS-FM-005 at revision 84.');
   }
   requireFile(contained(manifest.model, 'model'), 'FM005 model');
   if (!Array.isArray(manifest.checks) || manifest.checks.length !== requiredChecks.length) {
