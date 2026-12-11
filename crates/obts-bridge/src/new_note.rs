@@ -848,6 +848,29 @@ pub fn validate_file_path(path: &str) -> Result<String, WriteError> {
     Ok(normalized)
 }
 
+/// The canonical spelling of a path a request named, for a policy decision: the
+/// redundant separator, the `.` segment and the trailing separator are dropped,
+/// which is what the filesystem read does too. `None` when the path is absolute
+/// or carries a `..` segment, because neither ever names a vault file.
+pub fn normalize_vault_path(path: &str) -> Option<String> {
+    let path = path.trim();
+    if path.is_empty() || path.starts_with('/') {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => continue,
+            ".." => return None,
+            segment => segments.push(segment),
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
 /// Validates a literal file name for a rename. Obsidian names are literal (no
 /// slugification), so spaces and capitals are kept; the file type's extension
 /// is preserved and cannot change.

@@ -2170,6 +2170,109 @@ mod tests {
         assert!(!root.path().join("Notes/Old.md").exists());
     }
 
+    /// A state whose one context denies `Protected/Sensitive` in every right.
+    async fn protected_state(
+        source: &std::sync::Arc<FilesystemSource>,
+        deny_delete_only: bool,
+    ) -> (AppState, VaultStore) {
+        let deny = || {
+            crate::authorization::AccessRule::deny(crate::authorization::AccessMatcher {
+                path_prefix: Some("Protected/Sensitive".to_string()),
+                ..Default::default()
+            })
+        };
+        let allow = || {
+            crate::authorization::AccessRule::allow(crate::authorization::AccessMatcher::allow_all())
+        };
+        let policy = if deny_delete_only {
+            AccessPolicy {
+                read: vec![allow()],
+                delete: vec![deny(), allow()],
+                ..AccessPolicy::default()
+            }
+        } else {
+            AccessPolicy {
+                read: vec![deny(), allow()],
+                delete: vec![allow()],
+                ..AccessPolicy::default()
+            }
+        };
+        let runtime_config = RuntimeConfigState::for_tests(&AppConfig {
+            contexts: BTreeMap::from([("admin".to_string(), policy.clone())]),
+            ..AppConfig::default()
+        });
+        let store = VaultStore::new(10);
+        store
+            .set_authorization_config(BTreeMap::from([("admin".to_string(), policy)]))
+            .await;
+        let state = AppState {
+            service: VaultBridgeService::new_with_filesystem(store.clone(), source.clone(), None),
+            api_tokens: ApiTokenState::for_tests([("agent", "secret-token", "admin")]),
+            mcp: None,
+            runtime_config,
+        };
+        (state, store)
+    }
+
+    #[tokio::test]
+    async fn a_delete_is_decided_on_the_path_the_request_spells() {
+        let root = tempdir().unwrap();
+        let source = std::sync::Arc::new(FilesystemSource::new(root.path()).unwrap());
+        let (state, store) = protected_state(&source, true).await;
+        project_file(
+            root.path(),
+            &store,
+            "Protected/Sensitive/Note.md",
+            "# Note\n",
+        )
+        .await;
+        let app = app_router(state);
+        let delete = |id: &str| {
+            Request::post("/api/v1/vault-files/delete")
+                .header("x-api-key", "secret-token")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": id,
+                        "expected_revision": crate::store::whole_file_revision("# Note\n"),
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+
+        for spelling in [
+            "Protected//Sensitive/Note.md",
+            "Protected/./Sensitive/Note.md",
+            "Protected/Sensitive/Note.md/",
+        ] {
+            let response = app.clone().oneshot(delete(spelling)).await.unwrap();
+            let status = response.status();
+            assert_eq!(status, StatusCode::FORBIDDEN, "{spelling}");
+            assert!(
+                root.path().join("Protected/Sensitive/Note.md").exists(),
+                "{spelling} deleted the file the deny rule protects"
+            );
+        }
+
+        // Delete is allowed; read is not, and an unreadable file is missing.
+        let (state, store) = protected_state(&source, false).await;
+        project_file(
+            root.path(),
+            &store,
+            "Protected/Sensitive/Note.md",
+            "# Note\n",
+        )
+        .await;
+        let app = app_router(state);
+        let response = app
+            .oneshot(delete("Protected//Sensitive/Note.md"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(root.path().join("Protected/Sensitive/Note.md").exists());
+    }
+
     #[tokio::test]
     async fn a_write_body_above_the_configured_limit_is_413() {
         let root = tempdir().unwrap();

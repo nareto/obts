@@ -3293,9 +3293,13 @@ mod vault_file_call_tests {
     }
 
     async fn call(state: McpState, arguments: &str) -> Value {
+        call_tool(state, "get_vault_file", arguments).await
+    }
+
+    async fn call_tool(state: McpState, tool: &str, arguments: &str) -> Value {
         let app = super::app_router(state);
         let body = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"get_vault_file","arguments":{arguments}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
         );
         let response = app
             .oneshot(
@@ -3310,6 +3314,109 @@ mod vault_file_call_tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    /// A state whose vault carries one note under a folder `policy` protects,
+    /// plus the vault root so a caller can check what is still on disk.
+    async fn protected_state(policy: AccessPolicy) -> (McpState, tempfile::TempDir) {
+        let store = VaultStore::new(10);
+        store
+            .set_authorization_config(BTreeMap::from([("admin".to_string(), policy)]))
+            .await;
+        let root = tempdir().unwrap();
+        let source = std::sync::Arc::new(FilesystemSource::new(root.path()).unwrap());
+        let content = "# Note\n";
+        let revision = source
+            .create("Protected/Sensitive/Note.md", content)
+            .await
+            .unwrap();
+        store
+            .project_filesystem_file(RecoveredVaultFileState {
+                path: "Protected/Sensitive/Note.md".into(),
+                content: content.into(),
+                file_type: crate::new_note::NewNoteFileType::Md,
+                couchdb_rev: revision,
+                created_at: Some(chrono::Utc::now()),
+                updated_at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+        let token_dir = tempdir().unwrap();
+        let token_file = token_dir.path().join("admin");
+        std::fs::write(&token_file, "synthetic-token").unwrap();
+        std::mem::forget(token_dir);
+        let state = McpState::new(
+            VaultBridgeService::new_with_filesystem(store, source, None),
+            None,
+            Some(token_file),
+            None,
+            BTreeMap::from([(
+                "admin".to_string(),
+                McpTokenConfig {
+                    context: "admin".to_string(),
+                },
+            )]),
+        )
+        .unwrap();
+        (state, root)
+    }
+
+    #[tokio::test]
+    async fn delete_vault_file_is_decided_on_the_path_the_tool_call_spells() {
+        let deny = || {
+            crate::authorization::AccessRule::deny(crate::authorization::AccessMatcher {
+                path_prefix: Some("Protected/Sensitive".to_string()),
+                ..Default::default()
+            })
+        };
+        let allow = || {
+            crate::authorization::AccessRule::allow(crate::authorization::AccessMatcher::allow_all())
+        };
+        let (denied, root) = protected_state(AccessPolicy {
+            read: vec![allow()],
+            delete: vec![deny(), allow()],
+            ..AccessPolicy::default()
+        })
+        .await;
+        let revision = crate::store::whole_file_revision("# Note\n");
+        for spelling in [
+            "Protected//Sensitive/Note.md",
+            "Protected/./Sensitive/Note.md",
+            "Protected/Sensitive/Note.md/",
+        ] {
+            let payload = call_tool(
+                denied.clone(),
+                "delete_vault_file",
+                &format!(r#"{{"id":"{spelling}","expected_revision":"{revision}"}}"#),
+            )
+            .await;
+            assert_eq!(payload["result"]["isError"], true, "{spelling}: {payload}");
+            assert!(
+                text_block(&payload).contains("denied"),
+                "{spelling}: {payload}"
+            );
+            assert!(
+                root.path().join("Protected/Sensitive/Note.md").exists(),
+                "{spelling} deleted the file the deny rule protects"
+            );
+        }
+
+        // Delete is allowed; read is not, and an unreadable file is missing.
+        let (unreadable, root) = protected_state(AccessPolicy {
+            read: vec![deny(), allow()],
+            delete: vec![allow()],
+            ..AccessPolicy::default()
+        })
+        .await;
+        let payload = call_tool(
+            unreadable,
+            "delete_vault_file",
+            &format!(r#"{{"id":"Protected//Sensitive/Note.md","expected_revision":"{revision}"}}"#),
+        )
+        .await;
+        assert_eq!(payload["result"]["isError"], true, "{payload}");
+        assert!(text_block(&payload).contains("not visible"), "{payload}");
+        assert!(root.path().join("Protected/Sensitive/Note.md").exists());
     }
 
     fn text_block(payload: &Value) -> &str {

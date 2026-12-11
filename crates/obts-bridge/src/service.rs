@@ -18,7 +18,7 @@ use crate::links::RenameMap;
 use crate::model::{Note, NoteId, SelectionResult, VaultFile, VaultFileRead, VaultImageSummary};
 use crate::new_note::{
     ContentEncoding, NewNoteFileType, NewNoteRequest, PersistenceFailureKind, UnsettledLocalWork,
-    UpdateNoteRequest, WriteError, created_file_title,
+    UpdateNoteRequest, WriteError, created_file_title, normalize_vault_path,
 };
 use crate::relocation::{PlannedDelete, RelocationPlan};
 use crate::search::{SearchMode, SearchResponse};
@@ -1514,13 +1514,14 @@ impl VaultBridgeService {
                 Utc::now(),
             )
             .await?;
+        let deleted = NoteId::new(delete.path.clone());
         let plan = RelocationPlan {
             deletes: vec![delete],
             ..RelocationPlan::default()
         };
         let applied = self.apply_relocation(plan, false, &[], deadline).await?;
         Ok(VaultFileDeleteResponse {
-            id: file_id,
+            id: deleted,
             status: "deleted",
             operation_id: applied.operation_id,
             local_projection: if applied.deletes_projected {
@@ -1534,6 +1535,10 @@ impl VaultBridgeService {
     /// Validates one file delete and binds it to the bytes the caller read: the
     /// file is readable, `delete` allows it, the path has history to recover it
     /// from, and its whole-file revision is the one the caller sent.
+    ///
+    /// The path is normalized first, so every check and the removal itself name
+    /// the file the vault holds: a request spelling such as `A//B.md` must not
+    /// answer a deny rule for `A/` while removing `A/B.md`.
     async fn plan_vault_file_delete(
         &self,
         auth: &AuthContext,
@@ -1546,18 +1551,23 @@ impl VaultBridgeService {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .ok_or(ServiceError::Write(WriteError::PreconditionRequired))?;
-        if crate::images::is_image_path(path) {
+        let path = normalize_vault_path(path).ok_or_else(|| {
+            ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!("'{path}' is not a vault-relative file path"),
+            })
+        })?;
+        if crate::images::is_image_path(&path) {
             return Err(ServiceError::Write(WriteError::InvalidUpdate {
                 reason: "image attachments are never written through the bridge".to_string(),
             }));
         }
-        if crate::filesystem::is_hard_excluded_path(path) {
+        if crate::filesystem::is_hard_excluded_path(&path) {
             return Err(ServiceError::Write(WriteError::InvalidUpdate {
                 reason: format!("'{path}' is excluded from bridge reads and writes"),
             }));
         }
         let file = filesystem
-            .read_raw(path)
+            .read_raw(&path)
             .await
             .map_err(|error| match error {
                 FilesystemError::NotFound | FilesystemError::UnsupportedPath(_) => {
@@ -1565,7 +1575,7 @@ impl VaultBridgeService {
                 }
                 other => ServiceError::FilesystemWrite(other),
             })?;
-        let opaque = is_opaque_path(path);
+        let opaque = is_opaque_path(&path);
         let content = if opaque {
             String::new()
         } else {
@@ -1578,7 +1588,7 @@ impl VaultBridgeService {
         self.store
             .authorize_vault_file_delete(
                 auth,
-                path,
+                &path,
                 &content,
                 file.created_at,
                 file.updated_at,
@@ -1592,7 +1602,7 @@ impl VaultBridgeService {
         // Only after authorization: an unreadable path must not reveal whether
         // the root policy ignores it.
         if filesystem
-            .is_path_ignored(path)
+            .is_path_ignored(&path)
             .map_err(ServiceError::FilesystemWrite)?
         {
             return Err(ServiceError::Write(WriteError::InvalidUpdate {
@@ -7474,6 +7484,291 @@ done"#,
         assert!(fixture.root.path().join("Alpha.md").exists());
         assert!(fixture.root.path().join("Project/Note.md").exists());
         assert!(!fixture.root.path().join("Areas/Project").exists());
+    }
+}
+
+#[cfg(test)]
+mod path_spelling_tests {
+    //! A request may spell a path with a redundant separator, a `.` segment or a
+    //! trailing separator. Such a spelling names the file the vault holds, so no
+    //! right may answer differently for it: a deny rule protects the file it
+    //! names, and an allow rule applies to the path it selects.
+
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use chrono::Utc;
+    use tempfile::tempdir;
+
+    use super::{DeleteVaultFileRequest, ServiceError, VaultBridgeService};
+    use crate::authorization::{
+        AccessMatcher, AccessPolicy, AccessRule, AuthContext, ContextName, FolderPolicy,
+    };
+    use crate::filesystem::FilesystemSource;
+    use crate::new_note::{NewNoteFileType, WriteError};
+    use crate::store::{RecoveredVaultFileState, VaultStore};
+
+    /// The folder every right's deny rule names, two segments deep so a spelling
+    /// can put its redundancy inside the prefix.
+    const SENSITIVE: &str = "Protected/Sensitive";
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        source: Arc<FilesystemSource>,
+        store: VaultStore,
+        service: VaultBridgeService,
+        auth: AuthContext,
+    }
+
+    async fn fixture(policy: AccessPolicy) -> Fixture {
+        let store = VaultStore::new(10);
+        store
+            .set_authorization_config(BTreeMap::from([("agent".to_string(), policy)]))
+            .await;
+        let root = tempdir().unwrap();
+        let source = Arc::new(FilesystemSource::new(root.path()).unwrap());
+        let service = VaultBridgeService::new_with_filesystem(store.clone(), source.clone(), None);
+        let auth = AuthContext::new(ContextName::new("agent"), "test:agent".into());
+        Fixture {
+            root,
+            source,
+            store,
+            service,
+            auth,
+        }
+    }
+
+    async fn add_file(fixture: &Fixture, path: &str, content: &str) {
+        if let Some(parent) = std::path::Path::new(path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(fixture.root.path().join(parent)).unwrap();
+        }
+        let revision = fixture.source.create(path, content).await.unwrap();
+        fixture
+            .store
+            .project_filesystem_file(RecoveredVaultFileState {
+                path: path.to_string(),
+                content: content.to_string(),
+                file_type: NewNoteFileType::from_path(path).unwrap(),
+                couchdb_rev: revision,
+                created_at: Some(Utc::now()),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn revision_of(fixture: &Fixture, path: &str) -> String {
+        crate::store::whole_file_revision(&fixture.source.read(path).await.unwrap().content)
+    }
+
+    fn allow() -> AccessRule {
+        AccessRule::allow(AccessMatcher::allow_all())
+    }
+
+    /// Denies the sensitive folder in every right and grants everything else, so
+    /// a request that reaches the file behind the deny is the only failure.
+    fn protected_policy() -> AccessPolicy {
+        let deny = || {
+            AccessRule::deny(AccessMatcher {
+                path_prefix: Some(SENSITIVE.to_string()),
+                ..Default::default()
+            })
+        };
+        AccessPolicy {
+            read: vec![deny(), allow()],
+            create: vec![deny(), allow()],
+            edit: vec![deny(), allow()],
+            r#move: vec![deny(), allow()],
+            rename: vec![deny(), allow()],
+            delete: vec![deny(), allow()],
+            tag: vec![
+                deny(),
+                AccessRule::allow(AccessMatcher {
+                    tag_patterns: vec!["space/*".to_string()],
+                    ..Default::default()
+                }),
+            ],
+            folders: FolderPolicy {
+                create: vec![deny(), allow()],
+                rename: vec![deny(), allow()],
+                r#move: vec![deny(), allow()],
+                delete: vec![deny(), allow()],
+            },
+        }
+    }
+
+    /// Every right granted, so a spelling that fails here names the wrong file
+    /// rather than meeting a rule.
+    fn all_rights_policy() -> AccessPolicy {
+        AccessPolicy::admin()
+    }
+
+    /// The protected policy with `read` opened, so a test can see the right it is
+    /// about rather than the read refusal in front of it.
+    fn protected_policy_with_read() -> AccessPolicy {
+        AccessPolicy {
+            read: vec![allow()],
+            ..protected_policy()
+        }
+    }
+
+    /// The three redundant spellings of one vault path: the doubled separator
+    /// and the `.` segment fall inside the parent folder, where the deny rule
+    /// spans the boundary the spelling moves; the trailing separator names the
+    /// same file.
+    fn spellings(path: &str) -> Vec<String> {
+        let (first, rest) = path.split_once('/').expect("a nested path");
+        vec![
+            format!("{first}//{rest}"),
+            format!("{first}/./{rest}"),
+            format!("{path}/"),
+        ]
+    }
+
+    fn delete_request(id: &str, revision: Option<&str>) -> DeleteVaultFileRequest {
+        DeleteVaultFileRequest {
+            id: id.to_string(),
+            expected_revision: revision.map(str::to_string),
+        }
+    }
+
+    fn is_denied(error: &ServiceError, operation: &str) -> bool {
+        matches!(
+            error,
+            ServiceError::Write(WriteError::PolicyDenied {
+                operation: denied,
+                ..
+            }) if *denied == operation
+        )
+    }
+
+    fn batch_item(json: serde_json::Value) -> crate::batch_api::VaultChangeItem {
+        serde_json::from_value(json).expect("item parses")
+    }
+
+    fn batch_request(
+        items: Vec<crate::batch_api::VaultChangeItem>,
+    ) -> crate::batch_api::ApplyVaultChangesRequest {
+        crate::batch_api::ApplyVaultChangesRequest {
+            dry_run: false,
+            items,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delete_is_denied_however_the_request_spells_the_path() {
+        let fixture = fixture(protected_policy_with_read()).await;
+        add_file(&fixture, "Protected/Sensitive/Note.md", "# Note\n").await;
+        let revision = revision_of(&fixture, "Protected/Sensitive/Note.md").await;
+
+        for spelling in spellings("Protected/Sensitive/Note.md") {
+            let error = fixture
+                .service
+                .delete_vault_file(&fixture.auth, delete_request(&spelling, Some(&revision)))
+                .await
+                .expect_err("the deny rule protects the file");
+            assert!(is_denied(&error, "delete"), "{spelling}: {error:?}");
+            assert!(
+                fixture
+                    .root
+                    .path()
+                    .join("Protected/Sensitive/Note.md")
+                    .exists(),
+                "{spelling} deleted the file the deny rule protects"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delete_of_an_unreadable_file_is_missing_however_the_path_is_spelled() {
+        // Delete is allowed everywhere; read is not, and an unreadable file is
+        // answered as missing rather than as a policy refusal.
+        let fixture = fixture(AccessPolicy {
+            delete: vec![allow()],
+            ..protected_policy()
+        })
+        .await;
+        add_file(&fixture, "Protected/Sensitive/Note.md", "# Note\n").await;
+        let revision = revision_of(&fixture, "Protected/Sensitive/Note.md").await;
+
+        for spelling in spellings("Protected/Sensitive/Note.md") {
+            let error = fixture
+                .service
+                .delete_vault_file(&fixture.auth, delete_request(&spelling, Some(&revision)))
+                .await
+                .expect_err("an unreadable file is not deleted");
+            assert!(
+                matches!(error, ServiceError::NotFound),
+                "{spelling}: {error:?}"
+            );
+            assert!(
+                fixture
+                    .root
+                    .path()
+                    .join("Protected/Sensitive/Note.md")
+                    .exists(),
+                "{spelling} deleted a file the context cannot read"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_delete_is_denied_however_the_item_spells_the_path() {
+        let fixture = fixture(protected_policy_with_read()).await;
+        add_file(&fixture, "Protected/Sensitive/Note.md", "# Note\n").await;
+        let revision = revision_of(&fixture, "Protected/Sensitive/Note.md").await;
+
+        for spelling in spellings("Protected/Sensitive/Note.md") {
+            let error = fixture
+                .service
+                .apply_vault_changes(
+                    &fixture.auth,
+                    batch_request(vec![batch_item(serde_json::json!({
+                        "op": "delete_file",
+                        "id": spelling,
+                        "expected_revision": revision,
+                    }))]),
+                )
+                .await
+                .expect_err("the deny rule protects the file");
+            let detail = format!("{error:?}");
+            assert!(detail.contains("denied"), "{spelling}: {detail}");
+            assert!(
+                fixture
+                    .root
+                    .path()
+                    .join("Protected/Sensitive/Note.md")
+                    .exists(),
+                "{spelling} deleted the file the deny rule protects"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delete_applies_to_the_file_a_redundant_spelling_names() {
+        let fixture = fixture(all_rights_policy()).await;
+        add_file(&fixture, "Protected/Sensitive/Note.md", "# Note\n").await;
+        let revision = revision_of(&fixture, "Protected/Sensitive/Note.md").await;
+
+        let response = fixture
+            .service
+            .delete_vault_file(
+                &fixture.auth,
+                delete_request("Protected//Sensitive/Note.md", Some(&revision)),
+            )
+            .await
+            .expect("the spelling names the file");
+
+        assert_eq!(response.id.as_str(), "Protected/Sensitive/Note.md");
+        assert!(
+            !fixture
+                .root
+                .path()
+                .join("Protected/Sensitive/Note.md")
+                .exists()
+        );
     }
 }
 
