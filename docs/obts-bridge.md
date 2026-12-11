@@ -57,12 +57,14 @@ A single-file write records one hint (`record-local-change`) and lets the mainte
 {"paths":["Notes/Inbox/Note.md"],"rename_pairs":[{"source_path":"Notes/Old.md","destination_path":"Notes/Inbox/Old.md"}],"directories_changed":true,"commit_trailers":[{"key":"Obts-Origin","value":"bridge batch"},{"key":"Obts-Batch","value":"0190f3c1"}]}
 ```
 
-- `paths` are ordinary file hints; they are merged with whatever the queue already holds.
+- `paths` are ordinary file hints; they are merged with whatever the queue already holds. A deleted file is an ordinary hint too: the client finds it gone and records the deletion.
 - `rename_pairs` are proven source/destination pairs. The client validates lineage against the local tree and records a rename proposal, so history shows one rename rather than an unrelated delete and add. An unprovable pair degrades to ordinary delete and add obligations, exactly as a watcher-observed rename does.
 - `directories_changed` reconciles folder state from disk, which is how a folder created through the bridge becomes a durable directory intent: an empty folder exists only as `.obts/directory-state.json` state until it is pushed as a directory proposal with the same upload as the file changes.
 - `commit_trailers` name the operation in history. Each entry is `{key, value}`: the key is 1-64 letters, digits or dashes and the value is one trimmed line of at most 200 characters, because both become lines of a commit message. Pending trailers wait in the queue and are appended once, as a trailing block, to the local commit that captures the batch; a capture that finds nothing to commit keeps them for the retry, and a later unrelated commit never inherits them. Several batches captured together contribute one set of trailers each.
 
-Because the hint is a queue entry rather than a synchronous sync, the guarantee is one queue entry and one commit per batch, reached within one maintenance interval (`client.scan_interval_seconds`, default 2s), never synchronously. A batch that renames files, or that exceeds the hinted-capture path limit, disables the hinted fast path and is captured by the whole-vault inventory, which still produces one commit for the batch.
+Because the hint is a queue entry rather than a synchronous sync, the guarantee is one queue entry and one commit per batch, reached within one maintenance interval (`client.scan_interval_seconds`, default 2s), never synchronously. A batch that renames or deletes files, or that exceeds the hinted-capture path limit, disables the hinted fast path and is captured by the whole-vault inventory, which still produces one commit for the batch.
+
+The hint is one line of the JSON-lines protocol, and the client reads at most 1 MiB per line. A batch or folder operation whose hint would be longer is refused before anything is written, rather than applied and left for the next inventory to split into unrelated commits.
 
 ## Write admission and retry guidance
 
@@ -82,22 +84,26 @@ Every API and MCP token names a context in `contexts:`. A context is a set of in
 | --- | --- | --- |
 | `read` | reads, listings, graph, search, export | the file |
 | `create` | `create_vault_file`, including a chosen destination folder | the destination file path |
-| `edit` | `edit_vault_file`, `rename_vault_file`, and tag-only writes | the file |
+| `edit` | `edit_vault_file` | the file |
 | `move` | `move_vault_file` | the source file and the destination folder |
+| `rename` | `rename_vault_file` | the file |
+| `delete` | `delete_vault_file` | the file |
 | `tag` | `update_vault_file_tags` and batch tag items | the file plus the tag under test |
 | `folders.create`, `folders.rename`, `folders.move`, `folders.delete` | the four folder operations | the folder path, and for rename and move also the destination folder |
 
-Each right is an ordinary list of rules. A rule is either an allow rule or a deny rule and may carry conditions; a deny rule that matches wins over every allow rule, and an operation with no matching allow rule is refused. A context without a rule list cannot perform that operation, and the tools it cannot use are not advertised by MCP discovery.
+Each right is an ordinary list of rules. A rule is either an allow rule or a deny rule and may carry conditions; a deny rule that matches wins over every allow rule, and an operation with no matching allow rule is refused. No right implies another: a context without a rule list, or with an empty one, cannot perform that operation, whatever its other rights are. `edit` does not grant `rename` and nothing grants `delete` but a `delete` rule. The tools a context cannot use are not advertised by MCP discovery.
 
 Rule conditions available on every right:
 
 - `path_prefix` and `path_prefixes`: vault-relative path or folder prefix.
 - `path_glob`: a glob on the vault-relative path. `*` stays inside one path segment and `**` crosses segments, so `"**/Archive"` selects folders named `Archive` at any depth.
-- `extensions`: the file extensions a rule applies to, lowercase and without the dot (`[md, base, canvas]`). It is valid only on `read`, `create` and `edit`; config validation rejects it on `move`, `tag` and `folders.*`, and it never matches a folder target, because a folder has no extension. The condition always narrows the rule, including a rule that also says `default: true`: such a rule means every path carrying one of the named extensions. This is how an automation context stays on notes while a separate deployment context writes plugin bundles.
-- `min_depth` and `max_depth`: bounds on the number of `/`-separated path segments. A top-level folder is 1 and `Projects/2026` is 2; a file path counts its file name, so `Projects/2026/Note.md` is 3.
+- `extensions`: the file extensions a rule applies to, lowercase and without the dot (`[md, base, canvas]`). It is valid only on the file rights `read`, `create`, `edit`, `rename` and `delete`; config validation rejects it on `move`, `tag` and `folders.*`, and it never matches a folder target, because a folder has no extension. The condition always narrows the rule, including a rule that also says `default: true`: such a rule means every path carrying one of the named extensions. This is how an automation context stays on notes while a separate deployment context writes plugin bundles.
+- `min_depth` and `max_depth`: bounds on the number of `/`-separated path segments. The vault root is 0, a top-level folder is 1 and `Projects/2026` is 2; a file path counts its file name, so `Projects/2026/Note.md` is 3.
 - `tags_all`, `tags_any`, `tags_none`, `created_*`, `updated_*`, `owner` and `title_regex`: note state. A folder target carries only a path, so a rule with any of these conditions never matches a folder operation. The tags these conditions read are the note's frontmatter `tags` plus the inline `#tags` in its body, and an inline tag is read the way Obsidian reads it: a `#` at a line start or after whitespace, followed by Unicode letters and digits plus `_`, `-` and `/`, with at least one character that is not a number. So `#inbox`, `#v2` and `#2026-plan` are tags while `#199` is not, and a `#` inside a code span, a code block, a raw HTML block or an inline HTML tag opens no tag (`style="color: #fff"` and a fence's shell comment contribute nothing). A rule naming a purely numeric tag therefore only matches a frontmatter tag of that name.
 - `tag_patterns`: tag globs for the `tag` right only, matched case-insensitively against the tag being added or removed. Config validation rejects `tag_patterns` on other rights and rejects a tag allow rule without patterns, so a note-shaped rule can never silently grant every tag. A tag *deny* rule without `tag_patterns` denies every tag write it matches by path or note state.
 - `add_tags`, `set_owner` and `preserve_tags`: metadata a `create` or `edit` rule applies. Protected tags are the ones a matching rule lists in `preserve_tags`; they are re-added on edit and cannot be removed by an edit or a tag-only write.
+
+The vault root is the folder path `""` at depth 0. A file move whose destination is the root is decided by the `move` rules on that folder, and a folder moved to the top level, like a top-level folder created, renamed or deleted, is decided by the `folders.*` rules on its top-level path, at depth 1. Only policy decides them, and `min_depth` is how a context is kept off them. `min_depth: 1` on `move` keeps files out of the root and `min_depth: 2` on `folders.*` keeps top-level folders as they are. A glob such as `"**/*"` matches the root too, so it cannot exclude it.
 
 Example, locking top-level folders while allowing subfolders:
 
@@ -108,7 +114,7 @@ contexts:
       - deny:
           path_prefix: Areas/Archive/
       - allow:
-          path_glob: "**/*"
+          min_depth: 1
     tag:
       - deny:
           tags_any: [personal]
@@ -133,7 +139,7 @@ contexts:
 
 Unknown rule and condition keys fail closed at config load, so a typo cannot silently widen or narrow a policy.
 
-A context may move files it can read but cannot edit: `move` is independent of `edit`.
+A context may move files it can read but cannot edit: `move` is independent of `edit`, and so are `rename` and `delete`.
 
 Example, a deployment context that may only write plugin bundles:
 
@@ -162,7 +168,7 @@ contexts:
 
 Rust validates the effective ACL, prepares the complete candidate content, and writes ordinary vault files atomically. It then wakes the headless client, which detects the change and processes it through the normal OBTS commit, queue, push, merge, conflict, and recovery path.
 
-Every exact note/file read and successful write receipt returns an opaque whole-file `revision` (`v1:sha256:...`). Every existing-file mutation, including metadata-only and tag-only edits, must return that value unchanged as `expected_revision`. Missing preconditions return HTTP 428, stale preconditions return HTTP 412, and unknown mutation fields are rejected. The bridge compares the token against the authorized exact raw bytes before transformation and then carries the internal source revision to the atomic filesystem CAS seam; create-if-absent remains exclusive and does not take a revision. `content_sha256` remains informational and cannot authorize a write.
+Every exact note/file read and successful write receipt returns an opaque whole-file `revision` (`v1:sha256:...`). Every existing-file mutation, including metadata-only and tag-only edits and deletes, must return that value unchanged as `expected_revision`. Missing preconditions return HTTP 428, stale preconditions return HTTP 412, and unknown mutation fields are rejected. The bridge compares the token against the authorized exact raw bytes before transformation and then carries the internal source revision to the atomic filesystem CAS seam; create-if-absent remains exclusive and does not take a revision. `content_sha256` remains informational and cannot authorize a write.
 
 Bridge-generated Markdown frontmatter `created` (on creation) and `updated` (on edits) use RFC3339 with whole-second precision and the runtime's local numeric UTC offset, for example `2026-10-03T05:28:26+02:00`. Existing `created` values are preserved on edits; this does not migrate older timestamps or change API/database timestamp serialization or date-based filename generation.
 
@@ -189,7 +195,7 @@ Containers do not automatically inherit the host timezone. Configure the runtime
 
 Every note and canvas the Bridge creates gets a stable ULID `uid` (Markdown `uid` frontmatter, canvas `metadata.frontmatter.uid`), a caller-supplied uid is kept, every note and vault-file read returns the uid the file carries, and every listing or graph row (`query_notes`, recent, Base rows, neighbors, backlinks) reports the uid of its note. Bases files carry none.
 
-Every surface that takes a file id — the reads `get_vault_file`, `get_neighbors`, the `obts-bridge://files/{id}` resource and the REST note, neighbor, backlink, vault-file and context-seed surfaces; the writes `edit_vault_file`, `move_vault_file`, `rename_vault_file` and `update_vault_file_tags`; and the `move_file`, `rename_file` and `update_tags` items of `apply_vault_changes` — accepts a vault-relative path, a bare 26-character uid, or an `obsidian://obts?uid=…|path=…&lines=…|nodes=…` reference; a `lines` value may be an exact character range (`12:5-12:80`) and, with one node id, a range inside that canvas node's text. Folder operations are the exception: a folder has no uid, so `create_vault_folder`, `rename_vault_folder`, `move_vault_folder`, `delete_vault_folder` and the folder batch items take vault paths. A uid resolves through the caller's policy before the normal admission path, so an unreadable target is `404` exactly like an unreadable path, and several readable targets are a `409` naming only the readable candidates. See [OBTS references](obts-references.md) for the grammar and the full error list.
+Every surface that takes a file id — the reads `get_vault_file`, `get_neighbors`, the `obts-bridge://files/{id}` resource and the REST note, neighbor, backlink, vault-file and context-seed surfaces; the writes `edit_vault_file`, `move_vault_file`, `rename_vault_file`, `delete_vault_file` and `update_vault_file_tags`; and the `move_file`, `rename_file`, `delete_file` and `update_tags` items of `apply_vault_changes` — accepts a vault-relative path, a bare 26-character uid, or an `obsidian://obts?uid=…|path=…&lines=…|nodes=…` reference. A `lines` value may be an exact character range (`12:5-12:80`) and, with one node id, a range inside that canvas node's text. Folder operations are the exception: a folder has no uid, so `create_vault_folder`, `rename_vault_folder`, `move_vault_folder`, `delete_vault_folder` and the folder batch items take vault paths. A uid resolves through the caller's policy before the normal admission path, so an unreadable target is `404` exactly like an unreadable path, and several readable targets are a `409` naming only the readable candidates. See [OBTS references](obts-references.md) for the grammar and the full error list.
 
 A read through a reference that carries `lines` or `nodes` returns a `selection` block and omits `content` unless `include_content` is set; `revision` stays the whole-file revision. A selection cannot be edited, and every write tool refuses one. A batch item's `id` is resolved against the vault as it stands before the batch, so a uid names the file's pre-batch path, which is the path that batch's plan keys the file by. Line numbers are the file's lines, frontmatter included, exactly as Obsidian's editor numbers them and as the same read's `content` carries them, and an over-long range is clamped and reported as `truncated`.
 
@@ -221,7 +227,7 @@ A downscaled image reports `downscaled`; a byte budget that survives the resize 
 
 ## Batches
 
-`apply_vault_changes` (REST `POST /api/v1/vault-changes`, MCP `apply_vault_changes`) applies many non-content changes in one call:
+`apply_vault_changes` (REST `POST /api/v1/vault-changes`, MCP `apply_vault_changes`) applies many changes in one call:
 
 ```json
 {"dry_run": false, "items": [
@@ -232,17 +238,21 @@ A downscaled image reports `downscaled`; a byte budget that survives the resize 
   {"op": "rename_folder", "path": "Areas/Old", "name": "Archive"},
   {"op": "move_folder", "path": "Archive", "parent": "Areas"},
   {"op": "update_tags", "id": "Notes/Inbox/Other.md", "add": ["space/work"], "expected_revision": "v1:sha256:..."},
+  {"op": "delete_file", "id": "Areas/Empty/Last.md", "expected_revision": "v1:sha256:..."},
   {"op": "delete_folder", "path": "Areas/Empty"}
 ]}
 ```
 
-- Every item is the dedicated operation under the same right, and the batch grants no right of its own: `write_file` follows `create` (absent file) and `edit` (existing file), `move` and `rename` files follow the file rights, folder items the `folders:` rules, tag items the `tag` right. The tool is advertised when the context has at least one of those rights.
-- Items apply in a fixed order regardless of the order they are sent in: folder create, file write, file move/rename, folder rename/move, tag changes, folder delete. A folder created in the batch is therefore a valid destination for a file written or moved later in the same batch, and a folder is deleted only after the moves that emptied it.
+- Every item is the dedicated operation under the same right, and the batch grants no right of its own: `write_file` follows `create` (absent file) and `edit` (existing file), `move_file`, `rename_file` and `delete_file` follow `move`, `rename` and `delete`, folder items the `folders:` rules, tag items the `tag` right. The tool is advertised when the context has at least one of those rights.
+- Items apply in a fixed order regardless of the order they are sent in: folder create, file write, file move/rename, folder rename/move, tag changes, file delete, folder delete. A folder created in the batch is therefore a valid destination for a file written or moved later in the same batch, and a folder can be deleted in the batch that moves or deletes everything it holds.
+- A `delete_file` item always carries the revision of the bytes it deletes (`428` without it, `412` when stale), like a single delete. A file it deletes may not also be moved, renamed, written or retagged by another item of the batch.
 - `write_file` is a create-or-replace of one whole file at an exact path and only accepts an opaque file: Markdown, Bases and canvases keep `create_vault_file` and `edit_vault_file`, which preserve managed frontmatter, protected tags and the `updated` timestamp. A create needs no revision; a replace carries the revision of the bytes it replaces as `expected_revision`, because it is the same compare-and-swap as every other existing-file mutation — without it the item is refused with `428`, and a stale value takes the ordinary `412`, both outside the batch-failure path. Bytes identical to the current file are a no-op, so a redeploy of unchanged files commits nothing.
 - Everything is validated before the first byte. One failing item fails the whole batch with nothing applied, and the failure names the item's index, operation and caller-known target. A missing or stale `expected_revision` keeps its own 428/412 status instead of becoming a batch failure.
 - A successful batch is one filesystem batch, one local-change entry and one commit: the commit carries `Obts-Origin: bridge batch` and `Obts-Batch: <batch_id>`, and the response returns that `batch_id`. Several batches captured in one commit contribute one `Obts-Batch` trailer each.
-- `dry_run: true` validates every item and applies nothing. Its summary reports how many items added each tag, how many files land in each destination folder, the readable files whose content would change, and the files a `write_file` item creates or replaces.
+- `dry_run: true` validates every item and applies nothing. Its summary reports how many items added each tag, how many files land in each destination folder (`""` is the vault root), the readable files whose content would change, the files a `write_file` item creates or replaces, and the files a `delete_file` item deletes (`deleted_files`).
 - `writes.max_batch_items` (default 200) bounds one call; a larger batch is refused. `writes.max_request_bytes` (default 16 MiB) bounds the HTTP body, and `writes.max_opaque_file_bytes` (default 16 MiB) bounds one opaque file body; a body above either limit is a clear `413`.
+
+`writes.max_batch_items` can be raised to a few thousand, so a large reorganization is a handful of commits rather than one per file. Its practical ceiling is the batch's local-change hint, which lists every changed path and every rename pair and must fit the 1 MiB headless protocol line (see [Local change hints](#local-change-hints)); a batch whose hint would not fit is refused before anything is applied, and a dry run reports the same refusal. With vault paths of about 60 characters, a deleted, written or retagged file costs about 65 bytes of hint and a moved or renamed file about 290, so one batch holds roughly 16,000 deletes or 3,500 moves; every file whose links a move rewrites adds its path. Cost grows with the batch too: validation reads every file the batch names, a batch that moves files reads every supported file in the vault once for its link rewrite, and the rollback journal keeps the original bytes of every file the batch changes or removes in memory until the batch is applied. A batch of about 3,000 mixed items over a vault of about 3,000 notes applies in a few seconds. Split a larger reorganization into batches of a few thousand items; each one is one commit.
 
 Batch items compose the way the single operations do: moves and renames rewrite links across the vault in the same commit, and a tag item on a file that also moves applies to the file at its new path.
 
@@ -262,19 +272,39 @@ The bridge performs the path changes Obsidian would otherwise perform while it i
 
 | Operation | Right | Effect |
 | --- | --- | --- |
-| `move_vault_file` | `move` on the source file and on the destination folder | Changes the folder only; the file name is kept |
-| `rename_vault_file` | `edit` on the file | Changes the name only, keeps the folder; the extension is preserved and cannot change |
+| `move_vault_file` | `move` on the source file and on the destination folder | Changes the folder only; the file name is kept. `to_folder` `""` or `/` is the vault root |
+| `rename_vault_file` | `rename` on the file | Changes the name only, keeps the folder; the extension is preserved and cannot change |
 | `create_vault_file` with `folder` | `create` on the destination path | Creates in an existing folder instead of `new_note.base_path` |
 | `create_vault_folder` | `folders.create` | Creates one empty folder |
 | `rename_vault_folder` | `folders.rename` on the folder and the destination | Renames a folder; every file inside moves with it |
-| `move_vault_folder` | `folders.move` on the folder and the destination | Moves a folder under another existing folder |
-| `delete_vault_folder` | `folders.delete` | Removes one empty folder; the bridge never deletes files |
+| `move_vault_folder` | `folders.move` on the folder and the destination | Moves a folder under another existing folder, or to the top level with `parent` `""` or `/` |
+| `delete_vault_folder` | `folders.delete` | Removes one empty folder; files go first, through `delete_vault_file` or `delete_file` items in the same batch |
 
 A move or rename is refused when the destination exists, when the destination folder is missing, when the context may not read the file at its destination, or when the folder operation would cross into or out of a folder the context cannot read. A folder rename or move is refused, without naming the file, when the folder holds a file the context cannot read. Unsigned folder operations never create missing parents: a folder that will be a destination is created first, through `folders.create`, and is then usable in the same batch.
 
 Links are rewritten exactly as the server's dashboard name repair rewrites them: wikilinks and embeds, Markdown links and embeds (relative, vault-absolute, percent-encoded, angle-bracketed), and Canvas `"file"` references, with aliases, headings and blocks preserved and code spans untouched. The rewrite is mechanical, so it also happens in files this context cannot read; those files are reported only as `rewritten_unreadable_count`, never by path. Files where content changed and that the context may read are listed in `rewritten`.
 
 The move, the rename, the link rewrites and the folder intents are prepared before the first byte is written and applied as one batch: one filesystem guard, one local-change hint (`queue-local-changes`), one commit, and one sync wave. If any step fails, the batch is rolled back to the bytes it started from and the request fails with `batch rolled back`, so the vault never stays half-relocated.
+
+## File deletes
+
+`delete_vault_file` (REST `POST /api/v1/vault-files/delete`, MCP `delete_vault_file`) deletes one file under the context's `delete` right:
+
+```json
+{"id": "Notes/Inbox/Old.md", "expected_revision": "v1:sha256:..."}
+```
+
+- The file must be readable (otherwise `404`) and the `delete` rules must allow it (otherwise `403`). `expected_revision` is the whole-file revision of the latest read and is required: `428` without it, `412` when the file changed since. The removal itself is a compare-and-swap on the current bytes, so a change that lands after validation is never deleted.
+- Notes, Bases, canvases and opaque files can be deleted. Image attachments are never written through the bridge, hard-excluded paths are not vault files, and a path the vault-root `.gitignore` ignores is never captured, so a delete there could not be recovered from history; all three are refused with `400`.
+- The delete is an ordinary local deletion: the headless client captures it from the local-change hint, other devices receive it as a vault delete, and the content stays in history. An edit made on another device in the meantime meets it as an ordinary delete/edit conflict in the dashboard. Links that point at the deleted file are left as they are, as Obsidian leaves them, and the file leaves the query index and graph.
+- The receipt is `{id, status: "deleted", operation_id, local_projection}`.
+
+A delete is refused with `409` rather than ordered by guesswork while the bytes it would remove are not settled history. The bridge reads the client queue under the filesystem guard:
+
+- a path with an uncaptured local-change hint holds a bridge write the client has not committed yet. Deleting it now would let one capture record only the deletion and those bytes would never reach history, so the `409` is retryable (`Retry-After: 2`, details `reason: uncaptured_local_change`) and clears at the next capture;
+- while this device's own proposal waits for conflict review (`conflict_review_required`), its queue is blocked for recovery, or a catch-up is blocked on preserved local edits (`recovery_required`), every delete is refused and not retryable, because the bridge cannot tell which files that work carries. Resolve the conflict or the recovery in the dashboard first.
+
+A captured commit still waiting for upload is already local history and does not block a delete. In a batch, either refusal refuses the whole batch.
 
 ## Markdown export
 
@@ -287,6 +317,8 @@ Exports are limited to 10,000 visible candidates and 256 MiB of uncompressed Mar
 Legacy `query_notes` arbitrary-substring matching and title-weight scoring must be preserved in SQL using a derived normalized lowercase plaintext lexical index. PostgreSQL `simple` token search/ranking alone is not equivalent (for example, `quartz` must match `uniquequartz`); the SQL implementation counts non-overlapping occurrences after Rust lowercase normalization, preserving the legacy filename title source and weight of two. The separate `/search` endpoint retains PostgreSQL FTS semantics. SQL policy/candidate work must precede hydration; no full-corpus filesystem scan or resident lexical/body mirror is permitted. Actual snippets and exact bodies still require authorized, attested FS/Git reads. Internal candidate/metadata pages do not authorize silently truncating requested graph/link/backlink results at 500. Response metadata costs are output-proportional; context candidates must page/rank before token-budget selection and must never retain all candidate bodies. Semantic note and block search uses the configured LocalAI embedding endpoint. A configured multilingual model must match the configured vector dimensions; changing model identity or dimensions invalidates existing vectors and triggers re-embedding. The request-serving path ranks existing note/block vectors and attests selected block snippets. Embedding workers use thin SQL candidates, trusted attested filesystem capture, incremental chunk sampling/aggregation and matched-generation success/failure writes in both Local and LocalAI modes. Schema reset and completion share a transactional epoch guard; reindex/backfill reuses verified bounded projection. See [implementation and synthetic stack evidence](bridge-embedding-worker-evidence.md) for measured scope and remaining live-delivery limits.
 
 ## Configuration migration
+
+The `rename` right is no longer derived from `edit`, and `delete` is new: a context renames only what its `rename` rules name and deletes only what its `delete` rules name, and an absent or empty list denies. A config that renamed through `edit` keeps its reach by copying the `edit` allow rules it wants for renaming into `rename`, without `add_tags`, `set_owner` and `preserve_tags`, which a rename does not apply; `config.example.yaml` shows that copy.
 
 The old `client.projection_max_text_bytes` setting described an aggregate text-admission behavior and is rejected at startup. Replace it explicitly with `client.projection_max_file_text_bytes`; the default and supported desktop boundary is 64 MiB per file. Do not silently reinterpret an old aggregate value as unlimited input.
 

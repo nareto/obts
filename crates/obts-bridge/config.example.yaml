@@ -65,7 +65,11 @@ embedding:
   block_chunk_bytes: 800
   block_chunk_overlap_sentences: 1
 
+# Every write action is its own right: read, create, edit, move, rename,
+# delete, tag and folders.create|rename|move|delete. No right implies another,
+# and a right a context does not list is denied.
 contexts:
+  # Every right, for an operator or a migration script to copy.
   admin:
     read:
       - allow:
@@ -76,11 +80,38 @@ contexts:
     edit:
       - allow:
           default: true
+    move:
+      - allow:
+          default: true
+    rename:
+      - allow:
+          default: true
+    delete:
+      - allow:
+          default: true
+    tag:
+      - allow:
+          # A tag allow rule names the tags it grants; `**` is every tag,
+          # nested ones included.
+          tag_patterns: ["**"]
+    folders:
+      create:
+        - allow:
+            default: true
+      rename:
+        - allow:
+            default: true
+      move:
+        - allow:
+            default: true
+      delete:
+        - allow:
+            default: true
 
   # A deployment context: one prefix per plugin folder, and no file type other
   # than the plugin bundles it is meant to write. `extensions` is legal only on
-  # `read`, `create` and `edit`, and a folder target never matches it, so the
-  # `folders.create` rule stays a path rule.
+  # the file rights `read`, `create`, `edit`, `rename` and `delete`, and a folder
+  # target never matches it, so the `folders.create` rule stays a path rule.
   plugin_deploy:
     read:
       - allow:
@@ -147,6 +178,21 @@ contexts:
           owner: true
           extensions: [md, base, canvas]
         preserve_tags: ["ai-created"]
+    # `edit` does not grant renames. A context renames only what its `rename`
+    # rules name, so it repeats the conditions of the edit rules whose files it
+    # may also rename; here, the notes marked ai-editable and the ones it
+    # created. A rename changes no content, so add_tags, set_owner and
+    # preserve_tags have no place here.
+    rename:
+      - allow:
+          tags_any: ["ai-editable"]
+          extensions: [md, base, canvas]
+      - allow:
+          tags_all: ["ai-created"]
+          owner: true
+          extensions: [md, base, canvas]
+    # No `move`, `delete`, `tag` or `folders` list: this context can do none
+    # of those.
 
 context_assembly:
   default_max_tokens: 8000
@@ -173,7 +219,10 @@ images:
   types: [png, jpg, jpeg, gif, webp]
 
 writes:
-  # Maximum number of items one apply_vault_changes call may carry.
+  # Maximum number of items one apply_vault_changes call may carry. A few
+  # thousand works: a batch is refused when its local-change hint would not fit
+  # the 1 MiB headless protocol line, roughly 3,500 moves or 16,000 deletes with
+  # 60-character paths.
   max_batch_items: 200
   # Maximum HTTP write request body. The JSON envelope and any base64 expansion
   # count against it, so a batch of several plugin files fits.

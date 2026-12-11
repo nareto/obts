@@ -1568,6 +1568,41 @@ contexts:
     }
 
     #[test]
+    fn the_example_config_is_valid_and_its_admin_context_grants_every_right() {
+        let example = include_str!("../config.example.yaml");
+        let expanded = regex::Regex::new(r"\$\{[A-Z_]+\}")
+            .unwrap()
+            .replace_all(example, "example");
+        let cfg: AppConfig = serde_yaml::from_str(&expanded).expect("the example parses");
+        cfg.validate().expect("the example validates");
+
+        let admin = &cfg.contexts["admin"];
+        for (right, rules) in [
+            ("read", &admin.read),
+            ("create", &admin.create),
+            ("edit", &admin.edit),
+            ("move", &admin.r#move),
+            ("rename", &admin.rename),
+            ("delete", &admin.delete),
+            ("tag", &admin.tag),
+            ("folders.create", &admin.folders.create),
+            ("folders.rename", &admin.folders.rename),
+            ("folders.move", &admin.folders.r#move),
+            ("folders.delete", &admin.folders.delete),
+        ] {
+            assert!(
+                rules.iter().any(|rule| rule.is_allow()),
+                "admin must grant {right}"
+            );
+        }
+
+        // The agent context renames part of what it edits, and deletes nothing.
+        let agents = &cfg.contexts["non_personal"];
+        assert!(!agents.rename.is_empty());
+        assert!(agents.delete.is_empty());
+    }
+
+    #[test]
     fn rejects_invalid_glob_and_depth_bounds() {
         run_config_test(|| {
             let error = load_config(
