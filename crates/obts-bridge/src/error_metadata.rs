@@ -339,6 +339,27 @@ fn write_error_metadata(error: &WriteError) -> ErrorMetadata {
             "sourceCommitted": false,
             "failingItems": failures,
         })),
+        // Nothing was removed. Only an uncaptured change settles by itself, at
+        // the next capture; conflict review and recovery need the owner.
+        WriteError::DeleteRefused { work, .. } => {
+            let metadata = ErrorMetadata::new(
+                ErrorCategory::Business,
+                work.retryable(),
+                "delete refused",
+                error.to_string(),
+            )
+            .with_http_status(409)
+            .with_details(serde_json::json!({
+                "phase": "delete_admission",
+                "reason": work.code(),
+                "sourceCommitted": false,
+            }));
+            if work.retryable() {
+                metadata.with_retry_after(2)
+            } else {
+                metadata
+            }
+        }
         WriteError::Persistence { kind } => {
             let (description, action) = match kind {
                 crate::new_note::PersistenceFailureKind::InsufficientStorage => (

@@ -408,6 +408,7 @@ async fn postgres_move_rename_and_tag_honour_markdown_tag_and_owner_rules() {
             }),
             AccessRule::allow(AccessMatcher::allow_all()),
         ],
+        delete: Vec::new(),
         tag: vec![
             AccessRule::deny(AccessMatcher {
                 tags_any: vec!["private".into()],

@@ -977,7 +977,7 @@ impl FilesystemSource {
         Ok(())
     }
 
-    /// Removes one empty folder. The bridge never deletes files.
+    /// Removes one empty folder.
     pub async fn remove_empty_dir(&self, path: &str) -> Result<(), FilesystemError> {
         let path = self.ensure_relative_dir_path(path)?;
         let target = self.root.join(&path);
@@ -1024,6 +1024,48 @@ impl FilesystemSource {
         .map_err(|error| FilesystemError::Task(error.to_string()))??;
         self.record_local_mutation(&[path]);
         Ok(())
+    }
+
+    /// Deletes one file only while its bytes still match `expected_revision`,
+    /// the same compare-and-swap seam a replacement uses, and returns the
+    /// removed bytes so a batch can restore them. The removal and the dirty
+    /// marker run without a cancellation point between them.
+    pub async fn remove_file_at_revision(
+        &self,
+        path: &str,
+        expected_revision: &str,
+    ) -> Result<Vec<u8>, FilesystemError> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let target = self.safe_raw_target(path)?;
+        let path = normalize_relative_path(path)?;
+        let max_bytes = self.max_text_bytes;
+        let remove = || {
+            let current = bounded_source_bytes(&target, max_bytes)?;
+            let actual = content_revision(&current);
+            if actual != expected_revision {
+                return Err(FilesystemError::Changed {
+                    expected: expected_revision.to_string(),
+                    actual,
+                });
+            }
+            fs::remove_file(&target).map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    FilesystemError::NotFound
+                } else {
+                    FilesystemError::Io(error)
+                }
+            })?;
+            self.record_local_mutation(std::slice::from_ref(&path));
+            Ok(current)
+        };
+        if matches!(
+            tokio::runtime::Handle::current().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        ) {
+            tokio::task::block_in_place(remove)
+        } else {
+            remove()
+        }
     }
 
     fn ensure_relative_dir_path(&self, path: &str) -> Result<String, FilesystemError> {
@@ -2221,6 +2263,11 @@ fn collect_paths_under_with(
 }
 
 fn source_revision(path: &Path, max_bytes: u64) -> Result<String, FilesystemError> {
+    Ok(content_revision(&bounded_source_bytes(path, max_bytes)?))
+}
+
+/// The current bytes of a vault file, refused above the per-file limit.
+fn bounded_source_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, FilesystemError> {
     let metadata = fs::metadata(path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             FilesystemError::NotFound
@@ -2238,7 +2285,7 @@ fn source_revision(path: &Path, max_bytes: u64) -> Result<String, FilesystemErro
     if current.len() as u64 > max_bytes {
         return Err(FilesystemError::ProjectionLimitExceeded { limit: max_bytes });
     }
-    Ok(content_revision(&current))
+    Ok(current)
 }
 
 fn stage_atomic_write(

@@ -4092,6 +4092,41 @@ impl VaultStore {
         Ok(())
     }
 
+    /// A delete needs its own `delete` right on the file, and the context must
+    /// be able to read it: an unreadable file is answered as missing. `content`
+    /// is the text of a parsed file and is empty for an opaque one, whose policy
+    /// is decided on the path alone.
+    pub(crate) async fn authorize_vault_file_delete(
+        &self,
+        auth: &AuthContext,
+        path: &str,
+        content: &str,
+        created_at: Option<DateTime<Utc>>,
+        updated_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), WriteError> {
+        let config = self.authorization_config().await;
+        let note = if is_opaque_path(path) {
+            raw_file_policy_note(path, "", created_at, updated_at)
+        } else {
+            self.policy_note_for_vault_file(path, content, created_at, updated_at)
+                .await
+        };
+        if !policy_allows(&config, auth, "read", &note, now) {
+            return Err(WriteError::NotFound {
+                path: path.to_string(),
+            });
+        }
+        if !policy_allows(&config, auth, "delete", &note, now) {
+            return Err(WriteError::PolicyDenied {
+                operation: "delete",
+                path: path.to_string(),
+                reason: "no matching delete rule for the file".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Folder operations are decided by the `folders:` rules on the folder path,
     /// and for rename and move on the destination folder as well.
     pub(crate) async fn authorize_vault_folder_operation(
@@ -6829,6 +6864,7 @@ fn policy_decision_for<'a>(
         "edit" => &policy.edit,
         "move" => &policy.r#move,
         "rename" => &policy.rename,
+        "delete" => &policy.delete,
         "tag" => &policy.tag,
         "folders:create" => &policy.folders.create,
         "folders:rename" => &policy.folders.rename,

@@ -127,6 +127,25 @@ impl VaultWriteBatch {
         Ok(())
     }
 
+    /// Deletes one file whose bytes still match `expected_revision`, keeping the
+    /// removed bytes in the journal so a rollback restores them.
+    pub async fn delete_file(
+        &mut self,
+        source: &FilesystemSource,
+        path: &str,
+        expected_revision: &str,
+    ) -> Result<(), FilesystemError> {
+        let original = source
+            .remove_file_at_revision(path, expected_revision)
+            .await?;
+        self.applied.push(AppliedChange::RemovedFile {
+            path: path.to_string(),
+            original,
+        });
+        self.record_path(path);
+        Ok(())
+    }
+
     pub async fn create_dir(
         &mut self,
         source: &FilesystemSource,
@@ -285,6 +304,38 @@ mod tests {
             source.read("Notes/New.md").await,
             Err(FilesystemError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_delete_is_revision_bound_and_rolled_back_with_its_bytes() {
+        let (_root, source) = fixture().await;
+        let revision = source.read("Notes/Inbox/Note.md").await.unwrap().revision;
+        let mut batch = VaultWriteBatch::new();
+
+        // Bytes that changed after the revision was taken are not removed.
+        assert!(matches!(
+            batch
+                .delete_file(&source, "Notes/Inbox/Note.md", "sha256:stale")
+                .await,
+            Err(FilesystemError::Changed { .. })
+        ));
+        assert!(batch.is_empty());
+
+        batch
+            .delete_file(&source, "Notes/Inbox/Note.md", &revision)
+            .await
+            .expect("matching delete");
+        assert!(matches!(
+            source.read("Notes/Inbox/Note.md").await,
+            Err(FilesystemError::NotFound)
+        ));
+        assert_eq!(batch.changed_paths(), ["Notes/Inbox/Note.md".to_string()]);
+
+        batch.rollback(&source).await.expect("clean rollback");
+        assert_eq!(
+            source.read("Notes/Inbox/Note.md").await.unwrap().content,
+            "# Note\n"
+        );
     }
 
     #[tokio::test]

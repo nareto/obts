@@ -1,10 +1,11 @@
-//! Planning and applying a move, rename, or folder relocation.
+//! Planning and applying a move, rename, folder relocation or file delete.
 //!
 //! A relocation changes paths and rewrites the links that point at them. The
 //! plan is computed entirely from reads before the first byte is written, so a
 //! policy refusal, a collision or a missing destination folder refuses without
 //! touching the vault, and the whole batch is then applied through one
-//! [`VaultWriteBatch`] under one filesystem guard.
+//! [`VaultWriteBatch`] under one filesystem guard. A delete rewrites nothing:
+//! links to a deleted file are left as they are.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,6 +55,16 @@ pub(crate) struct PlannedDirectWrite {
     pub updated_at: DateTime<Utc>,
 }
 
+/// One file a batch deletes, bound to the bytes the caller read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlannedDelete {
+    pub path: String,
+    /// Source revision the file must still have when it is removed.
+    pub expected_revision: String,
+    /// A file the bridge does not parse has no derived rows to remove.
+    pub opaque: bool,
+}
+
 /// Everything a relocation will do, computed before anything is written.
 #[derive(Debug, Default)]
 pub(crate) struct RelocationPlan {
@@ -61,7 +72,9 @@ pub(crate) struct RelocationPlan {
     pub updates: Vec<PlannedUpdate>,
     /// Whole-content writes of files the bridge does not parse, in batch order.
     pub direct_writes: Vec<PlannedDirectWrite>,
+    /// Sources of moved files, removed once their destination exists.
     pub removes: Vec<String>,
+    pub deletes: Vec<PlannedDelete>,
     pub directory_creates: Vec<String>,
     pub directory_removes: Vec<String>,
     pub rename_pairs: Vec<LocalRenamePair>,
@@ -79,6 +92,7 @@ impl RelocationPlan {
         paths.extend(self.updates.iter().map(|update| update.path.clone()));
         paths.extend(self.direct_writes.iter().map(|write| write.path.clone()));
         paths.extend(self.removes.iter().cloned());
+        paths.extend(self.deletes.iter().map(|delete| delete.path.clone()));
         paths.into_iter().collect()
     }
 }
@@ -88,13 +102,15 @@ impl RelocationPlan {
 /// Every supported file is read once: a moved file is rewritten as its own
 /// destination, and every other file is rewritten when it mentions a moved
 /// path. A rewrite is mechanical, so it happens even in files this context
-/// cannot read; those are only counted, never named.
+/// cannot read; those are only counted, never named. A file in `deleted` is
+/// left untouched, because the same batch removes it.
 pub(crate) async fn plan_relocation(
     store: &VaultStore,
     auth: &AuthContext,
     filesystem: &FilesystemSource,
     renames: RenameMap,
     overrides: &BTreeMap<String, String>,
+    deleted: &BTreeSet<String>,
 ) -> Result<RelocationPlan, WriteError> {
     let paths =
         filesystem
@@ -123,6 +139,9 @@ pub(crate) async fn plan_relocation(
 
     let mut plan = RelocationPlan::default();
     for path in &paths {
+        if deleted.contains(path) {
+            continue;
+        }
         let destination = renames.get(path).cloned().unwrap_or_else(|| path.clone());
         let moved = destination != *path;
         let file = filesystem
@@ -253,6 +272,21 @@ pub(crate) async fn apply_relocation(
             .await
             .map_err(|error| WriteError::InvalidUpdate {
                 reason: error.to_string(),
+            })?;
+    }
+    for delete in &plan.deletes {
+        batch
+            .delete_file(filesystem, &delete.path, &delete.expected_revision)
+            .await
+            .map_err(|error| match error {
+                // The bytes changed after the caller read them: the ordinary
+                // stale precondition, after the whole batch is rolled back.
+                FilesystemError::Changed { .. } | FilesystemError::NotFound => {
+                    WriteError::RevisionMismatch
+                }
+                other => WriteError::InvalidUpdate {
+                    reason: other.to_string(),
+                },
             })?;
     }
     for directory in &plan.directory_removes {

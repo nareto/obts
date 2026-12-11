@@ -30,8 +30,9 @@ use crate::error_metadata::{ErrorCategory, ErrorMetadata, service_error_metadata
 use crate::new_note::{NewNoteRequest, UpdateNoteRequest, WriteError};
 use crate::runtime_config::{AuthConfigSnapshot, RuntimeAuthConfig};
 use crate::service::{
-    CreateVaultFolderRequest, ImageContentBlock, MoveVaultFileRequest, MoveVaultFolderRequest,
-    RenameVaultFileRequest, RenameVaultFolderRequest, ServiceError, VaultBridgeService,
+    CreateVaultFolderRequest, DeleteVaultFileRequest, ImageContentBlock, MoveVaultFileRequest,
+    MoveVaultFolderRequest, RenameVaultFileRequest, RenameVaultFolderRequest, ServiceError,
+    VaultBridgeService,
 };
 use crate::store::{
     MAX_GRAPH_TRAVERSAL_DEPTH, MAX_NOTE_LIST_LIMIT, NeighborDirection, NoteTimeFilter,
@@ -64,6 +65,7 @@ const TOOL_CAPABILITIES: &[(&str, ToolCapability)] = &[
     ("rename_vault_file", ToolCapability::Rename),
     ("update_vault_file_tags", ToolCapability::Tag),
     ("move_vault_file", ToolCapability::Move),
+    ("delete_vault_file", ToolCapability::Delete),
     ("create_vault_folder", ToolCapability::Folder),
     ("rename_vault_folder", ToolCapability::Folder),
     ("move_vault_folder", ToolCapability::Folder),
@@ -819,6 +821,7 @@ struct ContextToolCapabilities {
     edit: bool,
     r#move: bool,
     rename: bool,
+    delete: bool,
     tag: bool,
     folders: bool,
 }
@@ -831,12 +834,19 @@ impl ContextToolCapabilities {
             ToolCapability::Edit => self.edit,
             ToolCapability::Move => self.r#move,
             ToolCapability::Rename => self.rename,
+            ToolCapability::Delete => self.delete,
             ToolCapability::Tag => self.tag,
             ToolCapability::Folder => self.folders,
             // The batch is advertised when any write right is granted, because
             // its items are checked against those same rights.
             ToolCapability::Batch => {
-                self.create || self.edit || self.r#move || self.rename || self.tag || self.folders
+                self.create
+                    || self.edit
+                    || self.r#move
+                    || self.rename
+                    || self.delete
+                    || self.tag
+                    || self.folders
             }
         }
     }
@@ -850,6 +860,7 @@ enum ToolCapability {
     Tag,
     Move,
     Rename,
+    Delete,
     Folder,
     /// The batch is exposed when any write right is granted; it never grants one.
     Batch,
@@ -863,9 +874,10 @@ impl ToolCapability {
             Self::Edit => "edit",
             Self::Move => "move",
             Self::Rename => "rename",
+            Self::Delete => "delete",
             Self::Tag => "tag",
             Self::Folder => "folders",
-            Self::Batch => "create, edit, move, rename, tag or folders",
+            Self::Batch => "create, edit, move, rename, delete, tag or folders",
         }
     }
 }
@@ -902,6 +914,7 @@ fn capabilities_for_policy(policy: &AccessPolicy) -> ContextToolCapabilities {
         edit: operation_has_discoverable_allow(&policy.edit),
         r#move: operation_has_discoverable_allow(&policy.r#move),
         rename: operation_has_discoverable_allow(&policy.rename),
+        delete: operation_has_discoverable_allow(&policy.delete),
         tag: operation_has_discoverable_allow(&policy.tag),
         folders: folders
             .iter()
@@ -1232,6 +1245,15 @@ async fn execute_tool_call(
             let response = state
                 .service
                 .rename_vault_file(auth, request)
+                .await
+                .map_err(McpError::Service)?;
+            to_tool_value(response)
+        }
+        "delete_vault_file" => {
+            let request = deserialize_arguments::<DeleteVaultFileRequest>(tool_name, arguments)?;
+            let response = state
+                .service
+                .delete_vault_file(auth, request)
                 .await
                 .map_err(McpError::Service)?;
             to_tool_value(response)
@@ -2382,6 +2404,33 @@ mod tests {
             ]
         );
 
+        // `delete` brings the delete tool and the batch, and nothing else.
+        let delete_only = AccessPolicy {
+            delete: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            ..AccessPolicy::default()
+        };
+        let names =
+            super::tool_names_for_capabilities(super::capabilities_for_policy(&delete_only));
+        assert_eq!(
+            names,
+            vec![
+                "get_status".to_string(),
+                "delete_vault_file".to_string(),
+                "apply_vault_changes".to_string(),
+            ]
+        );
+        let everything_but_delete = AccessPolicy {
+            delete: Vec::new(),
+            ..AccessPolicy::admin()
+        };
+        let names = super::tool_names_for_capabilities(super::capabilities_for_policy(
+            &everything_but_delete,
+        ));
+        assert!(
+            !names.contains(&"delete_vault_file".to_string()),
+            "{names:?}"
+        );
+
         let folder_delete_only = AccessPolicy {
             folders: FolderPolicy {
                 delete: vec![AccessRule::allow(AccessMatcher::allow_all())],
@@ -2418,6 +2467,7 @@ mod tests {
         for tool in [
             "move_vault_file",
             "rename_vault_file",
+            "delete_vault_file",
             "create_vault_folder",
             "rename_vault_folder",
             "move_vault_folder",
@@ -2435,6 +2485,7 @@ mod tests {
         for tool in [
             "move_vault_file",
             "rename_vault_file",
+            "delete_vault_file",
             "update_vault_file_tags",
             "create_vault_folder",
             "rename_vault_folder",
@@ -2463,7 +2514,7 @@ mod tests {
             );
             assert!(super::supported_tool_name(&tool.name));
         }
-        assert!(!super::supported_tool_name("delete_vault_file"));
+        assert!(!super::supported_tool_name("erase_vault_file"));
     }
 
     #[test]
@@ -2743,12 +2794,31 @@ mod tests {
 
         let apply_vault_changes = tool_named("apply_vault_changes");
         assert!(apply_vault_changes.description.contains("write_file"));
-        assert!(
-            apply_vault_changes.input_schema["properties"]["items"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("write_file")
+        assert!(apply_vault_changes.description.contains("delete_file"));
+        assert!(apply_vault_changes.description.contains("deleted_files"));
+        let items = apply_vault_changes.input_schema["properties"]["items"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(items.contains("write_file"));
+        assert!(items.contains("delete_file"));
+
+        let delete_vault_file = tool_named("delete_vault_file");
+        assert_eq!(
+            delete_vault_file.input_schema["required"],
+            json!(["id", "expected_revision"])
         );
+        assert!(delete_vault_file.description.contains("428"));
+        assert!(delete_vault_file.description.contains("409"));
+        assert!(delete_vault_file.description.contains("history"));
+
+        // No tool text claims the bridge never deletes files any more.
+        for tool in tool_definitions() {
+            assert!(
+                !tool.description.contains("never deletes files"),
+                "{}",
+                tool.name
+            );
+        }
 
         let get_vault_file = tool_named("get_vault_file");
         assert!(get_vault_file.description.contains("raw"));

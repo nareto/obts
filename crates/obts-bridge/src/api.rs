@@ -32,8 +32,8 @@ use crate::new_note::{NewNoteRequest, UpdateNoteRequest};
 use crate::runtime_config::{AuthConfigSnapshot, RuntimeAuthConfig, RuntimeConfigState};
 use crate::search::SearchMode;
 use crate::service::{
-    CreateVaultFolderRequest, MoveVaultFileRequest, MoveVaultFolderRequest, RenameVaultFileRequest,
-    RenameVaultFolderRequest, ServiceError, VaultBridgeService,
+    CreateVaultFolderRequest, DeleteVaultFileRequest, MoveVaultFileRequest, MoveVaultFolderRequest,
+    RenameVaultFileRequest, RenameVaultFolderRequest, ServiceError, VaultBridgeService,
 };
 use crate::store::{
     MAX_GRAPH_TRAVERSAL_DEPTH, MAX_NOTE_LIST_LIMIT, NeighborDirection, NoteTimeFilter,
@@ -546,6 +546,10 @@ pub fn app_router(state: AppState) -> Router {
         .route(
             "/api/v1/vault-files/rename",
             post(rename_vault_file_endpoint),
+        )
+        .route(
+            "/api/v1/vault-files/delete",
+            post(delete_vault_file_endpoint),
         )
         .route(
             "/api/v1/vault-files/tags",
@@ -1349,6 +1353,29 @@ async fn rename_vault_file_endpoint(
     Ok(write_response(response.local_projection, response))
 }
 
+async fn delete_vault_file_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<DeleteVaultFileRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let auth = auth_from_headers(&state, &headers).await?;
+    let request = decode_json(payload)?;
+    let response = state
+        .service
+        .delete_vault_file(&auth, request)
+        .await
+        .map_err(map_service_error)?;
+    log_access(
+        &state,
+        &auth,
+        "/api/v1/vault-files/delete",
+        &json!({"id": response.id, "action": "delete"}),
+        std::slice::from_ref(&response.id),
+    )
+    .await;
+    Ok(write_response(response.local_projection, response))
+}
+
 async fn apply_vault_changes_endpoint(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2088,6 +2115,59 @@ mod tests {
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["id"], json!("Areas/Renamed.md"));
         assert_eq!(body["status"], json!("renamed"));
+    }
+
+    #[tokio::test]
+    async fn delete_endpoint_requires_the_revision_and_deletes_the_file() {
+        let root = tempdir().unwrap();
+        let source = std::sync::Arc::new(FilesystemSource::new(root.path()).unwrap());
+        let (state, store) = relocation_state(&source).await;
+        project_file(root.path(), &store, "Notes/Old.md", "# Old\n").await;
+        let app = app_router(state);
+        let delete = |body: Value| {
+            Request::post("/api/v1/vault-files/delete")
+                .header("x-api-key", "secret-token")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        let missing = app
+            .clone()
+            .oneshot(delete(json!({"id": "Notes/Old.md"})))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::PRECONDITION_REQUIRED);
+        let stale = app
+            .clone()
+            .oneshot(delete(
+                json!({"id": "Notes/Old.md", "expected_revision": "v1:sha256:0000"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::PRECONDITION_FAILED);
+        let unknown = app
+            .clone()
+            .oneshot(delete(json!({"id": "Notes/Old.md", "force": true})))
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+        assert!(root.path().join("Notes/Old.md").exists());
+
+        let deleted = app
+            .oneshot(delete(json!({
+                "id": "Notes/Old.md",
+                "expected_revision": crate::store::whole_file_revision("# Old\n"),
+            })))
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::OK);
+        let body = deleted.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["id"], json!("Notes/Old.md"));
+        assert_eq!(body["status"], json!("deleted"));
+        assert_eq!(body["local_projection"], json!("applied"));
+        assert!(!root.path().join("Notes/Old.md").exists());
     }
 
     #[tokio::test]

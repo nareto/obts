@@ -657,10 +657,21 @@ pub(crate) fn openapi_spec() -> Value {
                         {
                             "type": "object",
                             "additionalProperties": false,
+                            "required": ["op", "id", "expected_revision"],
+                            "description": "Delete one file under the `delete` right. The file may not also be moved, renamed, written or retagged by another item of the batch.",
+                            "properties": {
+                                "op": {"type": "string", "const": "delete_file"},
+                                "id": {"type": "string", "description": "File ID: a vault-relative path, a bare 26-character uid, or an obsidian://obts reference without a selection, resolved against the vault as it stands before this batch."},
+                                "expected_revision": {"type": "string", "pattern": "^v1:sha256:[0-9a-f]{64}$", "description": "Whole-file revision of the bytes being deleted; 428 when absent and 412 when stale."}
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
                             "required": ["op", "path"],
                             "properties": {
                                 "op": {"type": "string", "const": "delete_folder"},
-                                "path": {"type": "string"}
+                                "path": {"type": "string", "description": "Folder that is empty once the batch's other items have moved or deleted what it holds."}
                             }
                         }
                     ]
@@ -680,6 +691,7 @@ pub(crate) fn openapi_spec() -> Value {
                                 "destination_folders": {"type": "object", "additionalProperties": {"type": "integer"}},
                                 "readable_files": {"type": "array", "items": {"type": "string"}},
                                 "written_files": {"type": "array", "items": {"type": "string"}, "description": "Files a write_file item creates or replaces."},
+                                "deleted_files": {"type": "array", "items": {"type": "string"}, "description": "Files a delete_file item deletes."},
                                 "rewritten_unreadable_count": {"type": "integer", "minimum": 0}
                             }
                         },
@@ -732,6 +744,25 @@ pub(crate) fn openapi_spec() -> Value {
                         "id": {"type": "string", "description": "File ID: a vault-relative path, a bare 26-character uid, or an obsidian://obts reference without a lines or nodes selection."},
                         "to_folder": {"type": "string", "description": "Existing destination folder."},
                         "expected_revision": {"type": "string", "pattern": "^v1:sha256:[0-9a-f]{64}$", "description": "Optional revision of the source bytes."}
+                    }
+                },
+                "DeleteVaultFileRequest": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "expected_revision"],
+                    "properties": {
+                        "id": {"type": "string", "description": "File ID: a vault-relative path, a bare 26-character uid, or an obsidian://obts reference without a lines or nodes selection."},
+                        "expected_revision": {"type": "string", "pattern": "^v1:sha256:[0-9a-f]{64}$", "description": "Whole-file revision from the latest exact read of the file being deleted."}
+                    }
+                },
+                "VaultFileDeleteResponse": {
+                    "type": "object",
+                    "required": ["id", "status", "operation_id", "local_projection"],
+                    "properties": {
+                        "id": {"type": "string", "description": "Vault path of the deleted file."},
+                        "status": {"type": "string", "enum": ["deleted"]},
+                        "operation_id": {"type": "string"},
+                        "local_projection": {"type": "string", "enum": ["applied", "pending"]}
                     }
                 },
                 "RenameVaultFileRequest": {
@@ -1603,6 +1634,34 @@ pub(crate) fn openapi_spec() -> Value {
                     }
                 }
             },
+            "/api/v1/vault-files/delete": {
+                "post": {
+                    "tags": ["obts_bridge"],
+                    "summary": "Delete a vault file",
+                    "description": "Deletes one file under the context's `delete` right, bound to the whole-file revision the caller read. The headless client captures it as an ordinary local deletion, so it reaches other devices as a vault delete and stays recoverable from history; links to the file are left as they are. Images, excluded paths and paths the vault-root .gitignore ignores cannot be deleted. The file is named by `id` in the body because a vault path contains slashes.",
+                    "security": [{"api_key": []}],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/DeleteVaultFileRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": json_response("#/components/schemas/VaultFileDeleteResponse", "File deleted and removed from the local projection"),
+                        "202": json_response("#/components/schemas/VaultFileDeleteResponse", "File deleted; local projection pending"),
+                        "400": json_response("#/components/schemas/ApiError", "The path is an image, excluded, or ignored by the vault-root .gitignore"),
+                        "401": json_response("#/components/schemas/ApiError", "Missing or invalid API key"),
+                        "403": json_response("#/components/schemas/ApiError", "Delete denied by context policy"),
+                        "404": json_response("#/components/schemas/ApiError", "File not found or not visible"),
+                        "409": json_response("#/components/schemas/ApiError", "The uid is ambiguous, or local work is unsettled: an uncaptured write to the file (retryable) or conflict review or recovery on this device"),
+                        "412": json_response("#/components/schemas/ApiError", "expected_revision does not match the current whole-file revision"),
+                        "428": json_response("#/components/schemas/ApiError", "expected_revision is required"),
+                        "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")
+                    }
+                }
+            },
             "/api/v1/vault-files/tags": {
                 "post": {
                     "tags": ["obts_bridge"],
@@ -1634,7 +1693,7 @@ pub(crate) fn openapi_spec() -> Value {
                 "post": {
                     "tags": ["obts_bridge"],
                     "summary": "Apply many vault changes as one commit",
-                    "description": "Every item is checked against the same rights as its single-item tool. One failing item fails the whole batch with nothing applied. Items apply in a fixed order: folder create, file write, file move/rename, folder rename/move, tag changes, folder delete, so a folder created here can receive a file in the same call.",
+                    "description": "Every item is checked against the same rights as its single-item tool. One failing item fails the whole batch with nothing applied. Items apply in a fixed order: folder create, file write, file move/rename, folder rename/move, tag changes, file delete, folder delete, so a folder created here can receive a file and a folder emptied here can be deleted in the same call. The whole batch is one commit; a batch whose local-change hint would exceed the 1 MiB headless message limit is refused before anything is applied.",
                     "security": [{"api_key": []}],
                     "requestBody": {
                         "required": true,
@@ -1647,14 +1706,14 @@ pub(crate) fn openapi_spec() -> Value {
                     "responses": {
                         "200": json_response("#/components/schemas/ApplyVaultChangesResponse", "Batch applied, or validated when dry_run"),
                         "202": json_response("#/components/schemas/ApplyVaultChangesResponse", "Source committed; local projection pending"),
-                        "400": json_response("#/components/schemas/ApiError", "A batch item failed validation or the batch is above the configured maximum"),
+                        "400": json_response("#/components/schemas/ApiError", "A batch item failed validation, the batch is above writes.max_batch_items, or its local-change hint is above the headless message limit"),
                         "401": json_response("#/components/schemas/ApiError", "Missing or invalid API key"),
                         "403": json_response("#/components/schemas/ApiError", "An item is denied by context policy"),
                         "404": json_response("#/components/schemas/ApiError", "An item names a file or folder that is not visible"),
-                        "409": json_response("#/components/schemas/ApiError", "An item collides with an existing path"),
+                        "409": json_response("#/components/schemas/ApiError", "An item collides with an existing path, or a delete_file item meets unsettled local work"),
                         "412": json_response("#/components/schemas/ApiError", "An item's expected_revision is stale"),
                         "413": json_response("#/components/schemas/ApiError", "The request body or a written file body is above the configured write limit"),
-                        "428": json_response("#/components/schemas/ApiError", "An item replaces an existing file and carries no expected_revision"),
+                        "428": json_response("#/components/schemas/ApiError", "A write_file item replaces an existing file, or a delete_file item, without expected_revision"),
                         "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")
                     }
                 }
@@ -1883,6 +1942,37 @@ mod tests {
                 .get("304")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn openapi_exposes_the_revision_bound_file_delete() {
+        let spec = openapi_spec();
+        let delete = &spec["paths"]["/api/v1/vault-files/delete"]["post"];
+        for status in ["200", "403", "404", "409", "412", "428"] {
+            assert!(delete["responses"].get(status).is_some(), "{status}");
+        }
+        let request = &spec["components"]["schemas"]["DeleteVaultFileRequest"];
+        assert_eq!(request["additionalProperties"], false);
+        assert_eq!(request["required"], json!(["id", "expected_revision"]));
+
+        let items = spec["components"]["schemas"]["VaultChangeItem"]["oneOf"]
+            .as_array()
+            .unwrap();
+        let delete_file = items
+            .iter()
+            .find(|item| item["properties"]["op"]["const"] == "delete_file")
+            .expect("delete_file batch item");
+        assert_eq!(
+            delete_file["required"],
+            json!(["op", "id", "expected_revision"])
+        );
+        assert!(
+            spec["components"]["schemas"]["ApplyVaultChangesResponse"]["properties"]["summary"]
+                ["properties"]
+                .get("deleted_files")
+                .is_some()
+        );
+        assert!(!spec.to_string().contains("never deletes files"));
     }
 }
 

@@ -352,6 +352,22 @@ tools:
           description: "Optional opaque revision of the source bytes"
       required: [id, name]
 
+  - id: delete_vault_file
+    name: delete_vault_file
+    description: "Delete one readable vault file if the context's `delete` rules allow it. Read it first and return its `revision` unchanged as `expected_revision`; a missing revision is refused with 428 and a stale one with 412. The delete reaches other devices as an ordinary vault delete and the content stays recoverable from history; links to the file are left as they are. Images, excluded paths and paths the vault-root `.gitignore` ignores cannot be deleted. A 409 means local work is not settled: retry after the next capture when it is retryable, otherwise the owner must resolve a conflict or recovery first. Example: `{ \"id\": \"Notes/Inbox/Old.md\", \"expected_revision\": \"v1:sha256:...\" }`."
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          description: "File ID: a vault-relative path, a bare 26-character uid, or an `obsidian://obts` reference without a lines or nodes selection"
+        expected_revision:
+          type: string
+          minLength: 1
+          description: "Opaque whole-file revision from the latest exact read; required for every delete."
+      required: [id, expected_revision]
+
   - id: create_vault_folder
     name: create_vault_folder
     description: "Create one empty folder if the context's `folders.create` rules allow it. A folder created here is immediately usable as a destination for moves and for create-in-folder; it reaches other devices as a directory intent in the same commit as the rest of the batch. Example: `{ \"path\": \"Areas/Project\" }`."
@@ -396,7 +412,7 @@ tools:
 
   - id: delete_vault_folder
     name: delete_vault_folder
-    description: "Delete one empty folder if `folders.delete` allows it. The bridge never deletes files: a folder that still holds anything is refused. Example: `{ \"path\": \"Areas/Project/Old\" }`."
+    description: "Delete one empty folder if `folders.delete` allows it. A folder that still holds anything is refused; delete its files first with `delete_vault_file`, or in the same `apply_vault_changes` batch. Example: `{ \"path\": \"Areas/Project/Old\" }`."
     inputSchema:
       type: object
       additionalProperties: false
@@ -433,7 +449,7 @@ tools:
 
   - id: apply_vault_changes
     name: apply_vault_changes
-    description: "Apply many changes as one all-or-nothing commit: folder create, whole-file `write_file`, move/rename, folder rename/move, tag change, folder delete. Each item is checked against the same right as its single tool; one failing item fails the batch and names it. Items apply in a fixed order, folder create first, so a folder created here can receive a file. `write_file` is `{op, path, content, content_encoding?, expected_revision?}` and only writes a file the bridge does not parse; a replace needs its `revision` as `expected_revision` (428 absent, 412 stale), a create does not, and identical bytes are a no-op. Example: `{ \"items\": [{\"op\": \"create_folder\", \"path\": \"Areas/Project\"}] }`."
+    description: "Apply many changes as one all-or-nothing commit: folder create, whole-file `write_file`, move/rename, folder rename/move, tag change, file delete, folder delete. Each item is checked against the same right as its single tool; one failing item fails the batch and names it. Items apply in a fixed order, folder create first and folder delete last, so a folder created here can receive a file and a folder emptied here can be deleted. A `write_file` replace and every `delete_file` need the file's `revision` as `expected_revision` (428 absent, 412 stale). `dry_run` validates and lists deletes in `summary.deleted_files`. Example: `{ \"items\": [{\"op\": \"create_folder\", \"path\": \"Areas/Project\"}] }`."
     inputSchema:
       type: object
       additionalProperties: false
@@ -445,5 +461,5 @@ tools:
           type: array
           items:
             type: object
-          description: "Items with an `op` of create_folder, write_file, move_file, rename_file, rename_folder, move_folder, update_tags or delete_folder. A write_file item is `{op, path, content, content_encoding?, expected_revision?}`, where `expected_revision` is required when `path` already exists. A move_file, rename_file or update_tags `id` is a file ID: a vault-relative path, a bare uid, or an `obsidian://obts` reference without a selection, resolved against the vault as it stands before this batch."
+          description: "Items with an `op` of create_folder, write_file, move_file, rename_file, rename_folder, move_folder, update_tags, delete_file or delete_folder. A write_file item is `{op, path, content, content_encoding?, expected_revision?}`: it only writes a file the bridge does not parse, `expected_revision` is required when `path` already exists, and identical bytes are a no-op. A delete_file item is `{op, id, expected_revision}`; a file it deletes may not be moved, renamed, written or retagged by another item. A move_file, rename_file, update_tags or delete_file `id` is a file ID: a vault-relative path, a bare uid, or an `obsidian://obts` reference without a selection, resolved against the vault as it stands before this batch."
       required: [items]

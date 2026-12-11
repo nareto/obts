@@ -996,6 +996,7 @@ fn validate_policy(context: &str, policy: &AccessPolicy) -> Result<(), ConfigErr
     validate_rules(context, "edit", &policy.edit)?;
     validate_rules(context, "move", &policy.r#move)?;
     validate_rules(context, "rename", &policy.rename)?;
+    validate_rules(context, "delete", &policy.delete)?;
     validate_rules(context, "tag", &policy.tag)?;
     validate_rules(context, "folders:create", &policy.folders.create)?;
     validate_rules(context, "folders:rename", &policy.folders.rename)?;
@@ -1516,6 +1517,50 @@ contexts:
                 error,
                 ConfigError::InvalidContextRule {
                     operation: "rename",
+                    ..
+                }
+            ));
+        });
+    }
+
+    #[test]
+    fn delete_is_its_own_rule_list_and_takes_file_conditions() {
+        run_config_test(|| {
+            let cfg = load_config(
+                r#"
+contexts:
+  editor:
+    edit:
+      - allow:
+          default: true
+  cleaner:
+    delete:
+      - deny:
+          tags_any: [keep]
+      - allow:
+          path_prefix: Inbox/
+          extensions: [md]
+"#,
+            )
+            .expect("load config");
+
+            assert!(cfg.contexts["editor"].delete.is_empty());
+            let delete = &cfg.contexts["cleaner"].delete;
+            assert_eq!(delete.len(), 2);
+            assert!(delete[0].is_deny());
+            assert_eq!(
+                delete[1].matcher().unwrap().extensions,
+                vec!["md".to_string()]
+            );
+
+            let error = load_config(
+                "contexts:\n  work:\n    delete:\n      - deny:\n          default: true\n        add_tags: [x]\n",
+            )
+            .expect_err("delete rules are validated like the other rights");
+            assert!(matches!(
+                error,
+                ConfigError::InvalidContextRule {
+                    operation: "delete",
                     ..
                 }
             ));

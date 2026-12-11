@@ -196,6 +196,49 @@ describe('bridge batch queue entry', () => {
     expect((await core.readQueue()).pending_commit_trailers).toEqual([]);
   });
 
+  it('captures a bridge delete as an ordinary deletion and keeps the bytes in history', async () => {
+    const { root, core, gitdir } = await fixture();
+    const base = await pairedWithBase(root, core);
+    // The bridge removes the file, then hints the path like any other change.
+    await rm(join(root, 'Notes', 'Old.md'));
+    await writeFile(join(root, 'Notes', 'A.md'), '# A\n');
+    await core.queueLocalChanges({
+      paths: ['Notes/Old.md', 'Notes/A.md'],
+      commit_trailers: [{ key: 'Obts-Batch', value: 'batch-delete' }]
+    });
+    // Until it is captured, the deleted path is an uncaptured hint: this is
+    // what the bridge reads to refuse a delete over a write not yet in history.
+    expect((await core.readQueue()).changed_paths).toEqual(['Notes/A.md', 'Notes/Old.md']);
+
+    // A deleted path is not the hinted fast path's work: the whole-vault
+    // inventory captures it, and the batch trailers go with that one commit.
+    expect(await core.captureHintedLocalChanges(await core.readQueue())).toBeNull();
+    const localFiles = ['Notes/A.md', 'Notes/Keep.md', 'index.md'];
+    const trailers = await core.pendingCommitTrailers(localFiles, false);
+    expect(trailers.map((trailer: any) => trailer.value)).toEqual(['batch-delete']);
+    const captured = await core.createLocalCommit(
+      'obts: local vault changes\n\nObts-Batch: batch-delete\n',
+      localFiles,
+      { forcePaths: (await core.readQueue()).changed_paths }
+    );
+    expect(captured).toBeTruthy();
+
+    const [commit] = await git.log({ fs, gitdir, ref: 'local', depth: 1 });
+    expect(commit!.oid).toBe(captured);
+    expect(commit!.commit.parent).toEqual([base]);
+    const notesAt = async (oid: string) => {
+      const rootTree = await git.readTree({ fs, gitdir, oid });
+      const notes = rootTree.tree.find((entry: any) => entry.path === 'Notes');
+      return (await git.readTree({ fs, gitdir, oid: notes!.oid })).tree.map((entry: any) => entry.path);
+    };
+    expect(await notesAt(commit!.commit.tree)).toEqual(['A.md', 'Keep.md']);
+    // The parent still holds the deleted bytes, so history can restore them.
+    const parent = await git.readCommit({ fs, gitdir, oid: base });
+    expect(await notesAt(parent.commit.tree)).toContain('Old.md');
+    const old = await git.readBlob({ fs, gitdir, oid: base, filepath: 'Notes/Old.md' });
+    expect(Buffer.from(old.blob).toString('utf8')).toBe('# Old\n');
+  });
+
   it('rejects a trailer that would break the commit message', async () => {
     const { root, core } = await fixture();
     await pairedWithBase(root, core);

@@ -68,6 +68,13 @@ pub enum VaultChangeItem {
         #[serde(default)]
         expected_revision: Option<String>,
     },
+    /// Delete one file. Like a single delete it is bound to the revision the
+    /// caller read: without one the batch is refused with 428.
+    DeleteFile {
+        id: String,
+        #[serde(default)]
+        expected_revision: Option<String>,
+    },
     DeleteFolder {
         path: String,
     },
@@ -83,6 +90,7 @@ impl VaultChangeItem {
             Self::RenameFolder { .. } => "rename_folder",
             Self::MoveFolder { .. } => "move_folder",
             Self::UpdateTags { .. } => "update_tags",
+            Self::DeleteFile { .. } => "delete_file",
             Self::DeleteFolder { .. } => "delete_folder",
         }
     }
@@ -97,14 +105,15 @@ impl VaultChangeItem {
             | Self::DeleteFolder { path } => path,
             Self::MoveFile { id, .. }
             | Self::RenameFile { id, .. }
-            | Self::UpdateTags { id, .. } => id,
+            | Self::UpdateTags { id, .. }
+            | Self::DeleteFile { id, .. } => id,
         }
     }
 
     /// The order items are applied in: folders that will receive files first,
     /// then files written into them, then file moves and renames, then folder
-    /// renames and moves, then tag changes, and folder deletions last, once
-    /// nothing lives there.
+    /// renames and moves, then tag changes, then file deletes, and folder
+    /// deletions last, once nothing lives there.
     fn phase(&self) -> u8 {
         match self {
             Self::CreateFolder { .. } => 0,
@@ -112,7 +121,8 @@ impl VaultChangeItem {
             Self::MoveFile { .. } | Self::RenameFile { .. } => 2,
             Self::RenameFolder { .. } | Self::MoveFolder { .. } => 3,
             Self::UpdateTags { .. } => 4,
-            Self::DeleteFolder { .. } => 5,
+            Self::DeleteFile { .. } => 5,
+            Self::DeleteFolder { .. } => 6,
         }
     }
 }
@@ -137,6 +147,8 @@ pub struct VaultChangeSummary {
     pub readable_files: Vec<String>,
     /// Files a `write_file` item would create or replace.
     pub written_files: Vec<String>,
+    /// Files a `delete_file` item deletes.
+    pub deleted_files: Vec<String>,
     pub rewritten_unreadable_count: usize,
 }
 

@@ -23,6 +23,8 @@ use crate::config::ClientConfig;
 use crate::filesystem::FilesystemSource;
 use crate::store::HeadlessProcessStatus;
 
+/// Largest protocol line in either direction: the bridge refuses longer child
+/// output, and the headless client refuses a longer request line.
 const MAX_HEADLESS_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Commands at least this slow are logged at info level with their progress
 /// checkpoints; faster ones only at debug level.
@@ -196,6 +198,26 @@ const COMMIT_TRAILER_MAX_KEY_CHARS: usize = 64;
 const COMMIT_TRAILER_MAX_VALUE_CHARS: usize = 200;
 
 impl LocalChangesHint {
+    /// Size of the `queue-local-changes` request line this hint becomes,
+    /// including the command and the largest request id.
+    pub fn request_bytes(&self) -> usize {
+        let mut request = self.payload();
+        request["command"] = json!("queue-local-changes");
+        request["id"] = json!(u64::MAX);
+        serde_json::to_vec(&request).map_or(usize::MAX, |line| line.len())
+    }
+
+    /// Whether the headless client can read this hint as one request line, which
+    /// is what keeps a batch to one queue entry and one commit.
+    pub fn fits_one_message(&self) -> bool {
+        self.request_bytes() < MAX_HEADLESS_MESSAGE_BYTES
+    }
+
+    /// The largest request line the headless client reads.
+    pub fn max_request_bytes() -> usize {
+        MAX_HEADLESS_MESSAGE_BYTES
+    }
+
     /// Rejects a hint the child would refuse after the vault was already
     /// written: an empty path, or a commit trailer that is not one bounded line.
     pub fn validate(&self) -> Result<(), HeadlessError> {
@@ -232,6 +254,12 @@ impl LocalChangesHint {
                 ));
             }
         }
+        if !self.fits_one_message() {
+            return Err(HeadlessError::Command(format!(
+                "the local-change hint is {} bytes, above the {MAX_HEADLESS_MESSAGE_BYTES}-byte headless message limit",
+                self.request_bytes()
+            )));
+        }
         Ok(())
     }
 
@@ -247,6 +275,18 @@ impl LocalChangesHint {
 
 pub struct HeadlessFilesystemGuard<'a> {
     process: MutexGuard<'a, HeadlessProcess>,
+}
+
+/// The client queue fields a Bridge delete is decided on. The queue carries
+/// more state, which the bridge does not read.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct HeadlessQueue {
+    /// `idle`, `queued_local`, `uploading`, `uploaded`, `merged`, `conflicted`
+    /// or `blocked_recovery`.
+    pub status: String,
+    /// Paths with a local-change hint the client has not captured yet.
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -360,6 +400,37 @@ impl HeadlessFilesystemGuard<'_> {
             Ok(delta) => {
                 client.healthy.store(true, Ordering::Release);
                 Ok(delta)
+            }
+            Err(error) => {
+                if error.is_process_failure() {
+                    quarantine_process(&mut self.process).await;
+                    client.healthy.store(false, Ordering::Release);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Reads the client queue under the filesystem guard, so no capture can run
+    /// between the read and the write that depends on it.
+    pub async fn read_queue(
+        &mut self,
+        client: &HeadlessClient,
+    ) -> Result<HeadlessQueue, HeadlessError> {
+        let result = supervised_request_on_process(
+            &mut self.process,
+            &client.next_id,
+            &client.state,
+            "read-queue",
+            Value::Null,
+            client.inactivity_timeout(),
+            &client.healthy,
+        )
+        .await;
+        match result {
+            Ok(value) => {
+                client.healthy.store(true, Ordering::Release);
+                Ok(serde_json::from_value(value)?)
             }
             Err(error) => {
                 if error.is_process_failure() {
@@ -2569,6 +2640,28 @@ sleep 5"#,
             Err(HeadlessError::Command(_))
         ));
         assert!(base.validate().is_ok());
+    }
+
+    #[test]
+    fn a_hint_the_client_cannot_read_as_one_line_is_refused() {
+        let path = format!("Notes/{}.md", "x".repeat(200));
+        let fits = LocalChangesHint {
+            paths: vec![path.clone(); 4000],
+            ..LocalChangesHint::default()
+        };
+        assert!(fits.fits_one_message());
+        assert!(fits.validate().is_ok());
+        assert!(fits.request_bytes() > 4000 * path.len());
+
+        let too_long = LocalChangesHint {
+            paths: vec![path; 6000],
+            ..LocalChangesHint::default()
+        };
+        assert!(!too_long.fits_one_message());
+        assert!(matches!(
+            too_long.validate(),
+            Err(HeadlessError::Command(message)) if message.contains("headless message limit")
+        ));
     }
 
     // Regression for OBTS issue #36: quarantining or restarting the child must

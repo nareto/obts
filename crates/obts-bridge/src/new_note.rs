@@ -252,6 +252,52 @@ pub enum WriteError {
         failures: Vec<crate::batch_api::VaultChangeFailure>,
         applied: bool,
     },
+    #[error("delete of '{path}' refused: {}", .work.reason())]
+    DeleteRefused {
+        path: String,
+        work: UnsettledLocalWork,
+    },
+}
+
+/// Local work a delete is refused over, because removing the file now would
+/// lose bytes from history or stack the delete on work nobody has settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsettledLocalWork {
+    /// The path carries a Bridge write the headless client has not committed.
+    UncapturedChange,
+    /// The device's own changes await conflict review.
+    ConflictReview,
+    /// The client queue or a catch-up is blocked for recovery.
+    RecoveryRequired,
+}
+
+impl UnsettledLocalWork {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::UncapturedChange => "uncaptured_local_change",
+            Self::ConflictReview => "conflict_review_required",
+            Self::RecoveryRequired => "recovery_required",
+        }
+    }
+
+    /// Only an uncaptured change settles by itself, at the next capture.
+    pub fn retryable(self) -> bool {
+        matches!(self, Self::UncapturedChange)
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::UncapturedChange => {
+                "the file holds a write the headless client has not committed yet; retry after the next capture"
+            }
+            Self::ConflictReview => {
+                "this device's own changes await conflict review; resolve the conflict before deleting"
+            }
+            Self::RecoveryRequired => {
+                "the headless client is blocked for recovery; settle it before deleting"
+            }
+        }
+    }
 }
 
 pub(crate) fn frontmatter_timestamp(now: DateTime<Utc>) -> String {

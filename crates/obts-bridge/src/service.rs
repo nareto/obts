@@ -17,9 +17,10 @@ use crate::headless::{HeadlessClient, HeadlessError, HeadlessFilesystemGuard};
 use crate::links::RenameMap;
 use crate::model::{Note, NoteId, SelectionResult, VaultFile, VaultFileRead, VaultImageSummary};
 use crate::new_note::{
-    ContentEncoding, NewNoteFileType, NewNoteRequest, PersistenceFailureKind, UpdateNoteRequest,
-    WriteError, created_file_title,
+    ContentEncoding, NewNoteFileType, NewNoteRequest, PersistenceFailureKind, UnsettledLocalWork,
+    UpdateNoteRequest, WriteError, created_file_title,
 };
+use crate::relocation::{PlannedDelete, RelocationPlan};
 use crate::search::{SearchMode, SearchResponse};
 use crate::store::{
     BacklinksResponse, LocalProjectionOutcome, NeighborDirection, NeighborsResponse,
@@ -119,6 +120,25 @@ pub struct MoveVaultFolderRequest {
     pub parent: String,
 }
 
+/// Request for `delete_vault_file`. `expected_revision` is required; it is an
+/// option only so that a missing value is the ordinary 428.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteVaultFileRequest {
+    pub id: String,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+}
+
+/// Result of a file delete.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VaultFileDeleteResponse {
+    pub id: NoteId,
+    pub status: &'static str,
+    pub operation_id: String,
+    pub local_projection: &'static str,
+}
+
 /// Result of a file move or rename.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct VaultFileRelocationResponse {
@@ -192,6 +212,40 @@ struct AppliedRelocation {
     rewritten_unreadable: usize,
     moved_readable: Vec<String>,
     operation_id: String,
+    /// Whether every deleted file also left the derived projection.
+    deletes_projected: bool,
+}
+
+/// The one hint a relocation queues, and the refusal when the headless client
+/// could not read it as one message: a batch is one commit or nothing.
+fn one_message_hint(
+    plan: &RelocationPlan,
+    directories_changed: bool,
+    commit_trailers: &[crate::headless::CommitTrailer],
+) -> Result<crate::headless::LocalChangesHint, ServiceError> {
+    let hint = crate::headless::LocalChangesHint {
+        paths: plan.changed_paths(),
+        rename_pairs: plan.rename_pairs.clone(),
+        directories_changed,
+        commit_trailers: commit_trailers.to_vec(),
+    };
+    if !hint.fits_one_message() {
+        return Err(ServiceError::Write(WriteError::InvalidUpdate {
+            reason: format!(
+                "this change touches {} paths and {} rename pairs; its local-change hint would be {} bytes, above the {}-byte headless message limit, so it could not stay one commit. Split it into smaller batches",
+                hint.paths.len(),
+                hint.rename_pairs.len(),
+                hint.request_bytes(),
+                crate::headless::LocalChangesHint::max_request_bytes()
+            ),
+        }));
+    }
+    Ok(hint)
+}
+
+/// Whether `path` lies inside `folder`.
+fn is_inside(path: &str, folder: &str) -> bool {
+    path.len() > folder.len() && path.starts_with(folder) && path[folder.len()..].starts_with('/')
 }
 
 /// The on-disk path a batch item refers to, after earlier items may have renamed
@@ -1414,7 +1468,130 @@ impl VaultBridgeService {
             .await
     }
 
-    /// Removes one empty folder. The bridge never deletes files.
+    /// Deletes one file, bound to the whole-file revision the caller read. The
+    /// headless client captures the removal as an ordinary local deletion, so
+    /// it reaches other devices as a vault delete and stays in history; links to
+    /// the file are left as they are.
+    pub async fn delete_vault_file(
+        &self,
+        auth: &AuthContext,
+        request: DeleteVaultFileRequest,
+    ) -> Result<VaultFileDeleteResponse, ServiceError> {
+        let file_id = self.resolve_file_id(auth, &request.id).await?;
+        let deadline = self.write_deadline();
+        let write_lock = self.vault_file_repair_lock(file_id.as_str()).await;
+        let _write_guard = tokio::time::timeout_at(deadline, write_lock.lock())
+            .await
+            .map_err(|_| ServiceError::Headless(HeadlessError::Busy))?;
+        let _vault_write_guard = self.write_guard(deadline).await?;
+        let filesystem = self.filesystem()?.clone();
+        let delete = self
+            .plan_vault_file_delete(
+                auth,
+                &filesystem,
+                file_id.as_str(),
+                request.expected_revision.as_deref(),
+                Utc::now(),
+            )
+            .await?;
+        let plan = RelocationPlan {
+            deletes: vec![delete],
+            ..RelocationPlan::default()
+        };
+        let applied = self.apply_relocation(plan, false, &[], deadline).await?;
+        Ok(VaultFileDeleteResponse {
+            id: file_id,
+            status: "deleted",
+            operation_id: applied.operation_id,
+            local_projection: if applied.deletes_projected {
+                "applied"
+            } else {
+                "pending"
+            },
+        })
+    }
+
+    /// Validates one file delete and binds it to the bytes the caller read: the
+    /// file is readable, `delete` allows it, the path has history to recover it
+    /// from, and its whole-file revision is the one the caller sent.
+    async fn plan_vault_file_delete(
+        &self,
+        auth: &AuthContext,
+        filesystem: &FilesystemSource,
+        path: &str,
+        expected_revision: Option<&str>,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<PlannedDelete, ServiceError> {
+        let expected = expected_revision
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(ServiceError::Write(WriteError::PreconditionRequired))?;
+        if crate::images::is_image_path(path) {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: "image attachments are never written through the bridge".to_string(),
+            }));
+        }
+        if crate::filesystem::is_hard_excluded_path(path) {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!("'{path}' is excluded from bridge reads and writes"),
+            }));
+        }
+        let file = filesystem
+            .read_raw(path)
+            .await
+            .map_err(|error| match error {
+                FilesystemError::NotFound | FilesystemError::UnsupportedPath(_) => {
+                    ServiceError::NotFound
+                }
+                other => ServiceError::FilesystemWrite(other),
+            })?;
+        let opaque = is_opaque_path(path);
+        let content = if opaque {
+            String::new()
+        } else {
+            String::from_utf8(file.bytes.clone()).map_err(|_| {
+                ServiceError::Write(WriteError::InvalidUpdate {
+                    reason: format!("'{path}' is not valid UTF-8 text"),
+                })
+            })?
+        };
+        self.store
+            .authorize_vault_file_delete(
+                auth,
+                path,
+                &content,
+                file.created_at,
+                file.updated_at,
+                now,
+            )
+            .await
+            .map_err(|error| match error {
+                WriteError::NotFound { .. } => ServiceError::NotFound,
+                other => ServiceError::Write(other),
+            })?;
+        // Only after authorization: an unreadable path must not reveal whether
+        // the root policy ignores it.
+        if filesystem
+            .is_path_ignored(path)
+            .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!(
+                    "'{path}' is excluded by the vault-root .gitignore, so it has no history a delete could be recovered from"
+                ),
+            }));
+        }
+        if whole_file_revision_bytes(&file.bytes) != expected {
+            return Err(ServiceError::Write(WriteError::RevisionMismatch));
+        }
+        Ok(PlannedDelete {
+            path: file.path.clone(),
+            expected_revision: file.revision.clone(),
+            opaque,
+        })
+    }
+
+    /// Removes one empty folder.
     pub async fn delete_vault_folder(
         &self,
         auth: &AuthContext,
@@ -1564,6 +1741,7 @@ impl VaultBridgeService {
             &filesystem,
             renames,
             &std::collections::BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
         )
         .await
         .map_err(ServiceError::Write)?;
@@ -1739,6 +1917,7 @@ impl VaultBridgeService {
             &filesystem,
             renames,
             &std::collections::BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
         )
         .await
         .map_err(ServiceError::Write)?;
@@ -1855,6 +2034,7 @@ impl VaultBridgeService {
         let mut overrides: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
         let mut direct_writes: Vec<crate::relocation::PlannedDirectWrite> = Vec::new();
+        let mut deletes: Vec<PlannedDelete> = Vec::new();
         let mut directory_creates: Vec<String> = Vec::new();
         let mut directory_removes: Vec<String> = Vec::new();
         let mut summary = VaultChangeSummary::default();
@@ -1869,6 +2049,7 @@ impl VaultBridgeService {
             let mut item_renames = renames.clone();
             let mut item_overrides = overrides.clone();
             let mut item_direct_writes = direct_writes.clone();
+            let mut item_deletes = deletes.clone();
             let mut item_directory_creates = directory_creates.clone();
             let mut item_directory_removes = directory_removes.clone();
             let mut item_summary = summary.clone();
@@ -1880,6 +2061,7 @@ impl VaultBridgeService {
                     &mut item_renames,
                     &mut item_overrides,
                     &mut item_direct_writes,
+                    &mut item_deletes,
                     &mut item_directory_creates,
                     &mut item_directory_removes,
                     &mut item_summary,
@@ -1891,6 +2073,7 @@ impl VaultBridgeService {
                     renames = item_renames;
                     overrides = item_overrides;
                     direct_writes = item_direct_writes;
+                    deletes = item_deletes;
                     directory_creates = item_directory_creates;
                     directory_removes = item_directory_removes;
                     summary = item_summary;
@@ -1921,14 +2104,25 @@ impl VaultBridgeService {
             )));
         }
 
-        let mut plan =
-            crate::relocation::plan_relocation(&self.store, auth, &filesystem, renames, &overrides)
-                .await
-                .map_err(ServiceError::Write)?;
+        let deleted = deletes
+            .iter()
+            .map(|delete| delete.path.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut plan = crate::relocation::plan_relocation(
+            &self.store,
+            auth,
+            &filesystem,
+            renames,
+            &overrides,
+            &deleted,
+        )
+        .await
+        .map_err(ServiceError::Write)?;
         plan.directory_creates.extend(directory_creates);
         plan.directory_creates.sort();
         plan.directory_creates.dedup();
         plan.direct_writes.extend(direct_writes);
+        plan.deletes = deletes;
         plan.directory_removes.extend(directory_removes);
         plan.directory_removes = deepest_first(plan.directory_removes);
         summary.readable_files = plan.rewritten.clone();
@@ -1943,6 +2137,9 @@ impl VaultBridgeService {
             .collect::<Vec<_>>();
 
         if request.dry_run {
+            // A dry run validates everything a real run would, the one-commit
+            // bound included.
+            one_message_hint(&plan, true, &trailers)?;
             return Ok(ApplyVaultChangesResponse {
                 batch_id,
                 dry_run: true,
@@ -1987,6 +2184,7 @@ impl VaultBridgeService {
         renames: &mut crate::links::RenameMap,
         overrides: &mut std::collections::BTreeMap<String, String>,
         direct_writes: &mut Vec<crate::relocation::PlannedDirectWrite>,
+        deletes: &mut Vec<PlannedDelete>,
         directory_creates: &mut Vec<String>,
         directory_removes: &mut Vec<String>,
         summary: &mut crate::batch_api::VaultChangeSummary,
@@ -2310,6 +2508,40 @@ impl VaultBridgeService {
                 }
                 Ok(())
             }
+            VaultChangeItem::DeleteFile {
+                id,
+                expected_revision,
+            } => {
+                // A file is deleted as it stands before the batch, and nothing
+                // else in the batch may touch it: there is no order in which a
+                // delete and a move, write or tag change of one file both apply.
+                let resolved = self.resolve_file_id(auth, id).await?;
+                let path = resolved.as_str();
+                if renames.contains_key(path)
+                    || renames.values().any(|destination| destination == path)
+                    || overrides.contains_key(path)
+                    || direct_writes.iter().any(|write| write.path == path)
+                    || deletes.iter().any(|delete| delete.path == path)
+                {
+                    return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                        reason: format!(
+                            "'{path}' is also deleted, moved, renamed, written or retagged by another item of this batch"
+                        ),
+                    }));
+                }
+                let delete = self
+                    .plan_vault_file_delete(
+                        auth,
+                        filesystem,
+                        path,
+                        expected_revision.as_deref(),
+                        now,
+                    )
+                    .await?;
+                summary.deleted_files.push(delete.path.clone());
+                deletes.push(delete);
+                Ok(())
+            }
             VaultChangeItem::DeleteFolder { path } => {
                 let path = validate_folder_target(path).map_err(ServiceError::Write)?;
                 self.store
@@ -2323,6 +2555,13 @@ impl VaultBridgeService {
                 {
                     return Err(ServiceError::Write(WriteError::NotFound { path }));
                 }
+                if directory_removes.contains(&path) {
+                    return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                        reason: format!(
+                            "folder '{path}' is also deleted, moved or renamed by another item of this batch"
+                        ),
+                    }));
+                }
                 let entries = filesystem
                     .list_all_files_under(&path, true)
                     .await
@@ -2331,7 +2570,29 @@ impl VaultBridgeService {
                     .list_dirs_under(&path)
                     .await
                     .map_err(ServiceError::FilesystemWrite)?;
-                if !entries.is_empty() || !subdirectories.is_empty() {
+                // Folder deletes are planned last, so the folder only has to be
+                // empty once the rest of the batch has moved or deleted what it
+                // holds, and nothing in the batch may put anything there.
+                let deleted = deletes
+                    .iter()
+                    .map(|delete| delete.path.as_str())
+                    .collect::<std::collections::HashSet<_>>();
+                let files_stay = entries
+                    .iter()
+                    .any(|file| !renames.contains_key(file) && !deleted.contains(file.as_str()));
+                let folders_stay = subdirectories
+                    .iter()
+                    .any(|folder| !directory_removes.contains(folder));
+                let content_arrives = renames
+                    .values()
+                    .any(|destination| is_inside(destination, &path))
+                    || direct_writes
+                        .iter()
+                        .any(|write| is_inside(&write.path, &path))
+                    || directory_creates
+                        .iter()
+                        .any(|folder| is_inside(folder, &path));
+                if files_stay || folders_stay || content_arrives {
                     return Err(ServiceError::Write(WriteError::InvalidUpdate {
                         reason: format!("folder '{path}' is not empty"),
                     }));
@@ -2538,13 +2799,18 @@ impl VaultBridgeService {
     /// every result, and queues exactly one local-change entry for the batch.
     async fn apply_relocation(
         &self,
-        plan: crate::relocation::RelocationPlan,
+        plan: RelocationPlan,
         directories_changed: bool,
         commit_trailers: &[crate::headless::CommitTrailer],
         deadline: tokio::time::Instant,
     ) -> Result<AppliedRelocation, ServiceError> {
+        let hint = one_message_hint(&plan, directories_changed, commit_trailers)?;
         let filesystem = self.filesystem()?.clone();
         let mut guard = self.lock_headless_write(deadline).await?;
+        if !plan.deletes.is_empty() {
+            self.ensure_deletes_settled(guard.as_mut(), &plan.deletes)
+                .await?;
+        }
         let _projection_guard = filesystem.projection_lock.write().await;
         let mut batch = crate::batch::VaultWriteBatch::new();
         if let Err(error) =
@@ -2598,18 +2864,16 @@ impl VaultBridgeService {
             );
         }
 
-        self.notify_headless_batch(
-            guard.as_mut(),
-            &plan.changed_paths(),
-            &plan.rename_pairs,
-            directories_changed,
-            commit_trailers,
-        )
-        .await;
+        self.notify_headless_hint(guard.as_mut(), &hint).await;
 
         let operation_id = writes
             .first()
             .map(|write| write.operation_id.clone())
+            .or_else(|| {
+                plan.deletes.first().map(|delete| {
+                    store_write_operation_id(&delete.path, &delete.expected_revision, Utc::now())
+                })
+            })
             .unwrap_or_default();
         for write in writes {
             let path = write.path.clone();
@@ -2618,6 +2882,10 @@ impl VaultBridgeService {
         }
         for path in &plan.removes {
             self.project_relocated_removal(path).await?;
+        }
+        let mut deletes_projected = true;
+        for delete in &plan.deletes {
+            deletes_projected &= self.project_deleted_file(&filesystem, delete).await;
         }
         // A file the bridge does not parse has no projection row to write; it
         // only has to stop counting as an unpublished local write.
@@ -2632,7 +2900,102 @@ impl VaultBridgeService {
             rewritten_unreadable: plan.rewritten_unreadable,
             moved_readable: plan.creates.iter().map(|c| c.path.clone()).collect(),
             operation_id,
+            deletes_projected,
         })
+    }
+
+    /// Refuses deletes over local work that is not settled history: a path the
+    /// client has not captured yet would lose the written bytes from history,
+    /// and while the device's own work awaits conflict review or recovery the
+    /// bridge cannot tell which files that work carries. Read under the
+    /// filesystem guard, so no capture runs between this check and the removal.
+    async fn ensure_deletes_settled(
+        &self,
+        guard: Option<&mut HeadlessFilesystemGuard<'_>>,
+        deletes: &[PlannedDelete],
+    ) -> Result<(), ServiceError> {
+        let (Some(headless), Some(guard), Some(first)) =
+            (self.headless.as_ref(), guard, deletes.first())
+        else {
+            return Ok(());
+        };
+        let refused = |path: &str, work: UnsettledLocalWork| {
+            ServiceError::Write(WriteError::DeleteRefused {
+                path: path.to_string(),
+                work,
+            })
+        };
+        if matches!(
+            headless
+                .cached_state()
+                .get("last_error_code")
+                .and_then(Value::as_str),
+            Some("catchup_local_changes" | "catchup_recovery_required")
+        ) {
+            return Err(refused(&first.path, UnsettledLocalWork::RecoveryRequired));
+        }
+        let queue = guard
+            .read_queue(headless)
+            .await
+            .map_err(ServiceError::Headless)?;
+        match queue.status.as_str() {
+            "conflicted" => return Err(refused(&first.path, UnsettledLocalWork::ConflictReview)),
+            "blocked_recovery" => {
+                return Err(refused(&first.path, UnsettledLocalWork::RecoveryRequired));
+            }
+            _ => {}
+        }
+        let hinted = queue
+            .changed_paths
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::HashSet<_>>();
+        if let Some(delete) = deletes
+            .iter()
+            .find(|delete| hinted.contains(delete.path.as_str()))
+        {
+            return Err(refused(&delete.path, UnsettledLocalWork::UncapturedChange));
+        }
+        Ok(())
+    }
+
+    /// Removes a deleted file's derived rows and publishes the local removal.
+    /// The file is already gone, so a projection failure leaves the projection
+    /// pending for the next pass instead of failing the request.
+    async fn project_deleted_file(
+        &self,
+        filesystem: &FilesystemSource,
+        delete: &PlannedDelete,
+    ) -> bool {
+        let published = if delete.opaque {
+            true
+        } else {
+            match self
+                .store
+                .delete_filesystem_file(&NoteId::new(delete.path.clone()))
+                .await
+            {
+                Ok(()) => true,
+                Err(error) => {
+                    let kind = match &error {
+                        WriteError::Persistence { kind } => *kind,
+                        _ => PersistenceFailureKind::Unknown,
+                    };
+                    warn!(error = %error, path_hash = %lookup_fingerprint("vault_file", &delete.path), "local delete committed, projection pending");
+                    self.store
+                        .mark_local_projection_pending(delete.path.clone(), "", kind)
+                        .await;
+                    false
+                }
+            }
+        };
+        if published {
+            self.store
+                .clear_local_projection_pending(&delete.path)
+                .await;
+        }
+        filesystem.finish_local_projection(&delete.path, published);
+        published
     }
 
     async fn project_relocated_removal(&self, path: &str) -> Result<(), ServiceError> {
@@ -2666,27 +3029,35 @@ impl VaultBridgeService {
 
     async fn notify_headless_batch(
         &self,
-        mut guard: Option<&mut HeadlessFilesystemGuard<'_>>,
+        guard: Option<&mut HeadlessFilesystemGuard<'_>>,
         paths: &[String],
         rename_pairs: &[crate::headless::LocalRenamePair],
         directories_changed: bool,
         commit_trailers: &[crate::headless::CommitTrailer],
     ) {
-        let Some(headless) = self.headless.as_ref() else {
-            return;
-        };
-        if paths.is_empty() && rename_pairs.is_empty() && !directories_changed {
-            return;
-        }
         let hint = crate::headless::LocalChangesHint {
             paths: paths.to_vec(),
             rename_pairs: rename_pairs.to_vec(),
             directories_changed,
             commit_trailers: commit_trailers.to_vec(),
         };
+        self.notify_headless_hint(guard, &hint).await;
+    }
+
+    async fn notify_headless_hint(
+        &self,
+        mut guard: Option<&mut HeadlessFilesystemGuard<'_>>,
+        hint: &crate::headless::LocalChangesHint,
+    ) {
+        let Some(headless) = self.headless.as_ref() else {
+            return;
+        };
+        if hint.paths.is_empty() && hint.rename_pairs.is_empty() && !hint.directories_changed {
+            return;
+        }
         let result = match guard.as_deref_mut() {
-            Some(guard) => guard.notify_local_changes(headless, &hint).await,
-            None => headless.notify_local_changes(&hint).await,
+            Some(guard) => guard.notify_local_changes(headless, hint).await,
+            None => headless.notify_local_changes(hint).await,
         };
         if let Err(error) = result {
             warn!(error = %error, "batch is durable locally but the headless change hint was not recorded");
@@ -3804,7 +4175,7 @@ mod relocation_tests {
     };
     use crate::authorization::{AccessMatcher, AccessPolicy, AccessRule, AuthContext, ContextName};
     use crate::filesystem::FilesystemSource;
-    use crate::new_note::{NewNoteFileType, NewNoteRequest, WriteError};
+    use crate::new_note::{NewNoteFileType, NewNoteRequest, UnsettledLocalWork, WriteError};
     use crate::store::{RecoveredVaultFileState, VaultStore};
 
     struct Fixture {
@@ -4494,6 +4865,7 @@ mod relocation_tests {
                 "Areas/Note.md".to_string(),
             )]),
             &std::collections::BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
         )
         .await
         .expect("plan");
@@ -4941,6 +5313,7 @@ mod relocation_tests {
                 "dir/Q - what.md".to_string(),
             )]),
             &std::collections::BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
         )
         .await
         .expect("plan");
@@ -5601,6 +5974,1180 @@ mod relocation_tests {
         assert!(message.contains("drop lines="), "{message}");
         assert!(fixture.root.path().join("Notes/Inbox/ByUid.md").exists());
         assert!(!fixture.root.path().join("Areas/ByUid.md").exists());
+    }
+
+    // File deletes.
+
+    fn delete_policy() -> AccessPolicy {
+        AccessPolicy {
+            delete: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            ..move_and_edit_policy_with_tags()
+        }
+    }
+
+    fn delete_request(id: &str, revision: Option<&str>) -> super::DeleteVaultFileRequest {
+        super::DeleteVaultFileRequest {
+            id: id.to_string(),
+            expected_revision: revision.map(str::to_string),
+        }
+    }
+
+    fn is_delete_denied(error: &ServiceError) -> bool {
+        matches!(
+            error,
+            ServiceError::Write(WriteError::PolicyDenied {
+                operation: "delete",
+                ..
+            })
+        )
+    }
+
+    #[tokio::test]
+    async fn a_delete_removes_the_file_and_its_projection_and_leaves_links() {
+        let fixture = fixture(delete_policy()).await;
+        add_file(&fixture, "Notes/Old.md", "# Old\n").await;
+        add_file(
+            &fixture,
+            "Notes/Index.md",
+            "See [[Notes/Old]] and [x](Old.md).\n",
+        )
+        .await;
+        let revision = revision_of(&fixture, "Notes/Old.md").await;
+
+        let response = fixture
+            .service
+            .delete_vault_file(
+                &fixture.auth,
+                delete_request("Notes/Old.md", Some(&revision)),
+            )
+            .await
+            .expect("delete");
+
+        assert_eq!(response.id.as_str(), "Notes/Old.md");
+        assert_eq!(response.status, "deleted");
+        assert_eq!(response.local_projection, "applied");
+        assert!(!response.operation_id.is_empty());
+        assert!(!fixture.root.path().join("Notes/Old.md").exists());
+        assert!(
+            fixture
+                .store
+                .get_note_for_policy(
+                    &fixture.auth,
+                    &crate::model::NoteId::new("Notes/Old.md".to_string())
+                )
+                .await
+                .is_none(),
+            "the deleted note must leave the projection"
+        );
+        // Links to a deleted file are left as they are, as Obsidian leaves them.
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Notes/Index.md")).unwrap(),
+            "See [[Notes/Old]] and [x](Old.md).\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delete_is_bound_to_the_revision_the_caller_read() {
+        let fixture = fixture(delete_policy()).await;
+        add_file(&fixture, "Notes/Old.md", "# Old\n").await;
+
+        let missing = fixture
+            .service
+            .delete_vault_file(&fixture.auth, delete_request("Notes/Old.md", None))
+            .await
+            .expect_err("a delete needs the revision");
+        assert!(
+            matches!(
+                missing,
+                ServiceError::Write(WriteError::PreconditionRequired)
+            ),
+            "{missing:?}"
+        );
+        let stale = fixture
+            .service
+            .delete_vault_file(
+                &fixture.auth,
+                delete_request("Notes/Old.md", Some("v1:sha256:0000")),
+            )
+            .await
+            .expect_err("a stale revision is refused");
+        assert!(
+            matches!(stale, ServiceError::Write(WriteError::RevisionMismatch)),
+            "{stale:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Notes/Old.md")).unwrap(),
+            "# Old\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delete_needs_the_delete_right_and_a_readable_file() {
+        // Every other write right does not add up to a delete.
+        let without = fixture(move_and_edit_policy_with_tags()).await;
+        add_file(&without, "Notes/Old.md", "# Old\n").await;
+        let revision = revision_of(&without, "Notes/Old.md").await;
+        let error = without
+            .service
+            .delete_vault_file(
+                &without.auth,
+                delete_request("Notes/Old.md", Some(&revision)),
+            )
+            .await
+            .expect_err("no delete rule");
+        assert!(is_delete_denied(&error), "{error:?}");
+        assert!(without.root.path().join("Notes/Old.md").exists());
+
+        // A deny rule on note state wins over the allow rule.
+        let guarded = fixture(AccessPolicy {
+            read: vec![
+                AccessRule::deny(AccessMatcher {
+                    path_prefix: Some("Private".to_string()),
+                    ..Default::default()
+                }),
+                AccessRule::allow(AccessMatcher::allow_all()),
+            ],
+            delete: vec![
+                AccessRule::deny(AccessMatcher {
+                    tags_any: vec!["keep".to_string()],
+                    ..Default::default()
+                }),
+                AccessRule::allow(AccessMatcher::allow_all()),
+            ],
+            ..AccessPolicy::default()
+        })
+        .await;
+        add_file(
+            &guarded,
+            "Notes/Kept.md",
+            "---\ntags:\n  - keep\n---\n\nKept\n",
+        )
+        .await;
+        add_file(&guarded, "Notes/Loose.md", "# Loose\n").await;
+        add_file(&guarded, "Private/Hidden.md", "# Hidden\n").await;
+        let kept = revision_of(&guarded, "Notes/Kept.md").await;
+        let error = guarded
+            .service
+            .delete_vault_file(&guarded.auth, delete_request("Notes/Kept.md", Some(&kept)))
+            .await
+            .expect_err("the deny rule wins");
+        assert!(is_delete_denied(&error), "{error:?}");
+        assert!(guarded.root.path().join("Notes/Kept.md").exists());
+
+        let loose = revision_of(&guarded, "Notes/Loose.md").await;
+        guarded
+            .service
+            .delete_vault_file(
+                &guarded.auth,
+                delete_request("Notes/Loose.md", Some(&loose)),
+            )
+            .await
+            .expect("the allow rule deletes an untagged note");
+        assert!(!guarded.root.path().join("Notes/Loose.md").exists());
+
+        // An unreadable file is answered as missing, never as a policy denial.
+        let hidden = revision_of(&guarded, "Private/Hidden.md").await;
+        let error = guarded
+            .service
+            .delete_vault_file(
+                &guarded.auth,
+                delete_request("Private/Hidden.md", Some(&hidden)),
+            )
+            .await
+            .expect_err("unreadable");
+        assert!(matches!(error, ServiceError::NotFound), "{error:?}");
+        assert!(guarded.root.path().join("Private/Hidden.md").exists());
+    }
+
+    #[tokio::test]
+    async fn images_excluded_and_ignored_paths_cannot_be_deleted() {
+        let fixture = fixture(delete_policy()).await;
+        std::fs::create_dir_all(fixture.root.path().join("Notes")).unwrap();
+        std::fs::create_dir_all(fixture.root.path().join("Scratch")).unwrap();
+        std::fs::create_dir_all(fixture.root.path().join(".obsidian")).unwrap();
+        let image = b"\x89PNG\r\n\x1a\nnot really an image".to_vec();
+        std::fs::write(fixture.root.path().join("Notes/pic.png"), &image).unwrap();
+        std::fs::write(fixture.root.path().join(".obsidian/workspace.json"), "{}").unwrap();
+        std::fs::write(fixture.root.path().join(".gitignore"), "Scratch/\n").unwrap();
+        std::fs::write(fixture.root.path().join("Scratch/Draft.md"), "# Draft\n").unwrap();
+
+        for (path, bytes, expected) in [
+            ("Notes/pic.png", image.clone(), "image attachments"),
+            (".obsidian/workspace.json", b"{}".to_vec(), "excluded"),
+            ("Scratch/Draft.md", b"# Draft\n".to_vec(), ".gitignore"),
+        ] {
+            let revision = crate::store::whole_file_revision_bytes(&bytes);
+            let error = fixture
+                .service
+                .delete_vault_file(&fixture.auth, delete_request(path, Some(&revision)))
+                .await
+                .expect_err("not deletable");
+            assert!(
+                matches!(&error, ServiceError::Write(WriteError::InvalidUpdate { reason }) if reason.contains(expected)),
+                "{path}: {error:?}"
+            );
+            assert!(fixture.root.path().join(path).exists(), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_opaque_file_is_deleted_under_an_extension_rule() {
+        let fixture = fixture(AccessPolicy {
+            read: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            delete: vec![AccessRule::allow(AccessMatcher {
+                path_prefix: Some(".obsidian/plugins/sample/".to_string()),
+                extensions: vec!["js".to_string()],
+                ..Default::default()
+            })],
+            ..AccessPolicy::default()
+        })
+        .await;
+        let plugin = fixture.root.path().join(".obsidian/plugins/sample");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("main.js"), "module.exports = {};\n").unwrap();
+        std::fs::write(plugin.join("styles.css"), "body {}\n").unwrap();
+
+        let main = crate::store::whole_file_revision_bytes(b"module.exports = {};\n");
+        let response = fixture
+            .service
+            .delete_vault_file(
+                &fixture.auth,
+                delete_request(".obsidian/plugins/sample/main.js", Some(&main)),
+            )
+            .await
+            .expect("the js file is covered by the rule");
+        assert_eq!(response.local_projection, "applied");
+        assert!(!plugin.join("main.js").exists());
+
+        let styles = crate::store::whole_file_revision_bytes(b"body {}\n");
+        let error = fixture
+            .service
+            .delete_vault_file(
+                &fixture.auth,
+                delete_request(".obsidian/plugins/sample/styles.css", Some(&styles)),
+            )
+            .await
+            .expect_err("the extension condition narrows the rule");
+        assert!(is_delete_denied(&error), "{error:?}");
+        assert!(plugin.join("styles.css").exists());
+    }
+
+    #[tokio::test]
+    async fn a_batch_deletes_files_and_the_folder_they_emptied_in_one_commit() {
+        let fixture = fixture(delete_policy()).await;
+        add_file(&fixture, "Areas/Done/A.md", "# A\n").await;
+        add_file(&fixture, "Areas/Done/B.md", "# B\n").await;
+        add_file(&fixture, "Notes/Keep.md", "Links [[Areas/Done/A]].\n").await;
+        let a = revision_of(&fixture, "Areas/Done/A.md").await;
+        let b = revision_of(&fixture, "Areas/Done/B.md").await;
+        let items = || {
+            vec![
+                // Sent first, applied last: folder deletes wait for the files.
+                batch_item(serde_json::json!({"op": "delete_folder", "path": "Areas/Done"})),
+                batch_item(serde_json::json!({
+                    "op": "delete_file",
+                    "id": "Areas/Done/A.md",
+                    "expected_revision": a,
+                })),
+                batch_item(serde_json::json!({
+                    "op": "delete_file",
+                    "id": "Areas/Done/B.md",
+                    "expected_revision": b,
+                })),
+            ]
+        };
+
+        let dry_run = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                crate::batch_api::ApplyVaultChangesRequest {
+                    dry_run: true,
+                    items: items(),
+                },
+            )
+            .await
+            .expect("dry run");
+        assert_eq!(dry_run.status, "validated");
+        assert_eq!(
+            dry_run.summary.deleted_files,
+            vec!["Areas/Done/A.md".to_string(), "Areas/Done/B.md".to_string()]
+        );
+        assert!(fixture.root.path().join("Areas/Done/A.md").exists());
+        assert!(fixture.root.path().join("Areas/Done/B.md").exists());
+
+        let applied = fixture
+            .service
+            .apply_vault_changes(&fixture.auth, batch_request(items()))
+            .await
+            .expect("batch");
+        assert_eq!(applied.status, "applied");
+        assert_eq!(applied.items_applied, 3);
+        assert_eq!(applied.summary.deleted_files.len(), 2);
+        assert_eq!(applied.commit_trailers[1].value, applied.batch_id);
+        assert!(!fixture.root.path().join("Areas/Done").exists());
+        assert!(fixture.root.path().join("Areas").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Notes/Keep.md")).unwrap(),
+            "Links [[Areas/Done/A]].\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_delete_needs_a_revision_and_a_file_no_other_item_touches() {
+        let fixture = fixture(delete_policy()).await;
+        add_file(&fixture, "Notes/Old.md", "# Old\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+        let revision = revision_of(&fixture, "Notes/Old.md").await;
+
+        let missing = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                batch_request(vec![batch_item(
+                    serde_json::json!({"op": "delete_file", "id": "Notes/Old.md"}),
+                )]),
+            )
+            .await
+            .expect_err("a batch delete needs the revision");
+        assert!(
+            matches!(
+                missing,
+                ServiceError::Write(WriteError::PreconditionRequired)
+            ),
+            "{missing:?}"
+        );
+
+        for other in [
+            serde_json::json!({"op": "move_file", "id": "Notes/Old.md", "to_folder": "Areas"}),
+            serde_json::json!({"op": "rename_file", "id": "Notes/Old.md", "name": "New"}),
+            serde_json::json!({
+                "op": "update_tags",
+                "id": "Notes/Old.md",
+                "add": ["space/work"],
+                "expected_revision": revision,
+            }),
+            serde_json::json!({
+                "op": "delete_file",
+                "id": "Notes/Old.md",
+                "expected_revision": revision,
+            }),
+        ] {
+            let error = fixture
+                .service
+                .apply_vault_changes(
+                    &fixture.auth,
+                    batch_request(vec![
+                        batch_item(other.clone()),
+                        batch_item(serde_json::json!({
+                            "op": "delete_file",
+                            "id": "Notes/Old.md",
+                            "expected_revision": revision,
+                        })),
+                    ]),
+                )
+                .await
+                .expect_err("one file, two items");
+            let detail = format!("{error:?}");
+            assert!(detail.contains("another item"), "{other}: {detail}");
+            assert_eq!(
+                std::fs::read_to_string(fixture.root.path().join("Notes/Old.md")).unwrap(),
+                "# Old\n",
+                "{other}"
+            );
+            assert!(!fixture.root.path().join("Areas/Old.md").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_mixing_allowed_and_refused_deletes_applies_nothing() {
+        let fixture = fixture(AccessPolicy {
+            delete: vec![
+                AccessRule::deny(AccessMatcher {
+                    path_prefix: Some("Notes/Locked".to_string()),
+                    ..Default::default()
+                }),
+                AccessRule::allow(AccessMatcher::allow_all()),
+            ],
+            ..move_and_edit_policy_with_tags()
+        })
+        .await;
+        add_file(&fixture, "Notes/Free.md", "# Free\n").await;
+        add_file(&fixture, "Notes/Locked/Kept.md", "# Kept\n").await;
+        add_file(&fixture, "Notes/Mover.md", "# Mover\n").await;
+        std::fs::create_dir_all(fixture.root.path().join("Areas")).unwrap();
+        let free = revision_of(&fixture, "Notes/Free.md").await;
+        let kept = revision_of(&fixture, "Notes/Locked/Kept.md").await;
+
+        let error = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                batch_request(vec![
+                    batch_item(serde_json::json!({
+                        "op": "delete_file",
+                        "id": "Notes/Free.md",
+                        "expected_revision": free,
+                    })),
+                    batch_item(serde_json::json!({
+                        "op": "delete_file",
+                        "id": "Notes/Locked/Kept.md",
+                        "expected_revision": kept,
+                    })),
+                    batch_item(serde_json::json!({
+                        "op": "move_file",
+                        "id": "Notes/Mover.md",
+                        "to_folder": "Areas",
+                    })),
+                ]),
+            )
+            .await
+            .expect_err("the refused delete refuses the batch");
+        let detail = format!("{error:?}");
+        assert!(detail.contains("delete denied"), "{detail}");
+        assert!(detail.contains("Notes/Locked/Kept.md"), "{detail}");
+        for path in ["Notes/Free.md", "Notes/Locked/Kept.md", "Notes/Mover.md"] {
+            assert!(fixture.root.path().join(path).exists(), "{path}");
+        }
+        assert!(!fixture.root.path().join("Areas/Mover.md").exists());
+    }
+
+    #[tokio::test]
+    async fn a_delete_refuses_bytes_that_changed_after_planning() {
+        let fixture = fixture(delete_policy()).await;
+        add_file(&fixture, "Notes/Old.md", "# Old\n").await;
+        add_file(&fixture, "Notes/Other.md", "# Other\n").await;
+        let old = revision_of(&fixture, "Notes/Old.md").await;
+        let other = revision_of(&fixture, "Notes/Other.md").await;
+        let now = Utc::now();
+        let mut deletes = Vec::new();
+        for (path, revision) in [("Notes/Other.md", &other), ("Notes/Old.md", &old)] {
+            deletes.push(
+                fixture
+                    .service
+                    .plan_vault_file_delete(
+                        &fixture.auth,
+                        &fixture.source,
+                        path,
+                        Some(revision),
+                        now,
+                    )
+                    .await
+                    .expect("plan"),
+            );
+        }
+        // Another writer changes one file between validation and removal.
+        std::fs::write(fixture.root.path().join("Notes/Old.md"), "# Newer\n").unwrap();
+
+        let error = fixture
+            .service
+            .apply_relocation(
+                crate::relocation::RelocationPlan {
+                    deletes,
+                    ..Default::default()
+                },
+                false,
+                &[],
+                fixture.service.write_deadline(),
+            )
+            .await
+            .err()
+            .expect("the changed bytes are not removed");
+        assert!(
+            matches!(error, ServiceError::Write(WriteError::RevisionMismatch)),
+            "{error:?}"
+        );
+        // The batch is rolled back: the delete that did apply is undone too.
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Notes/Old.md")).unwrap(),
+            "# Newer\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Notes/Other.md")).unwrap(),
+            "# Other\n"
+        );
+    }
+
+    #[test]
+    fn a_change_whose_hint_is_over_the_message_limit_is_refused() {
+        let long = "x".repeat(200);
+        let deletes = (0..6000)
+            .map(|index| crate::relocation::PlannedDelete {
+                path: format!("Bulk/{long}/{index}.md"),
+                expected_revision: "sha256:0".to_string(),
+                opaque: false,
+            })
+            .collect::<Vec<_>>();
+        let plan = crate::relocation::RelocationPlan {
+            deletes,
+            ..Default::default()
+        };
+        let error = super::one_message_hint(&plan, true, &[]).expect_err("over the limit");
+        let message = format!("{error:?}");
+        assert!(message.contains("headless message limit"), "{message}");
+
+        let small = crate::relocation::RelocationPlan {
+            deletes: plan.deletes[..10].to_vec(),
+            ..Default::default()
+        };
+        let hint = super::one_message_hint(&small, true, &[]).expect("fits");
+        assert_eq!(hint.paths.len(), 10);
+    }
+
+    /// A headless child that answers `read-queue` with `queue` and appends every
+    /// `queue-local-changes` request line to `captured`.
+    async fn queue_scripted_client(
+        directory: &std::path::Path,
+        queue: serde_json::Value,
+        captured: &std::path::Path,
+    ) -> crate::headless::HeadlessClient {
+        let queue = serde_json::to_string(&queue).unwrap();
+        let script = format!(
+            r#"while read -r request; do
+  id=$(printf '%s' "$request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$request" in
+    *'"command":"read-queue"'*)
+      printf '{{"type":"response","id":%s,"ok":true,"result":%s}}\n' "$id" '{queue}' ;;
+    *'"command":"queue-local-changes"'*)
+      printf '%s\n' "$request" >> '{captured}'
+      printf '{{"type":"response","id":%s,"ok":true,"result":{{"status":"queued_local"}}}}\n' "$id" ;;
+    *) exit 3 ;;
+  esac
+done"#,
+            captured = captured.display()
+        );
+        crate::headless::test_support::spawn_scripted_client(directory, true, &script, 5).await
+    }
+
+    fn captured_hints(captured: &std::path::Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(captured)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("captured request is JSON"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_delete_waits_for_the_capture_of_an_uncaptured_write() {
+        let fixture = fixture(delete_policy()).await;
+        let child = tempdir().unwrap();
+        let captured = child.path().join("captured");
+        let headless = queue_scripted_client(
+            child.path(),
+            serde_json::json!({
+                "status": "queued_local",
+                "changed_paths": ["Notes/Fresh.md"],
+                "pending_commit": null
+            }),
+            &captured,
+        )
+        .await;
+        let service = VaultBridgeService::new_with_filesystem(
+            fixture.store.clone(),
+            fixture.source.clone(),
+            Some(headless),
+        );
+        add_file(&fixture, "Notes/Fresh.md", "# Fresh\n").await;
+        add_file(&fixture, "Notes/Settled.md", "# Settled\n").await;
+
+        let fresh = revision_of(&fixture, "Notes/Fresh.md").await;
+        let error = service
+            .delete_vault_file(
+                &fixture.auth,
+                delete_request("Notes/Fresh.md", Some(&fresh)),
+            )
+            .await
+            .expect_err("the write is not in history yet");
+        assert!(
+            matches!(
+                error,
+                ServiceError::Write(WriteError::DeleteRefused {
+                    work: UnsettledLocalWork::UncapturedChange,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        let metadata = crate::error_metadata::service_error_metadata(&error, None);
+        assert_eq!(metadata.http_status(), Some(409));
+        assert_eq!(metadata.retry_after_seconds(), Some(2));
+        assert!(fixture.root.path().join("Notes/Fresh.md").exists());
+        assert!(captured_hints(&captured).is_empty());
+
+        // A captured file deletes normally, with one hint for the path.
+        let settled = revision_of(&fixture, "Notes/Settled.md").await;
+        service
+            .delete_vault_file(
+                &fixture.auth,
+                delete_request("Notes/Settled.md", Some(&settled)),
+            )
+            .await
+            .expect("settled history");
+        assert!(!fixture.root.path().join("Notes/Settled.md").exists());
+        let hints = captured_hints(&captured);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0]["paths"], serde_json::json!(["Notes/Settled.md"]));
+    }
+
+    #[tokio::test]
+    async fn a_delete_is_refused_while_the_device_awaits_review_or_recovery() {
+        for (status, cached_error, work) in [
+            ("conflicted", None, UnsettledLocalWork::ConflictReview),
+            (
+                "blocked_recovery",
+                None,
+                UnsettledLocalWork::RecoveryRequired,
+            ),
+            (
+                "idle",
+                Some("catchup_local_changes"),
+                UnsettledLocalWork::RecoveryRequired,
+            ),
+        ] {
+            let fixture = fixture(delete_policy()).await;
+            let child = tempdir().unwrap();
+            let captured = child.path().join("captured");
+            let headless = queue_scripted_client(
+                child.path(),
+                serde_json::json!({"status": status, "changed_paths": []}),
+                &captured,
+            )
+            .await;
+            if let Some(code) = cached_error {
+                crate::headless::test_support::set_cached_error(&headless, code);
+            }
+            let service = VaultBridgeService::new_with_filesystem(
+                fixture.store.clone(),
+                fixture.source.clone(),
+                Some(headless),
+            );
+            add_file(&fixture, "Notes/Unrelated.md", "# Unrelated\n").await;
+            let revision = revision_of(&fixture, "Notes/Unrelated.md").await;
+
+            let error = service
+                .delete_vault_file(
+                    &fixture.auth,
+                    delete_request("Notes/Unrelated.md", Some(&revision)),
+                )
+                .await
+                .expect_err("unsettled device work refuses every delete");
+            assert!(
+                matches!(&error, ServiceError::Write(WriteError::DeleteRefused { work: refused, .. }) if *refused == work),
+                "{status}: {error:?}"
+            );
+            let metadata = crate::error_metadata::service_error_metadata(&error, None);
+            assert_eq!(metadata.http_status(), Some(409), "{status}");
+            assert_eq!(metadata.retry_after_seconds(), None, "{status}");
+            assert!(fixture.root.path().join("Notes/Unrelated.md").exists());
+            assert!(captured_hints(&captured).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_thousands_of_mixed_items_is_one_hint_and_one_commit() {
+        const DELETES: usize = 1000;
+        const MOVES: usize = 1000;
+        const RENAMES: usize = 500;
+        const TAGS: usize = 400;
+        const WRITES: usize = 50;
+        let fixture = fixture(delete_policy()).await;
+        fixture
+            .store
+            .set_writes_settings(crate::config::WritesConfig {
+                max_batch_items: 5000,
+                ..Default::default()
+            })
+            .await;
+        let child = tempdir().unwrap();
+        let captured = child.path().join("captured");
+        let headless = queue_scripted_client(
+            child.path(),
+            serde_json::json!({"status": "idle", "changed_paths": []}),
+            &captured,
+        )
+        .await;
+        let service = VaultBridgeService::new_with_filesystem(
+            fixture.store.clone(),
+            fixture.source.clone(),
+            Some(headless),
+        );
+        std::fs::create_dir_all(fixture.root.path().join("Bulk/Files")).unwrap();
+
+        let mut items = Vec::new();
+        for index in 0..DELETES {
+            let path = format!("Bulk/Old/d{index:04}.md");
+            let content = format!("# Old {index}\n");
+            add_file(&fixture, &path, &content).await;
+            items.push(batch_item(serde_json::json!({
+                "op": "delete_file",
+                "id": path,
+                "expected_revision": crate::store::whole_file_revision(&content),
+            })));
+        }
+        for index in 0..MOVES {
+            let path = format!("Bulk/Move/m{index:04}.md");
+            add_file(&fixture, &path, &format!("# Move {index}\n")).await;
+            items.push(batch_item(
+                serde_json::json!({"op": "move_file", "id": path, "to_folder": "Bulk/Moved"}),
+            ));
+        }
+        for index in 0..RENAMES {
+            let path = format!("Bulk/Rename/r{index:04}.md");
+            add_file(&fixture, &path, &format!("# Rename {index}\n")).await;
+            items.push(batch_item(serde_json::json!({
+                "op": "rename_file",
+                "id": path,
+                "name": format!("renamed {index:04}"),
+            })));
+        }
+        for index in 0..TAGS {
+            let path = format!("Bulk/Tag/t{index:04}.md");
+            let content = format!("# Tag {index}\n");
+            add_file(&fixture, &path, &content).await;
+            items.push(batch_item(serde_json::json!({
+                "op": "update_tags",
+                "id": path,
+                "add": ["space/bulk"],
+                "expected_revision": crate::store::whole_file_revision(&content),
+            })));
+        }
+        for index in 0..WRITES {
+            items.push(batch_item(serde_json::json!({
+                "op": "write_file",
+                "path": format!("Bulk/Files/f{index:04}.json"),
+                "content": format!("{{\"index\":{index}}}\n"),
+            })));
+        }
+        items.push(batch_item(
+            serde_json::json!({"op": "create_folder", "path": "Bulk/Moved"}),
+        ));
+        items.push(batch_item(
+            serde_json::json!({"op": "delete_folder", "path": "Bulk/Old"}),
+        ));
+        let total = items.len();
+        assert!(total > 2900, "{total}");
+
+        let started = std::time::Instant::now();
+        let response = service
+            .apply_vault_changes(&fixture.auth, batch_request(items))
+            .await
+            .expect("one batch");
+        eprintln!("{total}-item batch applied in {:?}", started.elapsed());
+
+        assert_eq!(response.status, "applied");
+        assert_eq!(response.items_applied, total);
+        assert_eq!(response.summary.deleted_files.len(), DELETES);
+        assert_eq!(response.summary.written_files.len(), WRITES);
+        assert_eq!(response.summary.added_tags.get("space/bulk"), Some(&TAGS));
+        assert_eq!(
+            response.summary.destination_folders.get("Bulk/Moved"),
+            Some(&MOVES)
+        );
+
+        // One queue entry for the whole batch, so one commit carries it.
+        let hints = captured_hints(&captured);
+        assert_eq!(hints.len(), 1, "one local-change hint for the whole batch");
+        let hint = &hints[0];
+        assert_eq!(hint["command"], "queue-local-changes");
+        let paths = hint["paths"].as_array().unwrap();
+        assert_eq!(
+            paths.len(),
+            DELETES + 2 * MOVES + 2 * RENAMES + TAGS + WRITES
+        );
+        assert!(paths.contains(&serde_json::json!("Bulk/Old/d0999.md")));
+        assert_eq!(
+            hint["rename_pairs"].as_array().unwrap().len(),
+            MOVES + RENAMES
+        );
+        assert_eq!(
+            hint["commit_trailers"],
+            serde_json::json!([
+                {"key": "Obts-Origin", "value": "bridge batch"},
+                {"key": "Obts-Batch", "value": response.batch_id},
+            ])
+        );
+
+        assert!(!fixture.root.path().join("Bulk/Old").exists());
+        assert!(!fixture.root.path().join("Bulk/Move/m0000.md").exists());
+        assert!(fixture.root.path().join("Bulk/Moved/m0999.md").exists());
+        assert!(
+            fixture
+                .root
+                .path()
+                .join("Bulk/Rename/renamed 0499.md")
+                .exists()
+        );
+        assert!(
+            std::fs::read_to_string(fixture.root.path().join("Bulk/Tag/t0399.md"))
+                .unwrap()
+                .contains("space/bulk")
+        );
+        assert!(fixture.root.path().join("Bulk/Files/f0049.json").exists());
+    }
+
+    // Every write right on its own: granted, absent, and refused by a deny rule,
+    // alone and inside a batch that mixes an allowed and a refused item.
+
+    #[derive(Clone, Copy, Debug)]
+    enum WriteRight {
+        Create,
+        Edit,
+        Move,
+        Rename,
+        Delete,
+        Tag,
+        FolderCreate,
+        FolderRename,
+        FolderMove,
+        FolderDelete,
+    }
+
+    const WRITE_RIGHTS: [WriteRight; 10] = [
+        WriteRight::Create,
+        WriteRight::Edit,
+        WriteRight::Move,
+        WriteRight::Rename,
+        WriteRight::Delete,
+        WriteRight::Tag,
+        WriteRight::FolderCreate,
+        WriteRight::FolderRename,
+        WriteRight::FolderMove,
+        WriteRight::FolderDelete,
+    ];
+
+    /// The deny rule of a case refuses everything under `Notes` (files) or
+    /// `Archive` (folders); `Open` is the target a deny case still allows.
+    const DENIED_FILE: &str = "Notes/Note.md";
+    const ALLOWED_FILE: &str = "Open/Free.md";
+    const DENIED_FOLDER: &str = "Archive/Old";
+    const ALLOWED_FOLDER: &str = "Open/Sub";
+
+    impl WriteRight {
+        fn operation(self) -> &'static str {
+            match self {
+                Self::Create => "create",
+                Self::Edit => "edit",
+                Self::Move => "move",
+                Self::Rename => "rename",
+                Self::Delete => "delete",
+                Self::Tag => "tag",
+                Self::FolderCreate => "folders:create",
+                Self::FolderRename => "folders:rename",
+                Self::FolderMove => "folders:move",
+                Self::FolderDelete => "folders:delete",
+            }
+        }
+
+        fn denied_prefix(self) -> &'static str {
+            match self {
+                Self::FolderCreate | Self::FolderRename | Self::FolderMove | Self::FolderDelete => {
+                    "Archive"
+                }
+                _ => "Notes",
+            }
+        }
+
+        fn grant(self) -> AccessRule {
+            match self {
+                Self::Tag => AccessRule::allow(AccessMatcher {
+                    tag_patterns: vec!["**".to_string()],
+                    ..Default::default()
+                }),
+                _ => AccessRule::allow(AccessMatcher::allow_all()),
+            }
+        }
+
+        fn rules(self, policy: &mut AccessPolicy) -> &mut Vec<AccessRule> {
+            match self {
+                Self::Create => &mut policy.create,
+                Self::Edit => &mut policy.edit,
+                Self::Move => &mut policy.r#move,
+                Self::Rename => &mut policy.rename,
+                Self::Delete => &mut policy.delete,
+                Self::Tag => &mut policy.tag,
+                Self::FolderCreate => &mut policy.folders.create,
+                Self::FolderRename => &mut policy.folders.rename,
+                Self::FolderMove => &mut policy.folders.r#move,
+                Self::FolderDelete => &mut policy.folders.delete,
+            }
+        }
+
+        /// Every right granted, and this one replaced by `rules`, so a refusal
+        /// cannot come from any other right.
+        fn policy(self, rules: Vec<AccessRule>) -> AccessPolicy {
+            let mut policy = AccessPolicy::admin();
+            *self.rules(&mut policy) = rules;
+            policy
+        }
+
+        fn deny_rules(self) -> Vec<AccessRule> {
+            vec![
+                AccessRule::deny(AccessMatcher {
+                    path_prefix: Some(self.denied_prefix().to_string()),
+                    ..Default::default()
+                }),
+                self.grant(),
+            ]
+        }
+    }
+
+    /// Notes and folders every case starts from.
+    async fn rights_fixture(policy: AccessPolicy) -> Fixture {
+        let fixture = fixture(policy).await;
+        add_file(&fixture, DENIED_FILE, "# Note\n").await;
+        add_file(&fixture, ALLOWED_FILE, "# Free\n").await;
+        for folder in ["Areas", DENIED_FOLDER, ALLOWED_FOLDER] {
+            std::fs::create_dir_all(fixture.root.path().join(folder)).unwrap();
+        }
+        for opaque in ["Notes/data.json", "Open/data.json"] {
+            std::fs::write(fixture.root.path().join(opaque), "{}\n").unwrap();
+        }
+        fixture
+    }
+
+    /// Every file and folder under the vault root with its bytes, to show that a
+    /// refused batch changed nothing.
+    fn vault_snapshot(root: &std::path::Path) -> BTreeMap<String, Option<Vec<u8>>> {
+        fn walk(
+            root: &std::path::Path,
+            dir: &std::path::Path,
+            out: &mut BTreeMap<String, Option<Vec<u8>>>,
+        ) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string();
+                if path.is_dir() {
+                    out.insert(relative, None);
+                    walk(root, &path, out);
+                } else {
+                    out.insert(relative, Some(std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    /// Runs the single-item operation of `right` on its denied target, the one a
+    /// deny case refuses.
+    async fn exercise(fixture: &Fixture, right: WriteRight) -> Result<(), ServiceError> {
+        let service = &fixture.service;
+        let auth = &fixture.auth;
+        let revision = revision_of(fixture, DENIED_FILE).await;
+        match right {
+            WriteRight::Create => service
+                .create_vault_file(
+                    auth,
+                    serde_json::from_value(serde_json::json!({
+                        "title": "New",
+                        "content": "# New\n",
+                        "path": "Notes/New.md",
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .map(drop),
+            WriteRight::Edit => service
+                .edit_vault_file(
+                    auth,
+                    &crate::model::NoteId::new(DENIED_FILE.to_string()),
+                    serde_json::from_value(serde_json::json!({
+                        "content": "# Edited\n",
+                        "expected_revision": revision,
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .map(drop),
+            WriteRight::Move => service
+                .move_vault_file(
+                    auth,
+                    MoveVaultFileRequest {
+                        id: DENIED_FILE.to_string(),
+                        to_folder: "Areas".to_string(),
+                        expected_revision: None,
+                    },
+                )
+                .await
+                .map(drop),
+            WriteRight::Rename => service
+                .rename_vault_file(
+                    auth,
+                    RenameVaultFileRequest {
+                        id: DENIED_FILE.to_string(),
+                        name: "Renamed".to_string(),
+                        expected_revision: None,
+                    },
+                )
+                .await
+                .map(drop),
+            WriteRight::Delete => service
+                .delete_vault_file(auth, delete_request(DENIED_FILE, Some(&revision)))
+                .await
+                .map(drop),
+            WriteRight::Tag => service
+                .update_vault_file_tags(
+                    auth,
+                    tag_request(DENIED_FILE, &["space/work"], &[], Some(&revision)),
+                )
+                .await
+                .map(drop),
+            WriteRight::FolderCreate => service
+                .create_vault_folder(
+                    auth,
+                    CreateVaultFolderRequest {
+                        path: "Archive/Made".to_string(),
+                    },
+                )
+                .await
+                .map(drop),
+            WriteRight::FolderRename => service
+                .rename_vault_folder(
+                    auth,
+                    RenameVaultFolderRequest {
+                        path: DENIED_FOLDER.to_string(),
+                        name: "Renamed".to_string(),
+                    },
+                )
+                .await
+                .map(drop),
+            WriteRight::FolderMove => service
+                .move_vault_folder(
+                    auth,
+                    MoveVaultFolderRequest {
+                        path: DENIED_FOLDER.to_string(),
+                        parent: "Areas".to_string(),
+                    },
+                )
+                .await
+                .map(drop),
+            WriteRight::FolderDelete => service
+                .delete_vault_folder(auth, DENIED_FOLDER)
+                .await
+                .map(drop),
+        }
+    }
+
+    /// The batch item of `right` on `target`, `true` for the allowed target.
+    async fn right_batch_item(
+        fixture: &Fixture,
+        right: WriteRight,
+        allowed: bool,
+    ) -> crate::batch_api::VaultChangeItem {
+        let (file, folder, dir) = if allowed {
+            (ALLOWED_FILE, ALLOWED_FOLDER, "Open")
+        } else {
+            (DENIED_FILE, DENIED_FOLDER, right.denied_prefix())
+        };
+        let revision = revision_of(fixture, file).await;
+        let json_revision = crate::store::whole_file_revision_bytes(b"{}\n");
+        batch_item(match right {
+            WriteRight::Create => serde_json::json!({
+                "op": "write_file",
+                "path": format!("{dir}/new.json"),
+                "content": "{}\n",
+            }),
+            WriteRight::Edit => serde_json::json!({
+                "op": "write_file",
+                "path": format!("{dir}/data.json"),
+                "content": "{\"v\":2}\n",
+                "expected_revision": json_revision,
+            }),
+            WriteRight::Move => {
+                serde_json::json!({"op": "move_file", "id": file, "to_folder": "Areas"})
+            }
+            WriteRight::Rename => {
+                serde_json::json!({"op": "rename_file", "id": file, "name": "Renamed"})
+            }
+            WriteRight::Delete => serde_json::json!({
+                "op": "delete_file",
+                "id": file,
+                "expected_revision": revision,
+            }),
+            WriteRight::Tag => serde_json::json!({
+                "op": "update_tags",
+                "id": file,
+                "add": ["space/work"],
+                "expected_revision": revision,
+            }),
+            WriteRight::FolderCreate => {
+                serde_json::json!({"op": "create_folder", "path": format!("{dir}/Made")})
+            }
+            WriteRight::FolderRename => {
+                serde_json::json!({"op": "rename_folder", "path": folder, "name": "Renamed"})
+            }
+            WriteRight::FolderMove => {
+                serde_json::json!({"op": "move_folder", "path": folder, "parent": "Areas"})
+            }
+            WriteRight::FolderDelete => {
+                serde_json::json!({"op": "delete_folder", "path": folder})
+            }
+        })
+    }
+
+    fn denied_by(error: &ServiceError, right: WriteRight) -> bool {
+        matches!(
+            error,
+            ServiceError::Write(WriteError::PolicyDenied { operation, .. })
+                if *operation == right.operation()
+        )
+    }
+
+    #[tokio::test]
+    async fn every_write_right_is_granted_absent_or_denied_on_its_own() {
+        for right in WRITE_RIGHTS {
+            // Granted: the operation succeeds.
+            let granted = rights_fixture(right.policy(vec![right.grant()])).await;
+            exercise(&granted, right)
+                .await
+                .unwrap_or_else(|error| panic!("{right:?} granted: {error:?}"));
+
+            // Absent: every other right is granted and none of them stands in.
+            let absent = rights_fixture(right.policy(Vec::new())).await;
+            let before = vault_snapshot(absent.root.path());
+            let error = exercise(&absent, right)
+                .await
+                .expect_err("an absent rule list denies");
+            assert!(denied_by(&error, right), "{right:?} absent: {error:?}");
+            assert_eq!(vault_snapshot(absent.root.path()), before, "{right:?}");
+
+            // Denied: the deny rule wins over the allow rule.
+            let denied = rights_fixture(right.policy(right.deny_rules())).await;
+            let before = vault_snapshot(denied.root.path());
+            let error = exercise(&denied, right)
+                .await
+                .expect_err("the deny rule refuses");
+            assert!(denied_by(&error, right), "{right:?} denied: {error:?}");
+            assert_eq!(vault_snapshot(denied.root.path()), before, "{right:?}");
+
+            // A batch with one allowed and one refused item applies neither.
+            let items = vec![
+                right_batch_item(&denied, right, true).await,
+                right_batch_item(&denied, right, false).await,
+            ];
+            let error = denied
+                .service
+                .apply_vault_changes(&denied.auth, batch_request(items))
+                .await
+                .expect_err("the refused item refuses the batch");
+            let ServiceError::Write(WriteError::BatchItemsFailed { failures, .. }) = &error else {
+                panic!("{right:?} batch: {error:?}");
+            };
+            assert_eq!(failures.len(), 1, "{right:?} batch: {failures:?}");
+            assert_eq!(failures[0].index, 1, "{right:?} batch: {failures:?}");
+            assert!(
+                failures[0]
+                    .reason
+                    .contains(&format!("{} denied", right.operation())),
+                "{right:?} batch: {failures:?}"
+            );
+            assert_eq!(vault_snapshot(denied.root.path()), before, "{right:?}");
+        }
     }
 }
 
