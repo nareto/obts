@@ -6816,12 +6816,10 @@ done"#,
         let total = items.len();
         assert!(total > 2900, "{total}");
 
-        let started = std::time::Instant::now();
         let response = service
             .apply_vault_changes(&fixture.auth, batch_request(items))
             .await
             .expect("one batch");
-        eprintln!("{total}-item batch applied in {:?}", started.elapsed());
 
         assert_eq!(response.status, "applied");
         assert_eq!(response.items_applied, total);
