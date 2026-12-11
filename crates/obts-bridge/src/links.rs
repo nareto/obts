@@ -185,6 +185,59 @@ impl VaultLinkIndex {
     }
 }
 
+/// The part of a wikilink's inner text that names a file: the display alias
+/// (`|alias`, or `\|alias` inside a table) and the heading or block reference
+/// (`#Heading`, `#^block`) are dropped, as Obsidian does before resolving.
+pub fn wikilink_path(inner: &str) -> &str {
+    let left = match inner.find('|') {
+        Some(pipe) => inner[..pipe].strip_suffix('\\').unwrap_or(&inner[..pipe]),
+        None => inner,
+    };
+    let path = match left.find('#') {
+        Some(hash) => &left[..hash],
+        None => left,
+    };
+    path.trim()
+}
+
+/// Case-folded file name of a vault path. A wikilink can only resolve to a note
+/// whose `basename_key` equals the link's [`wikilink_basename_key`] or that key
+/// plus `.md`, so this key selects every note a resolution needs to see.
+pub fn basename_key(path: &str) -> String {
+    fold_path_case(base_name(path))
+}
+
+/// `basename_key` of the path [`VaultLinkIndex::resolve`] looks up for a
+/// wikilink written in `source_path`: the joined path for an explicit `./` or
+/// `../` link, the vault path otherwise.
+pub fn wikilink_basename_key(linkpath: &str, source_path: &str) -> String {
+    if linkpath.starts_with("./") || linkpath.starts_with("../") {
+        let source_directory = match dir_name(source_path) {
+            "." => "",
+            directory => directory,
+        };
+        basename_key(&normalize_join(source_directory, linkpath))
+    } else {
+        basename_key(linkpath.trim_start_matches('/'))
+    }
+}
+
+/// `basename_key`s of the notes a wikilink with `link_key` may resolve to.
+pub fn note_keys_for_wikilink_key(link_key: &str) -> [String; 2] {
+    [link_key.to_string(), format!("{link_key}.md")]
+}
+
+/// Wikilink keys that may resolve to the note at `path`: its file name with
+/// and without the `.md` Obsidian lets a link omit.
+pub fn wikilink_keys_for_note(path: &str) -> Vec<String> {
+    let key = basename_key(path);
+    let mut keys = vec![key.clone()];
+    if let Some(stem) = key.strip_suffix(".md") {
+        keys.push(stem.to_string());
+    }
+    keys
+}
+
 /// One link rewriting pass: `renamed` maps old paths to their new path, and
 /// both indices answer what a link text means before and after the batch.
 #[derive(Clone, Copy)]
@@ -1122,5 +1175,74 @@ mod tests {
     #[test]
     fn fold_path_case_folds_and_normalizes() {
         assert_eq!(fold_path_case("Notes/Inbox.MD"), "notes/inbox.md");
+    }
+
+    #[test]
+    fn wikilink_path_drops_alias_heading_and_block_reference() {
+        assert_eq!(wikilink_path("Target note"), "Target note");
+        assert_eq!(wikilink_path("Target note#Heading"), "Target note");
+        assert_eq!(wikilink_path("Target note#^block1"), "Target note");
+        assert_eq!(wikilink_path("Target note|Shown"), "Target note");
+        assert_eq!(wikilink_path("Target note\\|Shown"), "Target note");
+        assert_eq!(
+            wikilink_path(" Folder/Target note.md#Heading|Shown "),
+            "Folder/Target note.md"
+        );
+        assert_eq!(wikilink_path("#Heading in this note"), "");
+    }
+
+    #[test]
+    fn basename_keys_select_every_note_a_wikilink_can_resolve_to() {
+        let vault = [
+            "Areas/Target note.md",
+            "Archive/Old/Target note.md",
+            "Areas/Plan.md",
+            "Inbox/Daily.md",
+            "Inbox/Local.md",
+            "Local.md",
+            "Top.md",
+            "Areas/Sub/Leaf.md",
+            "Areas/Über.md",
+        ];
+        let source = "Inbox/Daily.md";
+        let whole = VaultLinkIndex::new(vault.iter().map(|path| path.to_string()));
+        let resolve_by_key = |link: &str| {
+            let keys = note_keys_for_wikilink_key(&wikilink_basename_key(link, source));
+            VaultLinkIndex::new(
+                vault
+                    .iter()
+                    .filter(|path| keys.contains(&basename_key(path)))
+                    .map(|path| path.to_string()),
+            )
+            .resolve(link, source, LinkStyle::Wiki)
+            .map(|resolved| resolved.path)
+        };
+        let expected = [
+            ("Target note", Some("Areas/Target note.md")),
+            ("target NOTE", Some("Areas/Target note.md")),
+            ("Old/Target note", Some("Archive/Old/Target note.md")),
+            ("Areas/Target note.md", Some("Areas/Target note.md")),
+            ("Local", Some("Local.md")),
+            ("./Local", Some("Inbox/Local.md")),
+            ("../Areas/Plan", Some("Areas/Plan.md")),
+            ("./Plan", None),
+            ("/Top", Some("Top.md")),
+            ("Sub/Leaf", Some("Areas/Sub/Leaf.md")),
+            ("über", Some("Areas/Über.md")),
+            ("Missing", None),
+        ];
+        for (link, target) in expected {
+            let full = whole
+                .resolve(link, source, LinkStyle::Wiki)
+                .map(|resolved| resolved.path);
+            assert_eq!(full.as_deref(), target, "{link}");
+            assert_eq!(resolve_by_key(link), full, "{link}");
+            if let Some(target) = target {
+                assert!(
+                    wikilink_keys_for_note(target).contains(&wikilink_basename_key(link, source)),
+                    "{link}"
+                );
+            }
+        }
     }
 }

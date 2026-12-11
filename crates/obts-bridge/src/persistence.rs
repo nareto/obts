@@ -2691,14 +2691,15 @@ async fn upsert_note_tx(
         INSERT INTO notes (
             id, path, title, content, search_text, search_vector, summary, frontmatter,
             embedding, couchdb_rev, created_at, updated_at, indexed_at,
-            embedding_failures, embedding_failed_at, heading_title
+            embedding_failures, embedding_failed_at, heading_title, basename_key
         )
-        VALUES ($1, $2, $3, '', '', to_tsvector('simple', $4), $5, $6, $7, $8, $9, $10, $11, 0, NULL, $12)
+        VALUES ($1, $2, $3, '', '', to_tsvector('simple', $4), $5, $6, $7, $8, $9, $10, $11, 0, NULL, $12, $13)
         ON CONFLICT (id)
         DO UPDATE SET
             path = EXCLUDED.path,
             title = EXCLUDED.title,
             heading_title = EXCLUDED.heading_title,
+            basename_key = EXCLUDED.basename_key,
             content = '',
             search_text = '',
             search_vector = EXCLUDED.search_vector,
@@ -2725,6 +2726,7 @@ async fn upsert_note_tx(
     .bind(note.updated_at)
     .bind(note.indexed_at)
     .bind(crate::markdown::first_h1_title(&note.content))
+    .bind(crate::links::basename_key(&note.id))
     .execute(&mut **tx)
     .await?;
 
@@ -2737,18 +2739,23 @@ async fn upsert_note_tx(
         let position = link.position.min(i32::MAX as usize) as i32;
         sqlx::query(
             r#"
-            INSERT INTO links (source_id, target_id, context_text, position)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO links (source_id, target_id, context_text, position, basename_key)
+            VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT (source_id, target_id)
             DO UPDATE SET
                 context_text = EXCLUDED.context_text,
-                position = EXCLUDED.position
+                position = EXCLUDED.position,
+                basename_key = EXCLUDED.basename_key
             "#,
         )
         .bind(&note.id)
         .bind(&link.target_id)
         .bind(&link.context_text)
         .bind(position)
+        .bind(crate::links::wikilink_basename_key(
+            &link.target_id,
+            &note.id,
+        ))
         .execute(&mut **tx)
         .await?;
     }

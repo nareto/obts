@@ -400,7 +400,18 @@ impl BaseQueryAccumulator {
                                 return;
                             }
                             "hasLink" => {
-                                q.push("EXISTS(SELECT 1 FROM links l JOIN bridge_scope s ON s.id=l.target_id JOIN notes target ON target.id=l.target_id WHERE l.source_id=n.id AND (l.target_id=").push_bind(value.trim().to_string()).push(" OR target.policy_title_ascii=").push_bind(value.trim().to_ascii_lowercase()).push("))");
+                                // Links resolve to notes only when read, so this
+                                // keeps every note with a link that may name the
+                                // value by path or by name; the candidate check
+                                // decides on the resolved links.
+                                let value = value.trim();
+                                let mut keys = crate::links::wikilink_keys_for_note(value);
+                                keys.extend(crate::links::wikilink_keys_for_note(&format!(
+                                    "{value}.md"
+                                )));
+                                q.push("EXISTS(SELECT 1 FROM links l WHERE l.source_id=n.id AND l.basename_key=ANY(")
+                                    .push_bind(keys)
+                                    .push("))");
                                 return;
                             }
                             _ => (),
@@ -1172,9 +1183,17 @@ fn eval_file_method(
         "hasLink" => {
             let needle = single_string_argument("file.hasLink", args, context)?;
             let needle = needle.trim();
+            // A candidate's links are the notes they resolved to, so an argument
+            // names a note as a vault path with or without the `.md` a wikilink
+            // omits, or as a file name.
+            let folded = crate::links::fold_path_case(needle);
+            let folded_markdown = crate::links::fold_path_case(&format!("{needle}.md"));
             Ok(EvalValue::Bool(context.candidate.links.iter().any(
                 |link| {
-                    link == needle || file_name_without_extension(link).eq_ignore_ascii_case(needle)
+                    let link_folded = crate::links::fold_path_case(link);
+                    link_folded == folded
+                        || link_folded == folded_markdown
+                        || file_name_without_extension(link).eq_ignore_ascii_case(needle)
                 },
             )))
         }

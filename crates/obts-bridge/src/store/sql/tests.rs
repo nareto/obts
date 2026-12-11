@@ -3805,3 +3805,341 @@ async fn postgres_created_files_receive_a_uid_that_reads_return() {
         .unwrap();
     assert!(base.uid.is_none(), "Bases files carry no uid");
 }
+
+async fn outgoing_link_ids(f: &Fixture, id: &str) -> Vec<String> {
+    let note = f
+        .service
+        .get_note(&admin(), &NoteId::new(id))
+        .await
+        .unwrap();
+    note.links
+        .iter()
+        .map(|link| link.as_str().to_string())
+        .collect()
+}
+
+async fn backlink_ids(f: &Fixture, id: &str) -> Vec<String> {
+    f.service
+        .backlinks(&admin(), &NoteId::new(id))
+        .await
+        .unwrap()
+        .backlinks
+        .into_iter()
+        .map(|entry| entry.id.as_str().to_string())
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_basename_wikilinks_feed_graph_counts_bases_and_hubs() {
+    let f = Fixture::with_default_body_budget().await;
+    for folder in ["Projects", "Inbox", "Archive/Old"] {
+        std::fs::create_dir_all(f.root.path().join(folder)).unwrap();
+    }
+    for (path, raw) in [
+        (
+            "Projects/Garden plan.md",
+            "# Garden plan\n\nSow from [[Seed list#Spring|the seed list]].\n\nThen check [[Tool shed#^inventory]] and [[Seed list]] again.\n",
+        ),
+        (
+            "Inbox/Seed list.md",
+            "# Seed list\n\nFor [[Garden plan]].\n",
+        ),
+        (
+            "Archive/Old/Seed list.md",
+            "# Seed list\n\nAn older list.\n",
+        ),
+        ("Tool shed.md", "# Tool shed\n\nRakes.\n"),
+        (
+            "Hub.md",
+            "---\ntype: moc\n---\n# Hub\n\n[[Seed list]] [[Tool shed|shed]] [[Garden plan#Goals]]\n",
+        ),
+    ] {
+        std::fs::write(f.root.path().join(path), raw).unwrap();
+    }
+    f.project().await;
+    let garden = NoteId::new("Projects/Garden plan.md");
+    let seeds = NoteId::new("Inbox/Seed list.md");
+    let shed = NoteId::new("Tool shed.md");
+    let hub = NoteId::new("Hub.md");
+
+    // A basename link resolves to the shortest path; heading, block and alias
+    // suffixes name the same note.
+    assert_eq!(
+        outgoing_link_ids(&f, garden.as_str()).await,
+        [seeds.as_str(), shed.as_str()]
+    );
+    let backlinks = f.service.backlinks(&admin(), &seeds).await.unwrap();
+    assert_eq!(
+        backlinks
+            .backlinks
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect::<Vec<_>>(),
+        vec![hub.clone(), garden.clone()]
+    );
+    let from_garden = backlinks
+        .backlinks
+        .iter()
+        .find(|entry| entry.id == garden)
+        .unwrap();
+    assert!(from_garden.context.contains("Sow from"), "{from_garden:?}");
+    assert!(
+        backlink_ids(&f, "Archive/Old/Seed list.md")
+            .await
+            .is_empty()
+    );
+
+    let graph = f
+        .service
+        .neighbors(&admin(), &garden, 1, NeighborDirection::Both)
+        .await
+        .unwrap();
+    let mut nodes = graph
+        .nodes
+        .iter()
+        .map(|node| node.id.clone())
+        .collect::<Vec<_>>();
+    nodes.sort();
+    assert_eq!(nodes, vec![hub.clone(), seeds.clone(), shed.clone()]);
+    assert_eq!(graph.edges.len(), 6, "{:?}", graph.edges);
+    assert!(graph.nodes.iter().any(|node| node.id == hub && node.is_hub));
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .any(|node| node.id == seeds && node.link_context.contains("Sow from"))
+    );
+
+    for (title, counts) in [
+        ("Garden plan", (2, 2)),
+        ("Hub", (3, 0)),
+        ("Tool shed", (0, 2)),
+    ] {
+        let listed = f
+            .service
+            .query_notes(
+                &admin(),
+                QueryNotesRequest {
+                    title_exact: Some(title.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let note = &listed.notes[0];
+        assert_eq!((note.link_count, note.backlink_count), counts, "{title}");
+    }
+
+    let base = |filter: &str| QueryBaseRequest {
+        base_query: format!(
+            "filters:\n  and:\n    - '{filter}'\nviews:\n  - type: table\n    order: [file.name, file.links]\n"
+        ),
+        ..Default::default()
+    };
+    for (filter, expected) in [
+        (
+            "file.hasLink(\"Seed list\")",
+            vec![hub.clone(), garden.clone()],
+        ),
+        (
+            "file.hasLink(\"Inbox/Seed list.md\")",
+            vec![hub.clone(), garden.clone()],
+        ),
+        (
+            "file.hasLink(\"Inbox/Seed list\")",
+            vec![hub.clone(), garden.clone()],
+        ),
+        (
+            "file.hasLink(\"inbox/SEED LIST.md\")",
+            vec![hub.clone(), garden.clone()],
+        ),
+        ("file.hasLink(\"Archive/Old/Seed list.md\")", vec![]),
+        ("file.hasLink(\"Notes/Seed list\")", vec![]),
+        (
+            "file.hasLink(\"tool shed\")",
+            vec![hub.clone(), garden.clone()],
+        ),
+    ] {
+        let response = f.service.query_base(&admin(), base(filter)).await.unwrap();
+        assert_eq!(
+            response
+                .rows
+                .iter()
+                .map(|row| row.note_id.clone())
+                .collect::<Vec<_>>(),
+            expected,
+            "{filter}"
+        );
+        if let Some(row) = response.rows.iter().find(|row| row.note_id == garden) {
+            assert_eq!(
+                row.cells["file.links"],
+                serde_json::json!([seeds.as_str(), shed.as_str()])
+            );
+        }
+    }
+
+    // The hub's fanout picks among its resolved links in link order.
+    let context_ids = |fanout: usize| {
+        let store = f.service.store.clone();
+        let service = &f.service;
+        let hub = hub.clone();
+        async move {
+            store.settings.write().await.hub_note_fanout = fanout;
+            let context = service
+                .assemble_context(
+                    &admin(),
+                    AssembleContextRequest {
+                        seeds: vec![hub],
+                        seed_query: None,
+                        max_depth: Some(1),
+                        max_tokens: Some(1000),
+                        include_graph_summary: None,
+                        format: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let mut ids = context
+                .notes
+                .iter()
+                .map(|note| note.id.clone())
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids
+        }
+    };
+    assert_eq!(
+        context_ids(10).await,
+        vec![hub.clone(), seeds.clone(), garden.clone(), shed.clone()]
+    );
+    assert_eq!(context_ids(1).await, vec![hub.clone(), seeds.clone()]);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_wikilinks_follow_targets_that_appear_move_and_disappear() {
+    let f = Fixture::new().await;
+    for folder in ["Journal", "Notes", "Ideas", "Archive"] {
+        std::fs::create_dir_all(f.root.path().join(folder)).unwrap();
+    }
+    let root = f.root.path().to_path_buf();
+    std::fs::write(
+        root.join("Journal/Day.md"),
+        "# Day\n\n[[Later idea]] and [[Moving target#Part]].\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("Notes/Moving target.md"), "# Moving target\n").unwrap();
+    f.project().await;
+    let day = "Journal/Day.md";
+    assert_eq!(outgoing_link_ids(&f, day).await, ["Notes/Moving target.md"]);
+
+    // The target is created after the linking note; the linking note is not
+    // projected again, and its link becomes an edge.
+    std::fs::write(root.join("Ideas/Later idea.md"), "# Later idea\n").unwrap();
+    f.project().await;
+    assert_eq!(
+        outgoing_link_ids(&f, day).await,
+        ["Ideas/Later idea.md", "Notes/Moving target.md"]
+    );
+    assert_eq!(backlink_ids(&f, "Ideas/Later idea.md").await, [day]);
+
+    // Moving the target to another folder keeps the edge.
+    std::fs::rename(
+        root.join("Notes/Moving target.md"),
+        root.join("Archive/Moving target.md"),
+    )
+    .unwrap();
+    f.project().await;
+    assert_eq!(
+        outgoing_link_ids(&f, day).await,
+        ["Ideas/Later idea.md", "Archive/Moving target.md"]
+    );
+    assert_eq!(backlink_ids(&f, "Archive/Moving target.md").await, [day]);
+
+    // So does a rename that only changes case: links match names case-insensitively.
+    std::fs::rename(
+        root.join("Ideas/Later idea.md"),
+        root.join("Ideas/later IDEA.md"),
+    )
+    .unwrap();
+    f.project().await;
+    assert_eq!(
+        outgoing_link_ids(&f, day).await,
+        ["Ideas/later IDEA.md", "Archive/Moving target.md"]
+    );
+
+    // A note at the vault path the link names wins over the one found by name.
+    std::fs::write(root.join("Moving target.md"), "# Moving target\n").unwrap();
+    f.project().await;
+    assert_eq!(
+        outgoing_link_ids(&f, day).await,
+        ["Ideas/later IDEA.md", "Moving target.md"]
+    );
+    assert!(
+        backlink_ids(&f, "Archive/Moving target.md")
+            .await
+            .is_empty()
+    );
+
+    // A deleted target leaves the link unresolved.
+    std::fs::remove_file(root.join("Ideas/later IDEA.md")).unwrap();
+    f.project().await;
+    assert_eq!(outgoing_link_ids(&f, day).await, ["Moving target.md"]);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_upgrade_reprojects_links_written_as_raw_text() {
+    let f = Fixture::new().await;
+    std::fs::create_dir_all(f.root.path().join("Folder")).unwrap();
+    std::fs::write(
+        f.root.path().join("Source.md"),
+        "# Source\n\n[[Target#Heading]]\n",
+    )
+    .unwrap();
+    std::fs::write(f.root.path().join("Folder/Target.md"), "# Target\n").unwrap();
+    f.project().await;
+    let pool = &f.service.store.db().pool;
+    // Recreate a complete pre-0025 projection: raw link text, no resolution keys.
+    sqlx::raw_sql("DROP INDEX idx_links_basename_key; DROP INDEX idx_notes_basename_key; ALTER TABLE links DROP COLUMN basename_key; ALTER TABLE notes DROP COLUMN basename_key; UPDATE links SET target_id='Target#Heading'; DELETE FROM _sqlx_migrations WHERE version=25;")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        f.service
+            .store
+            .sql_revisions()
+            .await
+            .unwrap()
+            .values()
+            .all(|revision| !revision.is_empty())
+    );
+    f.service.store.db().migrate().await.unwrap();
+    assert!(
+        f.service
+            .store
+            .sql_revisions()
+            .await
+            .unwrap()
+            .values()
+            .all(String::is_empty)
+    );
+    f.project().await;
+    assert_eq!(
+        outgoing_link_ids(&f, "Source.md").await,
+        ["Folder/Target.md"]
+    );
+    let written: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT target_id, basename_key FROM links")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        written,
+        [("Target".to_string(), Some("target".to_string()))]
+    );
+    f.cleanup().await;
+}

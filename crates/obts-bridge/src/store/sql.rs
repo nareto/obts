@@ -12,6 +12,149 @@ fn unavailable(_: impl std::fmt::Display) -> ServiceError {
     ServiceError::IndexCatchingUp
 }
 
+/// A wikilink of `source` resolved to the note `target`, at the position of its
+/// first occurrence.
+struct LinkEdge {
+    source: NoteId,
+    target: NoteId,
+    position: i32,
+}
+
+/// Resolves written wikilink rows `(source_id, link path, position)` to notes
+/// the way Obsidian does, against the notes that exist now. Resolving when the
+/// graph is read lets a link follow its target through creation, moves and
+/// renames without rewriting the linking note's rows. Only the notes whose file
+/// name a link can name are loaded, and links to the same note collapse into
+/// one edge at their first position.
+async fn resolve_written_links(
+    connection: &mut sqlx::PgConnection,
+    rows: Vec<(String, String, i32)>,
+) -> Result<Vec<LinkEdge>, ServiceError> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    for (source, path, _) in &rows {
+        let link_key = crate::links::wikilink_basename_key(path, source);
+        keys.extend(crate::links::note_keys_for_wikilink_key(&link_key));
+    }
+    let candidates: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM notes WHERE basename_key=ANY($1)")
+            .bind(keys.into_iter().collect::<Vec<_>>())
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(unavailable)?;
+    let index = crate::links::VaultLinkIndex::new(candidates);
+    let mut first_positions: HashMap<(String, String), i32> = HashMap::new();
+    for (source, path, position) in rows {
+        let Some(target) = index.resolve(&path, &source, crate::links::LinkStyle::Wiki) else {
+            continue;
+        };
+        first_positions
+            .entry((source, target.path))
+            .and_modify(|first| *first = (*first).min(position))
+            .or_insert(position);
+    }
+    Ok(first_positions
+        .into_iter()
+        .map(|((source, target), position)| LinkEdge {
+            source: NoteId::new(source),
+            target: NoteId::new(target),
+            position,
+        })
+        .collect())
+}
+
+/// Resolved wikilinks written in `sources`.
+async fn sql_resolved_links_from(
+    connection: &mut sqlx::PgConnection,
+    sources: &[NoteId],
+) -> Result<Vec<LinkEdge>, ServiceError> {
+    let ids = sources
+        .iter()
+        .map(|id| id.as_str().to_string())
+        .collect::<Vec<_>>();
+    let rows = sqlx::query_as(
+        "SELECT source_id,target_id,COALESCE(position,0) FROM links WHERE source_id=ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(unavailable)?;
+    resolve_written_links(connection, rows).await
+}
+
+/// Resolved wikilinks naming `target`. Only rows whose key can name its file
+/// are read.
+async fn sql_resolved_links_to(
+    connection: &mut sqlx::PgConnection,
+    target: &NoteId,
+) -> Result<Vec<LinkEdge>, ServiceError> {
+    let rows = sqlx::query_as(
+        "SELECT source_id,target_id,COALESCE(position,0) FROM links WHERE basename_key=ANY($1)",
+    )
+    .bind(crate::links::wikilink_keys_for_note(target.as_str()))
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(unavailable)?;
+    let mut edges = resolve_written_links(connection, rows).await?;
+    edges.retain(|edge| edge.target == *target);
+    Ok(edges)
+}
+
+/// The given note ids that are in this transaction's `bridge_scope`.
+async fn sql_ids_in_scope(
+    connection: &mut sqlx::PgConnection,
+    ids: impl IntoIterator<Item = String>,
+) -> Result<HashSet<String>, ServiceError> {
+    let ids = ids.into_iter().collect::<Vec<_>>();
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    Ok(
+        sqlx::query_scalar("SELECT id FROM bridge_scope WHERE id=ANY($1)")
+            .bind(ids)
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// Notes in `bridge_scope` that each of `sources` links to, in link order
+/// (first position, then id).
+async fn sql_links_in_scope_from(
+    connection: &mut sqlx::PgConnection,
+    sources: &[NoteId],
+) -> Result<HashMap<NoteId, Vec<String>>, ServiceError> {
+    let edges = sql_resolved_links_from(connection, sources).await?;
+    let in_scope = sql_ids_in_scope(
+        connection,
+        edges.iter().map(|edge| edge.target.as_str().to_string()),
+    )
+    .await?;
+    let mut by_source: HashMap<NoteId, Vec<(i32, String)>> = HashMap::new();
+    for edge in edges {
+        if in_scope.contains(edge.target.as_str()) {
+            by_source
+                .entry(edge.source)
+                .or_default()
+                .push((edge.position, edge.target.as_str().to_string()));
+        }
+    }
+    Ok(by_source
+        .into_iter()
+        .map(|(source, mut targets)| {
+            targets.sort();
+            (
+                source,
+                targets.into_iter().map(|(_, target)| target).collect(),
+            )
+        })
+        .collect())
+}
+
 /// Authorization view of a non-Markdown vault file from its indexed policy
 /// columns, so policy applies before the body is hydrated.
 fn raw_file_policy_from_row(
@@ -499,29 +642,47 @@ impl VaultStore {
         Ok(result)
     }
 
+    /// Notes in `bridge_scope` linked from or to `id`, in link order (first
+    /// position, then id).
     async fn sql_adjacent_in_scope(
         &self,
         connection: &mut sqlx::PgConnection,
         id: &NoteId,
         direction: NeighborDirection,
     ) -> Result<Vec<(NoteId, String)>, ServiceError> {
-        let condition = match direction {
-            NeighborDirection::Outgoing => "source_id=$1",
-            NeighborDirection::Incoming => "target_id=$1",
-            NeighborDirection::Both => "(source_id=$1 OR target_id=$1)",
-        };
-        let mut result = Vec::new();
-        let mut offset = 0i64;
-        loop {
-            let rows: Vec<String> = sqlx::query_scalar(&format!("SELECT id FROM (SELECT CASE WHEN source_id=$1 THEN target_id ELSE source_id END AS id,position FROM links WHERE {condition} AND CASE WHEN source_id=$1 THEN target_id ELSE source_id END IN(SELECT id FROM bridge_scope)) adjacent ORDER BY position,id COLLATE \"C\" LIMIT $2 OFFSET $3"))
-                .bind(id.as_str()).bind(PAGE).bind(offset).fetch_all(&mut *connection).await.map_err(unavailable)?;
-            if rows.is_empty() {
-                break;
+        let mut adjacent: Vec<(NoteId, i32)> = Vec::new();
+        if matches!(
+            direction,
+            NeighborDirection::Outgoing | NeighborDirection::Both
+        ) {
+            let sources = std::slice::from_ref(id);
+            for edge in sql_resolved_links_from(connection, sources).await? {
+                adjacent.push((edge.target, edge.position));
             }
-            offset += rows.len() as i64;
-            result.extend(rows.into_iter().map(|id| (NoteId::new(id), String::new())));
         }
-        Ok(result)
+        if matches!(
+            direction,
+            NeighborDirection::Incoming | NeighborDirection::Both
+        ) {
+            for edge in sql_resolved_links_to(connection, id).await? {
+                // With both directions a self-link is already the outgoing edge.
+                if direction == NeighborDirection::Both && edge.source == *id {
+                    continue;
+                }
+                adjacent.push((edge.source, edge.position));
+            }
+        }
+        let in_scope = sql_ids_in_scope(
+            connection,
+            adjacent.iter().map(|(id, _)| id.as_str().to_string()),
+        )
+        .await?;
+        adjacent.retain(|(id, _)| in_scope.contains(id.as_str()));
+        adjacent.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.as_str().cmp(b.0.as_str())));
+        Ok(adjacent
+            .into_iter()
+            .map(|(id, _)| (id, String::new()))
+            .collect())
     }
 
     async fn sql_adjacent_count(
@@ -532,15 +693,17 @@ impl VaultStore {
     ) -> Result<usize, ServiceError> {
         let mut tx = self.db().pool.begin().await.map_err(unavailable)?;
         self.sql_scope(auth, &mut tx, None).await?;
-        let (owner, target) = if outgoing {
-            ("source_id", "target_id")
+        let direction = if outgoing {
+            NeighborDirection::Outgoing
         } else {
-            ("target_id", "source_id")
+            NeighborDirection::Incoming
         };
-        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM links WHERE {owner}=$1 AND {target} IN(SELECT id FROM bridge_scope)"))
-            .bind(id.as_str()).fetch_one(&mut *tx).await.map_err(unavailable)?;
+        let count = self
+            .sql_adjacent_in_scope(&mut tx, id, direction)
+            .await?
+            .len();
         tx.commit().await.map_err(unavailable)?;
-        Ok(count as usize)
+        Ok(count)
     }
 
     async fn sql_summary(
@@ -879,18 +1042,15 @@ impl VaultStore {
         Ok(TagsResponse { tags })
     }
 
-    async fn sql_link_targets(&self, id: &NoteId) -> Result<Vec<String>, ServiceError> {
-        let mut targets = Vec::new();
-        let mut after = String::new();
-        loop {
-            let page:Vec<String>=sqlx::query_scalar("SELECT target_id FROM links WHERE source_id=$1 AND target_id>$2 ORDER BY target_id LIMIT $3")
-                .bind(id.as_str()).bind(&after).bind(PAGE).fetch_all(&self.db().pool).await.map_err(unavailable)?;
-            if page.is_empty() {
-                break;
-            }
-            after = page.last().expect("page").clone();
-            targets.extend(page);
-        }
+    /// Notes `id` links to, in id order, before any policy is applied.
+    async fn sql_link_targets(&self, id: &NoteId) -> Result<Vec<NoteId>, ServiceError> {
+        let mut connection = self.db().pool.acquire().await.map_err(unavailable)?;
+        let mut targets = sql_resolved_links_from(&mut connection, std::slice::from_ref(id))
+            .await?
+            .into_iter()
+            .map(|edge| edge.target)
+            .collect::<Vec<_>>();
+        targets.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         Ok(targets)
     }
 
@@ -904,10 +1064,34 @@ impl VaultStore {
         self.sql_authorized(auth, to).await?;
         let file = self.sql_body(&source.path, &source.couchdb_rev).await?;
         let max = self.settings.read().await.max_link_context_chars;
-        Ok(parse_markdown(&file.content, max)
+        let keys = crate::links::wikilink_keys_for_note(to.as_str());
+        let links = parse_markdown(&file.content, max)
             .links
             .into_iter()
-            .find(|link| link.target == to.as_str())
+            .filter(|link| {
+                keys.contains(&crate::links::wikilink_basename_key(
+                    &link.target,
+                    from.as_str(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        drop(file);
+        let rows = links
+            .iter()
+            .enumerate()
+            .map(|(order, link)| {
+                let order = i32::try_from(order).unwrap_or(i32::MAX);
+                (from.as_str().to_string(), link.target.clone(), order)
+            })
+            .collect();
+        let mut connection = self.db().pool.acquire().await.map_err(unavailable)?;
+        let first = resolve_written_links(&mut connection, rows)
+            .await?
+            .into_iter()
+            .find(|edge| edge.target == *to)
+            .map(|edge| edge.position as usize);
+        Ok(first
+            .and_then(|order| links.into_iter().nth(order))
             .map(|link| link.context)
             .unwrap_or_default())
     }
@@ -1087,8 +1271,7 @@ impl VaultStore {
                 response.path = Some(path);
                 break;
             }
-            for target in self.sql_link_targets(&id).await? {
-                let next = NoteId::new(target);
+            for next in self.sql_link_targets(&id).await? {
                 if parents.contains_key(&next) {
                     continue;
                 }
@@ -1164,15 +1347,20 @@ impl VaultStore {
             if rows.is_empty() {
                 break;
             }
+            let mut page_links = if needs_links {
+                let ids = rows
+                    .iter()
+                    .map(|row| row.try_get::<String, _>("id").map(NoteId::new))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(unavailable)?;
+                sql_links_in_scope_from(&mut tx, &ids).await?
+            } else {
+                HashMap::new()
+            };
             for row in rows {
                 let note = metadata(&row).map_err(unavailable)?;
                 after = row.try_get("ordinal").map_err(unavailable)?;
-                let links: Vec<String> = if needs_links {
-                    sqlx::query_scalar("SELECT target_id FROM links WHERE source_id=$1 AND target_id IN(SELECT id FROM bridge_scope) ORDER BY position,target_id COLLATE \"C\"")
-                    .bind(note.id.as_str()).fetch_all(&mut *tx).await.map_err(unavailable)?
-                } else {
-                    Vec::new()
-                };
+                let links = page_links.remove(&note.id).unwrap_or_default();
                 let uid: Option<String> = row
                     .try_get::<Option<String>, _>("note_uid")
                     .map_err(unavailable)?

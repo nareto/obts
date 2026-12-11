@@ -44,6 +44,8 @@ static FRONTMATTER_RE: Lazy<Regex> = Lazy::new(|| {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedLink {
+    /// The link path as written ([`crate::links::wikilink_path`]); it names a
+    /// note only once resolved against the vault.
     pub target: String,
     pub context: String,
     pub byte_offset: usize,
@@ -144,7 +146,12 @@ pub fn extract_wikilinks(content: &str, context_window: usize) -> Vec<ExtractedL
             if code_ranges.iter().any(|range| range.contains(&m.start())) {
                 return None;
             }
-            let target = cap.get(1)?.as_str().trim().to_string();
+            let inner = m.as_str().strip_prefix("[[")?.strip_suffix("]]")?;
+            let target = crate::links::wikilink_path(inner).to_string();
+            if target.is_empty() {
+                // `[[#Heading]]` points into the linking note itself.
+                return None;
+            }
             let context = extract_context_window(content, m.start(), m.end(), context_window);
 
             Some(ExtractedLink {
@@ -997,9 +1004,32 @@ pub fn breadcrumb_prefix(note_path: &str, note_title: &str, heading_path: &[Head
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_frontmatter_tags, extract_image_embeds, only_tags_changed, parse_frontmatter,
-        set_frontmatter_tags,
+        extract_frontmatter_tags, extract_image_embeds, extract_wikilinks, only_tags_changed,
+        parse_frontmatter, set_frontmatter_tags,
     };
+
+    #[test]
+    fn wikilink_targets_are_link_paths_without_alias_heading_or_block() {
+        let body = concat!(
+            "[[Target note]] [[Target note#Heading]] [[Target note#^block1]]\n",
+            "[[Folder/Other|Shown]] [[#Heading in this note]]\n\n",
+            "| [[Table target\\|Shown]] |\n",
+        );
+        let targets = extract_wikilinks(body, 0)
+            .into_iter()
+            .map(|link| link.target)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            targets,
+            [
+                "Target note",
+                "Target note",
+                "Target note",
+                "Folder/Other",
+                "Table target"
+            ]
+        );
+    }
 
     #[test]
     fn set_frontmatter_tags_preserves_every_other_byte() {

@@ -181,8 +181,8 @@ impl VaultStore {
                 input.couchdb_rev = revision.clone();
                 let prepared = prepare_note_upsert(input, write.updated_at);
                 let note = &prepared.note;
-                writer.row("INSERT INTO notes(id,path,title,heading_title,content,search_text,summary,frontmatter,couchdb_rev,created_at,updated_at,indexed_at,policy_owner,policy_title_ascii,projection_hub,body_bytes) VALUES($1,$2,$3,$4,'','',$5,$6,$7,$8,$9,$9,$10,$11,$12,$13) ON CONFLICT(id) DO UPDATE SET path=$2,title=$3,heading_title=$4,content='',search_text='',summary=$5,frontmatter=$6,embedding=CASE WHEN notes.couchdb_rev=$7 THEN notes.embedding ELSE NULL END,couchdb_rev=$7,created_at=$8,updated_at=$9,indexed_at=$9,policy_owner=$10,policy_title_ascii=$11,projection_hub=$12,body_bytes=$13",
-                    Parameters::default().bind(note.id.as_str())?.bind(&note.path)?.bind(&note.title)?.bind(&note.heading_title)?.bind(&note.summary)?.bind(&note.frontmatter)?.bind(&revision)?.bind(note.created_at)?.bind(note.updated_at)?.bind(owner_from_frontmatter(&note.frontmatter).map(str::to_string))?.bind(note.title.to_ascii_lowercase())?.bind(frontmatter_marks_hub(&note.frontmatter))?.bind(note.content.len() as i64)?).await?;
+                writer.row("INSERT INTO notes(id,path,title,heading_title,content,search_text,summary,frontmatter,couchdb_rev,created_at,updated_at,indexed_at,policy_owner,policy_title_ascii,projection_hub,body_bytes,basename_key) VALUES($1,$2,$3,$4,'','',$5,$6,$7,$8,$9,$9,$10,$11,$12,$13,$14) ON CONFLICT(id) DO UPDATE SET path=$2,title=$3,heading_title=$4,content='',search_text='',summary=$5,frontmatter=$6,embedding=CASE WHEN notes.couchdb_rev=$7 THEN notes.embedding ELSE NULL END,couchdb_rev=$7,created_at=$8,updated_at=$9,indexed_at=$9,policy_owner=$10,policy_title_ascii=$11,projection_hub=$12,body_bytes=$13,basename_key=$14",
+                    Parameters::default().bind(note.id.as_str())?.bind(&note.path)?.bind(&note.title)?.bind(&note.heading_title)?.bind(&note.summary)?.bind(&note.frontmatter)?.bind(&revision)?.bind(note.created_at)?.bind(note.updated_at)?.bind(owner_from_frontmatter(&note.frontmatter).map(str::to_string))?.bind(note.title.to_ascii_lowercase())?.bind(frontmatter_marks_hub(&note.frontmatter))?.bind(note.content.len() as i64)?.bind(crate::links::basename_key(note.id.as_str()))?).await?;
                 let lexical_title = title_from_note_id(note.id.as_str()).to_lowercase();
                 let lexical_plaintext = note.search_text.to_lowercase();
                 let search_source = format!("{}\n{}", note.title, note.search_text);
@@ -215,8 +215,9 @@ impl VaultStore {
                 let mut targets = HashSet::new();
                 for link in &prepared.links {
                     targets.insert(&link.target_id);
-                    writer.row("INSERT INTO links(source_id,target_id,context_text,position) VALUES($1,$2,'',$3) ON CONFLICT(source_id,target_id) DO UPDATE SET context_text='',position=$3",
-                        Parameters::default().bind(note.id.as_str())?.bind(link.target_id.as_str())?.bind(link.position.min(i32::MAX as usize) as i32)?).await?;
+                    // The link path as written; reads resolve it to a note.
+                    writer.row("INSERT INTO links(source_id,target_id,context_text,position,basename_key) VALUES($1,$2,'',$3,$4) ON CONFLICT(source_id,target_id) DO UPDATE SET context_text='',position=$3,basename_key=$4",
+                        Parameters::default().bind(note.id.as_str())?.bind(link.target_id.as_str())?.bind(link.position.min(i32::MAX as usize) as i32)?.bind(crate::links::wikilink_basename_key(link.target_id.as_str(), note.id.as_str()))?).await?;
                 }
                 let settings = self.settings.read().await.clone();
                 let blocks = crate::markdown::semantic_blocks(&note.content, settings.block_min_chars, settings.block_chunk_bytes, settings.block_chunk_overlap_sentences);
