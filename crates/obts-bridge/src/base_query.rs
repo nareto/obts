@@ -1185,15 +1185,20 @@ fn eval_file_method(
             let needle = needle.trim();
             // A candidate's links are the notes they resolved to, so an argument
             // names a note as a vault path with or without the `.md` a wikilink
-            // omits, or as a file name.
+            // omits, or as a bare file name. All three compare with the folding
+            // resolution uses, so a non-ASCII name matches either way.
             let folded = crate::links::fold_path_case(needle);
             let folded_markdown = crate::links::fold_path_case(&format!("{needle}.md"));
+            let folded_name = (!needle.contains('/')).then(|| folded.clone());
             Ok(EvalValue::Bool(context.candidate.links.iter().any(
                 |link| {
                     let link_folded = crate::links::fold_path_case(link);
                     link_folded == folded
                         || link_folded == folded_markdown
-                        || file_name_without_extension(link).eq_ignore_ascii_case(needle)
+                        || folded_name.as_ref().is_some_and(|needle| {
+                            crate::links::fold_path_case(&file_name_without_extension(link))
+                                == *needle
+                        })
                 },
             )))
         }

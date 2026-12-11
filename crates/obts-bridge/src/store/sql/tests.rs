@@ -3829,6 +3829,44 @@ async fn backlink_ids(f: &Fixture, id: &str) -> Vec<String> {
         .collect()
 }
 
+thread_local! {
+    /// Statements sqlx executed on this test thread since the last reset. Tests
+    /// run their own current-thread runtime, so one test's statements never
+    /// reach another test's counter.
+    static STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct StatementCounter;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StatementCounter {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "sqlx::query" {
+            STATEMENTS.with(|count| count.set(count.get() + 1));
+        }
+    }
+}
+
+/// Counts the statements sqlx executes, so a test can assert what a request
+/// costs. The subscriber is process-wide but the counter is per test thread.
+fn count_statements() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        let _ = tracing_subscriber::registry()
+            .with(StatementCounter)
+            .try_init();
+    });
+}
+
+fn reset_statements() {
+    STATEMENTS.with(|count| count.set(0));
+}
+
+fn statements() -> usize {
+    STATEMENTS.with(std::cell::Cell::get)
+}
+
 #[tokio::test]
 #[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
 async fn postgres_basename_wikilinks_feed_graph_counts_bases_and_hubs() {
@@ -4205,5 +4243,375 @@ async fn postgres_upgrade_repurges_tags_indexed_from_raw_text() {
         .map(|tag| tag.tag)
         .collect::<Vec<_>>();
     assert_eq!(listed, ["2026-plan", "perché", "v2"]);
+    f.cleanup().await;
+}
+
+/// Markers only an out-of-scope note carries, so a leak is visible in any
+/// serialized graph, backlink, path or Base response.
+const PRIVATE_MARKERS: [&str; 5] = [
+    "Private/",
+    "Guest list",
+    "Hidden roster",
+    "Hidden shared copy",
+    "Hidden journal",
+];
+
+fn assert_no_private_marker<T: serde::Serialize>(response: &T, what: &str) {
+    let json = serde_json::to_string(response).unwrap();
+    for marker in PRIVATE_MARKERS {
+        assert!(!json.contains(marker), "{what} leaked {marker}: {json}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_graph_reads_omit_out_of_scope_targets_without_repointing() {
+    let f = Fixture::with_default_body_budget().await;
+    for folder in ["Private", "Notes"] {
+        std::fs::create_dir_all(f.root.path().join(folder)).unwrap();
+    }
+    for (path, raw) in [
+        // A visible note whose links both land outside the reader's scope: one
+        // target is private, the other is named like a visible note but the
+        // private note wins resolution.
+        (
+            "Index.md",
+            "# Index\n\nRead [[Guest list]] and [[Shared name]].\n",
+        ),
+        (
+            "Private/Guest list.md",
+            "---\ntags: [private]\n---\n# Hidden roster\n\nThe owner's guest list.\n",
+        ),
+        (
+            "Shared name.md",
+            "---\ntags: [private]\n---\n# Hidden shared copy\n\nThe owner's copy.\n",
+        ),
+        (
+            "Notes/Shared name.md",
+            "# Visible shared copy\n\nThe visible copy.\n",
+        ),
+        (
+            "Private/Journal.md",
+            "---\ntags: [private]\n---\n# Hidden journal\n\nBack to [[Index]].\n",
+        ),
+        (
+            "Notes/Visible.md",
+            "# Visible neighbour\n\nBack to [[Index]].\n",
+        ),
+    ] {
+        std::fs::write(f.root.path().join(path), raw).unwrap();
+    }
+    f.project().await;
+    let index = NoteId::new("Index.md");
+    let visible_shared = NoteId::new("Notes/Shared name.md");
+    let private_guest = NoteId::new("Private/Guest list.md");
+    let private_journal = NoteId::new("Private/Journal.md");
+
+    // Resolution stays vault-wide: the all-rights policy sees the private
+    // targets, and the private `Shared name` wins over the visible one, so the
+    // visible note of that name gets no edge at all.
+    assert_eq!(
+        outgoing_link_ids(&f, index.as_str()).await,
+        [
+            "Private/Guest list.md".to_string(),
+            "Shared name.md".to_string()
+        ]
+    );
+    assert!(backlink_ids(&f, visible_shared.as_str()).await.is_empty());
+    assert_eq!(
+        backlink_ids(&f, index.as_str()).await,
+        ["Notes/Visible.md", private_journal.as_str()]
+    );
+
+    // The same links read under a policy that denies the private tag: no edge,
+    // no count, and no id, title or path of a private note anywhere.
+    let links = f.service.get_note(&reader(), &index).await.unwrap().links;
+    assert!(links.is_empty(), "{links:?}");
+    let note = f
+        .service
+        .get_note(&reader(), &visible_shared)
+        .await
+        .unwrap();
+    assert!(note.links.is_empty(), "{:?}", note.links);
+    assert!(note.backlinks.is_empty(), "{:?}", note.backlinks);
+    drop(note);
+    let backlinks = f.service.backlinks(&reader(), &index).await.unwrap();
+    assert_eq!(
+        backlinks
+            .backlinks
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect::<Vec<_>>(),
+        vec![NoteId::new("Notes/Visible.md")]
+    );
+    assert_no_private_marker(&backlinks, "backlinks");
+    assert!(
+        f.service
+            .backlinks(&reader(), &visible_shared)
+            .await
+            .unwrap()
+            .backlinks
+            .is_empty()
+    );
+    assert!(matches!(
+        f.service.backlinks(&reader(), &private_guest).await,
+        Err(ServiceError::NotFound)
+    ));
+
+    // The reader's listing counts the same edges: one visible backlink for the
+    // index, nothing for the note whose only links point out of scope, and the
+    // links of the visible note that does link back.
+    let listed = f
+        .service
+        .query_notes(
+            &reader(),
+            QueryNotesRequest {
+                limit: Some(50),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut listed_ids = listed
+        .notes
+        .iter()
+        .map(|note| note.id.clone())
+        .collect::<Vec<_>>();
+    listed_ids.sort();
+    let mut expected_ids = vec![
+        visible_shared.clone(),
+        index.clone(),
+        NoteId::new("Notes/Visible.md"),
+    ];
+    expected_ids.sort();
+    assert_eq!(listed_ids, expected_ids);
+    for (id, counts) in [
+        (&index, (0, 1)),
+        (&visible_shared, (0, 0)),
+        (&NoteId::new("Notes/Visible.md"), (1, 0)),
+    ] {
+        let note = listed.notes.iter().find(|note| &note.id == id).unwrap();
+        assert_eq!((note.link_count, note.backlink_count), counts, "{id}");
+    }
+
+    let graph = f
+        .service
+        .neighbors(&reader(), &index, 2, NeighborDirection::Both)
+        .await
+        .unwrap();
+    assert_eq!(
+        graph
+            .nodes
+            .iter()
+            .map(|node| node.id.clone())
+            .collect::<Vec<_>>(),
+        vec![NoteId::new("Notes/Visible.md")]
+    );
+    assert_eq!(graph.edges.len(), 1, "{:?}", graph.edges);
+    assert_eq!(graph.edges[0].from, NoteId::new("Notes/Visible.md"));
+    assert_eq!(graph.edges[0].to, index);
+    assert_no_private_marker(&graph, "neighbors");
+
+    // The path through the visible note exists; nothing reaches a private note
+    // and no path names one.
+    let reachable = f
+        .service
+        .shortest_path(&reader(), &NoteId::new("Notes/Visible.md"), &index)
+        .await
+        .unwrap();
+    assert_eq!(
+        reachable.path,
+        Some(vec![NoteId::new("Notes/Visible.md"), index.clone()])
+    );
+    let unreachable = f
+        .service
+        .shortest_path(&reader(), &index, &visible_shared)
+        .await
+        .unwrap();
+    assert!(unreachable.path.is_none(), "{unreachable:?}");
+    assert_no_private_marker(&unreachable, "path");
+    // The response echoes the target the caller named; no edge reaches it.
+    let denied = f
+        .service
+        .shortest_path(&reader(), &index, &private_guest)
+        .await
+        .unwrap();
+    assert!(denied.path.is_none(), "{denied:?}");
+
+    let base = |filter: Option<&str>| QueryBaseRequest {
+        base_query: format!(
+            "{}views:\n  - type: table\n    order: [file.name, file.links]\n",
+            filter
+                .map(|filter| format!("filters:\n  and:\n    - '{filter}'\n"))
+                .unwrap_or_default()
+        ),
+        ..Default::default()
+    };
+    // A link whose target is out of scope neither matches nor re-points the
+    // visible note of the same name.
+    for filter in [
+        "file.hasLink(\"Guest list\")",
+        "file.hasLink(\"Shared name\")",
+        "file.hasLink(\"Notes/Shared name\")",
+    ] {
+        let response = f
+            .service
+            .query_base(&reader(), base(Some(filter)))
+            .await
+            .unwrap();
+        assert!(response.rows.is_empty(), "{filter} -> {:?}", response.rows);
+        assert_eq!(response.total, 0, "{filter}");
+        assert_no_private_marker(&response, filter);
+    }
+    let all = f.service.query_base(&reader(), base(None)).await.unwrap();
+    assert_eq!(
+        all.rows
+            .iter()
+            .map(|row| row.note_id.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            index.clone(),
+            visible_shared.clone(),
+            NoteId::new("Notes/Visible.md")
+        ]
+    );
+    for row in &all.rows {
+        let expected = if row.note_id == NoteId::new("Notes/Visible.md") {
+            serde_json::json!([index.as_str()])
+        } else {
+            serde_json::json!([])
+        };
+        assert_eq!(row.cells["file.links"], expected, "{}", row.note_id);
+    }
+    assert_no_private_marker(&all, "base rows");
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_base_has_link_folds_non_ascii_names_like_resolution() {
+    let f = Fixture::new().await;
+    std::fs::create_dir_all(f.root.path().join("Notes")).unwrap();
+    std::fs::write(
+        f.root.path().join("Notes/CAFÉ liste.md"),
+        "# Café liste\n\nGroceries.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.root.path().join("Index.md"),
+        "# Index\n\nSee [[Notes/CAFÉ liste]].\n",
+    )
+    .unwrap();
+    f.project().await;
+    let base = |filter: &str| QueryBaseRequest {
+        base_query: format!(
+            "filters:\n  and:\n    - '{filter}'\nviews:\n  - type: table\n    order: [file.name]\n"
+        ),
+        ..Default::default()
+    };
+    // A bare file name compares with the folding resolution uses, not ASCII
+    // case folding, so a non-ASCII name matches in either NFC or NFD.
+    for filter in [
+        "file.hasLink(\"café liste\")",
+        "file.hasLink(\"CAFÉ LISTE\")",
+        "file.hasLink(\"cafe\u{301} liste\")",
+        "file.hasLink(\"Notes/café liste\")",
+        "file.hasLink(\"Notes/CAFÉ liste.md\")",
+    ] {
+        let response = f.service.query_base(&admin(), base(filter)).await.unwrap();
+        assert_eq!(
+            response
+                .rows
+                .iter()
+                .map(|row| row.note_id.clone())
+                .collect::<Vec<_>>(),
+            vec![NoteId::new("Index.md")],
+            "{filter}"
+        );
+    }
+    let unrelated = f
+        .service
+        .query_base(&admin(), base("file.hasLink(\"café\")"))
+        .await
+        .unwrap();
+    assert!(unrelated.rows.is_empty());
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_listing_counts_resolve_each_page_in_one_batched_pass() {
+    count_statements();
+    let f = Fixture::new().await;
+    std::fs::create_dir_all(f.root.path().join("Pages")).unwrap();
+    let page_count = 200;
+    let links = (1..=page_count)
+        .map(|page| format!("[[Pages/Page {page:02}]]"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    std::fs::write(
+        f.root.path().join("Index.md"),
+        format!("# Index\n\n{links}\n"),
+    )
+    .unwrap();
+    for page in 1..=page_count {
+        std::fs::write(
+            f.root.path().join(format!("Pages/Page {page:02}.md")),
+            format!("# Page {page:02}\n\nBack to [[Index]].\n"),
+        )
+        .unwrap();
+    }
+    f.project().await;
+    let request = |limit: usize| QueryNotesRequest {
+        limit: Some(limit),
+        sort_by: Some(NoteSortField::Title),
+        ..Default::default()
+    };
+    let listed = f
+        .service
+        .query_notes(&admin(), request(page_count + 1))
+        .await
+        .unwrap();
+    assert_eq!(listed.notes.len(), page_count + 1);
+    assert_eq!(
+        listed
+            .notes
+            .iter()
+            .map(|note| (note.id.clone(), note.link_count, note.backlink_count))
+            .filter(|(id, _, _)| id == &NoteId::new("Index.md"))
+            .collect::<Vec<_>>(),
+        vec![(NoteId::new("Index.md"), page_count, page_count)],
+    );
+    // Every page links back to the index and is linked from it.
+    assert!(
+        listed
+            .notes
+            .iter()
+            .filter(|note| note.id != NoteId::new("Index.md"))
+            .all(|note| (note.link_count, note.backlink_count) == (1, 1)),
+    );
+
+    // A listing page must not resolve its links per row: counting each row's
+    // own two adjacencies costs ten statements per row, while one pass over the
+    // page costs the same handful of statements whatever the page size.
+    reset_statements();
+    f.service.query_notes(&admin(), request(4)).await.unwrap();
+    let small = statements();
+    reset_statements();
+    f.service
+        .query_notes(&admin(), request(page_count + 1))
+        .await
+        .unwrap();
+    let large = statements();
+    println!(
+        "statement counts: 4 rows={small} {} rows={large}",
+        page_count + 1
+    );
+    assert!(small > 0, "statement counting is not active");
+    assert!(small <= 16, "a four-row listing costs {small} statements");
+    assert!(
+        large <= small,
+        "{page_count} rows cost {large} statements against {small} for 4 rows"
+    );
     f.cleanup().await;
 }

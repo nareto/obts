@@ -223,14 +223,6 @@ pub struct PersistedNoteSummary {
 }
 
 #[derive(Debug, Clone)]
-pub struct PersistedLinkContext {
-    pub source_id: String,
-    pub target_id: String,
-    pub context_text: String,
-    pub position: usize,
-}
-
-#[derive(Debug, Clone)]
 pub struct PersistedSnapshot {
     pub generation: u64,
     pub notes: Vec<PersistedNoteRecord>,
@@ -1331,46 +1323,6 @@ impl PostgresPersistence {
             map.insert(id, title);
         }
         Ok(map)
-    }
-
-    pub async fn load_links_between_sets(
-        &self,
-        source_ids: &[String],
-        target_ids: &[String],
-    ) -> Result<Vec<PersistedLinkContext>, PersistenceError> {
-        if source_ids.is_empty() || target_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let rows = sqlx::query(
-            r#"
-            SELECT
-                source_id,
-                target_id,
-                COALESCE(context_text, '') AS context_text,
-                COALESCE(position, 0) AS position
-            FROM links
-            WHERE source_id = ANY($1) AND target_id = ANY($2)
-            ORDER BY source_id ASC, target_id ASC, position ASC
-            "#,
-        )
-        .bind(source_ids)
-        .bind(target_ids)
-        .fetch_all(&self.pool)
-        .await?;
-
-        rows.into_iter()
-            .map(|row| {
-                let position: i32 = row.try_get("position")?;
-                Ok(PersistedLinkContext {
-                    source_id: row.try_get("source_id")?,
-                    target_id: row.try_get("target_id")?,
-                    context_text: row.try_get("context_text")?,
-                    position: position.max(0) as usize,
-                })
-            })
-            .collect::<Result<Vec<_>, sqlx::Error>>()
-            .map_err(PersistenceError::Sqlx)
     }
 
     pub async fn pending_chunk_parent_count(&self) -> Result<usize, PersistenceError> {

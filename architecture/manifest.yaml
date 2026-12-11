@@ -1,7 +1,7 @@
 schema_version: 1
-revision: 82
+revision: 83
 status: current
-updated: 2026-12-10
+updated: 2026-12-11
 authoritative_artifacts:
   - architecture/manifest.yaml
   - architecture/README.md

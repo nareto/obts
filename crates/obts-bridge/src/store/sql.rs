@@ -65,38 +65,64 @@ async fn resolve_written_links(
         .collect())
 }
 
-/// Resolved wikilinks written in `sources`.
-async fn sql_resolved_links_from(
+/// Written wikilink rows `(source, link path, position)` of `sources`.
+async fn sql_written_links_from(
     connection: &mut sqlx::PgConnection,
     sources: &[NoteId],
-) -> Result<Vec<LinkEdge>, ServiceError> {
+) -> Result<Vec<(String, String, i32)>, ServiceError> {
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
     let ids = sources
         .iter()
         .map(|id| id.as_str().to_string())
         .collect::<Vec<_>>();
-    let rows = sqlx::query_as(
+    sqlx::query_as(
         "SELECT source_id,target_id,COALESCE(position,0) FROM links WHERE source_id=ANY($1)",
     )
     .bind(ids)
     .fetch_all(&mut *connection)
     .await
-    .map_err(unavailable)?;
+    .map_err(unavailable)
+}
+
+/// Written wikilink rows that may name one of `targets`. Only rows whose key
+/// can name one of their file names are read.
+async fn sql_written_links_to(
+    connection: &mut sqlx::PgConnection,
+    targets: &[NoteId],
+) -> Result<Vec<(String, String, i32)>, ServiceError> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    for target in targets {
+        keys.extend(crate::links::wikilink_keys_for_note(target.as_str()));
+    }
+    sqlx::query_as(
+        "SELECT source_id,target_id,COALESCE(position,0) FROM links WHERE basename_key=ANY($1)",
+    )
+    .bind(keys.into_iter().collect::<Vec<_>>())
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(unavailable)
+}
+
+/// Resolved wikilinks written in `sources`.
+async fn sql_resolved_links_from(
+    connection: &mut sqlx::PgConnection,
+    sources: &[NoteId],
+) -> Result<Vec<LinkEdge>, ServiceError> {
+    let rows = sql_written_links_from(connection, sources).await?;
     resolve_written_links(connection, rows).await
 }
 
-/// Resolved wikilinks naming `target`. Only rows whose key can name its file
-/// are read.
+/// Resolved wikilinks naming `target`.
 async fn sql_resolved_links_to(
     connection: &mut sqlx::PgConnection,
     target: &NoteId,
 ) -> Result<Vec<LinkEdge>, ServiceError> {
-    let rows = sqlx::query_as(
-        "SELECT source_id,target_id,COALESCE(position,0) FROM links WHERE basename_key=ANY($1)",
-    )
-    .bind(crate::links::wikilink_keys_for_note(target.as_str()))
-    .fetch_all(&mut *connection)
-    .await
-    .map_err(unavailable)?;
+    let rows = sql_written_links_to(connection, std::slice::from_ref(target)).await?;
     let mut edges = resolve_written_links(connection, rows).await?;
     edges.retain(|edge| edge.target == *target);
     Ok(edges)
@@ -192,6 +218,32 @@ fn metadata(row: &PgRow) -> Result<StoredNote, sqlx::Error> {
             .try_get::<Option<pgvector::Vector>, _>("embedding")?
             .map(|v| v.to_vec()),
     })
+}
+
+/// A listing row, with the link and backlink counts the caller resolved for
+/// its page.
+fn recent_summary(
+    note: StoredNote,
+    uid: Option<String>,
+    (link_count, backlink_count): (usize, usize),
+) -> RecentNoteSummary {
+    RecentNoteSummary {
+        id: note.id,
+        uid,
+        title: note.title,
+        heading_title: note.heading_title,
+        summary: note.summary,
+        tags: note.tags,
+        updated_at: note.updated_at,
+        link_count,
+        backlink_count,
+        search_score: None,
+        search_match_type: None,
+        search_snippet: None,
+        matched_chunk_id: None,
+        matched_heading_path: None,
+        matched_snippet: None,
+    }
 }
 
 const METADATA: &str = "SELECT n.id, n.path, n.title, n.heading_title, n.summary, n.frontmatter,
@@ -685,52 +737,55 @@ impl VaultStore {
             .collect())
     }
 
-    async fn sql_adjacent_count(
+    /// In-scope link and backlink counts of `ids`. The whole page resolves in
+    /// one pass: one query for its outgoing rows, one for the incoming rows that
+    /// can name any of its notes, one candidate-note load and one scope check,
+    /// so a page of any size costs the same four queries plus the scope table,
+    /// its index and the commit, instead of two resolutions per row. An edge
+    /// counts only when both of its ends are in scope.
+    async fn sql_link_counts(
         &self,
         auth: &AuthContext,
-        id: &NoteId,
-        outgoing: bool,
-    ) -> Result<usize, ServiceError> {
+        ids: &[NoteId],
+    ) -> Result<HashMap<NoteId, (usize, usize)>, ServiceError> {
+        let mut counts = ids
+            .iter()
+            .map(|id| (id.clone(), (0usize, 0usize)))
+            .collect::<HashMap<_, _>>();
+        if ids.is_empty() {
+            return Ok(counts);
+        }
         let mut tx = self.db().pool.begin().await.map_err(unavailable)?;
         self.sql_scope(auth, &mut tx, None).await?;
-        let direction = if outgoing {
-            NeighborDirection::Outgoing
-        } else {
-            NeighborDirection::Incoming
-        };
-        let count = self
-            .sql_adjacent_in_scope(&mut tx, id, direction)
-            .await?
-            .len();
+        let mut rows = sql_written_links_from(&mut tx, ids).await?;
+        rows.extend(sql_written_links_to(&mut tx, ids).await?);
+        let edges = resolve_written_links(&mut tx, rows).await?;
+        let in_scope = sql_ids_in_scope(
+            &mut tx,
+            edges.iter().flat_map(|edge| {
+                [
+                    edge.source.as_str().to_string(),
+                    edge.target.as_str().to_string(),
+                ]
+            }),
+        )
+        .await?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(count)
-    }
-
-    async fn sql_summary(
-        &self,
-        auth: &AuthContext,
-        note: StoredNote,
-        uid: Option<String>,
-    ) -> Result<RecentNoteSummary, ServiceError> {
-        let link_count = self.sql_adjacent_count(auth, &note.id, true).await?;
-        let backlink_count = self.sql_adjacent_count(auth, &note.id, false).await?;
-        Ok(RecentNoteSummary {
-            id: note.id,
-            uid,
-            title: note.title,
-            heading_title: note.heading_title,
-            summary: note.summary,
-            tags: note.tags,
-            updated_at: note.updated_at,
-            link_count,
-            backlink_count,
-            search_score: None,
-            search_match_type: None,
-            search_snippet: None,
-            matched_chunk_id: None,
-            matched_heading_path: None,
-            matched_snippet: None,
-        })
+        for edge in edges {
+            // An edge counts only when both ends are readable; the target of a
+            // link and the author of a backlink are each read.
+            if !in_scope.contains(edge.source.as_str()) || !in_scope.contains(edge.target.as_str())
+            {
+                continue;
+            }
+            if let Some((links, _)) = counts.get_mut(&edge.source) {
+                *links += 1;
+            }
+            if let Some((_, backlinks)) = counts.get_mut(&edge.target) {
+                *backlinks += 1;
+            }
+        }
+        Ok(counts)
     }
 
     pub(crate) async fn sql_query_notes(
@@ -747,9 +802,19 @@ impl VaultStore {
         {
             let mode = request.search_mode.unwrap_or_default();
             let (ranked, total) = self.sql_rank(auth, query, mode, Some(&request)).await?;
+            let ranked = ranked.into_iter().take(limit).collect::<Vec<_>>();
+            let counts = self
+                .sql_link_counts(
+                    auth,
+                    &ranked
+                        .iter()
+                        .map(|(id, _, _)| id.clone())
+                        .collect::<Vec<_>>(),
+                )
+                .await?;
             let mut notes = Vec::new();
             let mut body_lease = None;
-            for (id, score, kind) in ranked.into_iter().take(limit) {
+            for (id, score, kind) in ranked {
                 self.sql_authorized(auth, &id).await?;
                 let row = sqlx::query(&format!("{} WHERE n.id=$1", compact_metadata()))
                     .bind(id.as_str())
@@ -770,7 +835,8 @@ impl VaultStore {
                     .sql_uids_for(std::slice::from_ref(&id))
                     .await
                     .remove(&id);
-                let mut summary = self.sql_summary(auth, note, uid).await?;
+                let mut summary =
+                    recent_summary(note, uid, counts.get(&id).copied().unwrap_or_default());
                 summary.search_score = Some(score);
                 summary.search_match_type = Some(kind);
                 summary.search_snippet = Some(snippet_for(&content, query));
@@ -817,10 +883,12 @@ impl VaultStore {
             .map(|note| note.id.clone())
             .collect::<Vec<_>>();
         let mut uids = self.sql_uids_for(&ids).await;
+        let counts = self.sql_link_counts(auth, &ids).await?;
         let mut notes = Vec::new();
         for note in selected {
             let uid = uids.remove(&note.id);
-            notes.push(self.sql_summary(auth, note, uid).await?);
+            let counts = counts.get(&note.id).copied().unwrap_or_default();
+            notes.push(recent_summary(note, uid, counts));
         }
         Ok(RecentNotesResponse::new(notes, total as usize, 0))
     }
