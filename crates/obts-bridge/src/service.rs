@@ -3867,6 +3867,7 @@ mod relocation_tests {
             create: vec![AccessRule::allow(AccessMatcher::allow_all())],
             edit: vec![AccessRule::allow(AccessMatcher::allow_all())],
             r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            rename: vec![AccessRule::allow(AccessMatcher::allow_all())],
             folders: crate::authorization::FolderPolicy {
                 create: vec![AccessRule::allow(AccessMatcher::allow_all())],
                 rename: vec![AccessRule::allow(AccessMatcher::allow_all())],
@@ -4642,18 +4643,20 @@ mod relocation_tests {
     }
 
     #[tokio::test]
-    async fn rename_requires_edit_rights() {
-        let fixture = fixture(AccessPolicy {
+    async fn rename_needs_its_own_right_and_edit_does_not_imply_it() {
+        // `edit` and `move` together still do not grant a rename.
+        let edit_and_move = fixture(AccessPolicy {
+            edit: vec![AccessRule::allow(AccessMatcher::allow_all())],
             r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
             ..readable_only()
         })
         .await;
-        add_file(&fixture, "Notes/Inbox/Note.md", "# Note\n").await;
+        add_file(&edit_and_move, "Notes/Inbox/Note.md", "# Note\n").await;
 
-        let error = fixture
+        let error = edit_and_move
             .service
             .rename_vault_file(
-                &fixture.auth,
+                &edit_and_move.auth,
                 RenameVaultFileRequest {
                     id: "Notes/Inbox/Note.md".to_string(),
                     name: "Renamed".to_string(),
@@ -4661,18 +4664,113 @@ mod relocation_tests {
                 },
             )
             .await
-            .expect_err("rename follows edit");
+            .expect_err("edit does not imply rename");
         assert!(
             matches!(
                 error,
                 ServiceError::Write(WriteError::PolicyDenied {
-                    operation: "edit",
+                    operation: "rename",
                     ..
                 })
             ),
             "{error:?}"
         );
-        assert!(fixture.root.path().join("Notes/Inbox/Note.md").exists());
+        assert!(
+            edit_and_move
+                .root
+                .path()
+                .join("Notes/Inbox/Note.md")
+                .exists()
+        );
+
+        // `rename` alone is enough, without `edit`.
+        let rename_only = fixture(AccessPolicy {
+            rename: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            ..readable_only()
+        })
+        .await;
+        add_file(&rename_only, "Notes/Inbox/Note.md", "# Note\n").await;
+        let renamed = rename_only
+            .service
+            .rename_vault_file(
+                &rename_only.auth,
+                RenameVaultFileRequest {
+                    id: "Notes/Inbox/Note.md".to_string(),
+                    name: "Renamed".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect("the rename right alone renames");
+        assert_eq!(renamed.id.as_str(), "Notes/Inbox/Renamed.md");
+    }
+
+    #[tokio::test]
+    async fn a_rename_deny_rule_refuses_alone_and_inside_a_batch() {
+        let fixture = fixture(AccessPolicy {
+            rename: vec![
+                AccessRule::deny(AccessMatcher {
+                    path_prefix: Some("Notes/Locked".to_string()),
+                    ..Default::default()
+                }),
+                AccessRule::allow(AccessMatcher::allow_all()),
+            ],
+            // `edit` everywhere does not override a rename deny rule.
+            edit: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            ..readable_only()
+        })
+        .await;
+        add_file(&fixture, "Notes/Open.md", "# Open\n").await;
+        add_file(&fixture, "Notes/Locked/Kept.md", "# Kept\n").await;
+
+        let error = fixture
+            .service
+            .rename_vault_file(
+                &fixture.auth,
+                RenameVaultFileRequest {
+                    id: "Notes/Locked/Kept.md".to_string(),
+                    name: "Renamed".to_string(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .expect_err("the deny rule wins");
+        assert!(
+            matches!(
+                error,
+                ServiceError::Write(WriteError::PolicyDenied {
+                    operation: "rename",
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+
+        // One allowed and one refused rename: the batch applies neither.
+        let error = fixture
+            .service
+            .apply_vault_changes(
+                &fixture.auth,
+                batch_request(vec![
+                    batch_item(serde_json::json!({
+                        "op": "rename_file",
+                        "id": "Notes/Open.md",
+                        "name": "Opened",
+                    })),
+                    batch_item(serde_json::json!({
+                        "op": "rename_file",
+                        "id": "Notes/Locked/Kept.md",
+                        "name": "Renamed",
+                    })),
+                ]),
+            )
+            .await
+            .expect_err("one refused item refuses the batch");
+        let detail = format!("{error:?}");
+        assert!(detail.contains("rename denied"), "{detail}");
+        assert!(fixture.root.path().join("Notes/Open.md").exists());
+        assert!(!fixture.root.path().join("Notes/Opened.md").exists());
+        assert!(fixture.root.path().join("Notes/Locked/Kept.md").exists());
     }
 
     #[tokio::test]

@@ -995,6 +995,7 @@ fn validate_policy(context: &str, policy: &AccessPolicy) -> Result<(), ConfigErr
     validate_rules(context, "create", &policy.create)?;
     validate_rules(context, "edit", &policy.edit)?;
     validate_rules(context, "move", &policy.r#move)?;
+    validate_rules(context, "rename", &policy.rename)?;
     validate_rules(context, "tag", &policy.tag)?;
     validate_rules(context, "folders:create", &policy.folders.create)?;
     validate_rules(context, "folders:rename", &policy.folders.rename)?;
@@ -1473,6 +1474,51 @@ contexts:
                 policy.folders.create[1].matcher().unwrap().max_depth,
                 Some(4)
             );
+        });
+    }
+
+    #[test]
+    fn rename_is_its_own_rule_list_and_absent_means_none() {
+        run_config_test(|| {
+            let cfg = load_config(
+                r#"
+contexts:
+  editor:
+    edit:
+      - allow:
+          default: true
+  renamer:
+    rename:
+      - deny:
+          path_prefix: Areas/Archive/
+      - allow:
+          path_prefix: Notes/
+          extensions: [md, canvas]
+"#,
+            )
+            .expect("load config");
+
+            // A context that only edits gets no rename rules.
+            assert!(cfg.contexts["editor"].rename.is_empty());
+            let rename = &cfg.contexts["renamer"].rename;
+            assert_eq!(rename.len(), 2);
+            assert!(rename[0].is_deny());
+            assert_eq!(
+                rename[1].matcher().unwrap().extensions,
+                vec!["md".to_string(), "canvas".to_string()]
+            );
+
+            let error = load_config(
+                "contexts:\n  work:\n    rename:\n      - allow:\n          tag_patterns: ['space/*']\n",
+            )
+            .expect_err("rename rules are validated like the other rights");
+            assert!(matches!(
+                error,
+                ConfigError::InvalidContextRule {
+                    operation: "rename",
+                    ..
+                }
+            ));
         });
     }
 

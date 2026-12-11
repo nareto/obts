@@ -61,7 +61,7 @@ const TOOL_CAPABILITIES: &[(&str, ToolCapability)] = &[
     ("list_tags", ToolCapability::Read),
     ("create_vault_file", ToolCapability::Create),
     ("edit_vault_file", ToolCapability::Edit),
-    ("rename_vault_file", ToolCapability::Edit),
+    ("rename_vault_file", ToolCapability::Rename),
     ("update_vault_file_tags", ToolCapability::Tag),
     ("move_vault_file", ToolCapability::Move),
     ("create_vault_folder", ToolCapability::Folder),
@@ -818,6 +818,7 @@ struct ContextToolCapabilities {
     create: bool,
     edit: bool,
     r#move: bool,
+    rename: bool,
     tag: bool,
     folders: bool,
 }
@@ -829,12 +830,13 @@ impl ContextToolCapabilities {
             ToolCapability::Create => self.create,
             ToolCapability::Edit => self.edit,
             ToolCapability::Move => self.r#move,
+            ToolCapability::Rename => self.rename,
             ToolCapability::Tag => self.tag,
             ToolCapability::Folder => self.folders,
             // The batch is advertised when any write right is granted, because
             // its items are checked against those same rights.
             ToolCapability::Batch => {
-                self.create || self.edit || self.r#move || self.tag || self.folders
+                self.create || self.edit || self.r#move || self.rename || self.tag || self.folders
             }
         }
     }
@@ -847,6 +849,7 @@ enum ToolCapability {
     Edit,
     Tag,
     Move,
+    Rename,
     Folder,
     /// The batch is exposed when any write right is granted; it never grants one.
     Batch,
@@ -859,9 +862,10 @@ impl ToolCapability {
             Self::Create => "create",
             Self::Edit => "edit",
             Self::Move => "move",
+            Self::Rename => "rename",
             Self::Tag => "tag",
             Self::Folder => "folders",
-            Self::Batch => "create, edit, move, tag or folders",
+            Self::Batch => "create, edit, move, rename, tag or folders",
         }
     }
 }
@@ -897,6 +901,7 @@ fn capabilities_for_policy(policy: &AccessPolicy) -> ContextToolCapabilities {
         create: operation_has_discoverable_allow(&policy.create),
         edit: operation_has_discoverable_allow(&policy.edit),
         r#move: operation_has_discoverable_allow(&policy.r#move),
+        rename: operation_has_discoverable_allow(&policy.rename),
         tag: operation_has_discoverable_allow(&policy.tag),
         folders: folders
             .iter()
@@ -2350,6 +2355,32 @@ mod tests {
         assert!(names.contains(&"move_vault_file".to_string()), "{names:?}");
         assert!(!names.contains(&"rename_vault_file".to_string()));
         assert!(!names.contains(&"create_vault_folder".to_string()));
+
+        // `edit` no longer brings the rename tool; only `rename` does.
+        let edit_only = AccessPolicy {
+            edit: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            ..AccessPolicy::default()
+        };
+        let names = super::tool_names_for_capabilities(super::capabilities_for_policy(&edit_only));
+        assert!(names.contains(&"edit_vault_file".to_string()), "{names:?}");
+        assert!(
+            !names.contains(&"rename_vault_file".to_string()),
+            "{names:?}"
+        );
+        let rename_only = AccessPolicy {
+            rename: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            ..AccessPolicy::default()
+        };
+        let names =
+            super::tool_names_for_capabilities(super::capabilities_for_policy(&rename_only));
+        assert_eq!(
+            names,
+            vec![
+                "get_status".to_string(),
+                "rename_vault_file".to_string(),
+                "apply_vault_changes".to_string(),
+            ]
+        );
 
         let folder_delete_only = AccessPolicy {
             folders: FolderPolicy {

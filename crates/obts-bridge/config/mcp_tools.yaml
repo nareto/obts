@@ -336,7 +336,7 @@ tools:
 
   - id: rename_vault_file
     name: rename_vault_file
-    description: "Rename one file in place if the context may edit it. `name` is a literal file name (spaces and capitals are allowed, no slugification); the extension is preserved and cannot change, and an existing name is refused. Links to the renamed file are rewritten across the vault, including in files this context cannot read; those are reported only as a count. Example: `{ \"id\": \"Notes/Inbox/draft.md\", \"name\": \"Inbox plan.md\" }`."
+    description: "Rename one file in place if the context's `rename` rules allow it; `edit` does not imply `rename`. `name` is a literal file name (spaces and capitals are allowed, no slugification); the extension is preserved and cannot change, and an existing name is refused. Links to the renamed file are rewritten across the vault, including in files this context cannot read; those are reported only as a count. Example: `{ \"id\": \"Notes/Inbox/draft.md\", \"name\": \"Inbox plan.md\" }`."
     inputSchema:
       type: object
       additionalProperties: false

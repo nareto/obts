@@ -4051,8 +4051,9 @@ impl VaultStore {
         Ok(())
     }
 
-    /// A rename keeps the folder and changes the name, so it follows the `edit`
-    /// right, and the context must still be able to read the new path.
+    /// A rename keeps the folder and changes the name. It needs its own `rename`
+    /// right on the file, never `edit`, and the context must still be able to
+    /// read the new path.
     pub(crate) async fn authorize_vault_file_rename(
         &self,
         auth: &AuthContext,
@@ -4072,18 +4073,18 @@ impl VaultStore {
                 path: path.to_string(),
             });
         }
-        if !policy_allows(&config, auth, "edit", &note, now) {
+        if !policy_allows(&config, auth, "rename", &note, now) {
             return Err(WriteError::PolicyDenied {
-                operation: "edit",
+                operation: "rename",
                 path: path.to_string(),
-                reason: "no matching edit rule for the renamed file".to_string(),
+                reason: "no matching rename rule for the file".to_string(),
             });
         }
         let mut destination_note = note;
         destination_note.path = destination_path.to_string();
         if !policy_allows(&config, auth, "read", &destination_note, now) {
             return Err(WriteError::PolicyDenied {
-                operation: "edit",
+                operation: "rename",
                 path: path.to_string(),
                 reason: "the renamed file would not be readable in this context".to_string(),
             });
@@ -6827,6 +6828,7 @@ fn policy_decision_for<'a>(
         "create" => &policy.create,
         "edit" => &policy.edit,
         "move" => &policy.r#move,
+        "rename" => &policy.rename,
         "tag" => &policy.tag,
         "folders:create" => &policy.folders.create,
         "folders:rename" => &policy.folders.rename,

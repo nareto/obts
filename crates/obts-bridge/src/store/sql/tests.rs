@@ -373,8 +373,8 @@ async fn postgres_move_rename_and_tag_honour_markdown_tag_and_owner_rules() {
     )
     .unwrap();
     f.project().await;
-    // `move`, `edit` and `tag` all deny the private tag and only allow the
-    // owner's files; `edit` protects `pinned` on files that carry it.
+    // `move`, `rename`, `edit` and `tag` all deny the private tag and only allow
+    // the owner's files; `edit` protects `pinned` on files that carry it.
     let policy = AccessPolicy {
         read: vec![AccessRule::allow(AccessMatcher::allow_all())],
         create: vec![AccessRule::allow(AccessMatcher::allow_all())],
@@ -395,6 +395,13 @@ async fn postgres_move_rename_and_tag_honour_markdown_tag_and_owner_rules() {
             AccessRule::allow(AccessMatcher::allow_all()),
         ],
         r#move: vec![
+            AccessRule::deny(AccessMatcher {
+                tags_any: vec!["private".into()],
+                ..Default::default()
+            }),
+            AccessRule::allow(AccessMatcher::allow_all()),
+        ],
+        rename: vec![
             AccessRule::deny(AccessMatcher {
                 tags_any: vec!["private".into()],
                 ..Default::default()
@@ -454,7 +461,7 @@ async fn postgres_move_rename_and_tag_honour_markdown_tag_and_owner_rules() {
     );
     assert!(f.root.path().join("Notes.md").exists());
 
-    // Rename follows edit, so the same deny refuses it.
+    // The rename right carries the same deny, so it refuses the rename.
     assert!(matches!(
         f.service
             .rename_vault_file(
@@ -467,7 +474,7 @@ async fn postgres_move_rename_and_tag_honour_markdown_tag_and_owner_rules() {
             )
             .await,
         Err(ServiceError::Write(WriteError::PolicyDenied {
-            operation: "edit",
+            operation: "rename",
             ..
         }))
     ));

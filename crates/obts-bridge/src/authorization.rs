@@ -46,6 +46,8 @@ impl From<String> for ContextName {
     }
 }
 
+/// One rule list per right. No right implies another, and an absent list is
+/// empty, which denies the operation.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AccessPolicy {
@@ -53,6 +55,7 @@ pub struct AccessPolicy {
     pub create: Vec<AccessRule>,
     pub edit: Vec<AccessRule>,
     pub r#move: Vec<AccessRule>,
+    pub rename: Vec<AccessRule>,
     pub tag: Vec<AccessRule>,
     pub folders: FolderPolicy,
 }
@@ -118,6 +121,7 @@ impl AccessPolicy {
             }],
             edit: vec![AccessRule::allow(AccessMatcher::allow_all())],
             r#move: vec![AccessRule::allow(AccessMatcher::allow_all())],
+            rename: vec![AccessRule::allow(AccessMatcher::allow_all())],
             tag: vec![AccessRule {
                 allow: Some(AccessMatcher {
                     // `**` crosses `/`, so nested tags such as `space/work` are
@@ -968,6 +972,7 @@ mod tests {
 
         assert!(policy.read.is_empty());
         assert!(policy.r#move.is_empty());
+        assert!(policy.rename.is_empty());
         assert!(policy.tag.is_empty());
         assert!(policy.folders.create.is_empty());
         assert!(policy.folders.rename.is_empty());
