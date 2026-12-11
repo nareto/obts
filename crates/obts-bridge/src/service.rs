@@ -4676,15 +4676,21 @@ mod relocation_tests {
 
     #[tokio::test]
     async fn a_batch_applies_every_item_kind_in_one_call() {
-        let fixture = fixture(move_and_edit_policy_with_tags()).await;
+        // The batch grants no right of its own, so this context needs every
+        // right a single item kind has.
+        let mut policy = move_and_edit_policy_with_tags();
+        policy.delete = vec![AccessRule::allow(AccessMatcher::allow_all())];
+        let fixture = fixture(policy).await;
         add_file(&fixture, "Notes/Inbox/Note.md", "# Note\n").await;
         add_file(&fixture, "Notes/Inbox/Move.md", "# Move\n").await;
         add_file(&fixture, "Notes/Inbox/Rename.md", "# Rename\n").await;
         add_file(&fixture, "Areas/Project/Inner.md", "# Inner\n").await;
         add_file(&fixture, "Notes/Old.md", "# Old\n").await;
         std::fs::create_dir_all(fixture.root.path().join("Archive")).unwrap();
+        std::fs::create_dir_all(fixture.root.path().join("Sources/Sub")).unwrap();
         std::fs::create_dir_all(fixture.root.path().join("Trash")).unwrap();
         let revision = revision_of(&fixture, "Notes/Inbox/Note.md").await;
+        let old_revision = revision_of(&fixture, "Notes/Old.md").await;
 
         let response = fixture
             .service
@@ -4714,13 +4720,28 @@ mod relocation_tests {
                         "path": "Areas/Project",
                         "name": "Programme",
                     })),
+                    batch_item(serde_json::json!({
+                        "op": "move_folder",
+                        "path": "Sources/Sub",
+                        "parent": "Archive",
+                    })),
+                    batch_item(serde_json::json!({
+                        "op": "write_file",
+                        "path": "Areas/New/config.json",
+                        "content": "{\"v\":1}\n",
+                    })),
+                    batch_item(serde_json::json!({
+                        "op": "delete_file",
+                        "id": "Notes/Old.md",
+                        "expected_revision": old_revision,
+                    })),
                 ]),
             )
             .await
             .expect("batch");
 
         assert_eq!(response.status, "applied");
-        assert_eq!(response.items_applied, 6);
+        assert_eq!(response.items_applied, 9);
         assert_eq!(response.summary.added_tags.get("space/work"), Some(&1));
         assert_eq!(
             response.summary.destination_folders.get("Areas/New"),
@@ -4733,6 +4754,13 @@ mod relocation_tests {
         assert!(fixture.root.path().join("Areas/New").is_dir());
         assert!(!fixture.root.path().join("Trash").exists());
         assert!(fixture.root.path().join("Areas/New/Move.md").exists());
+        assert!(fixture.root.path().join("Archive/Sub").is_dir());
+        assert!(!fixture.root.path().join("Sources/Sub").exists());
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Areas/New/config.json")).unwrap(),
+            "{\"v\":1}\n"
+        );
+        assert!(!fixture.root.path().join("Notes/Old.md").exists());
         assert!(fixture.root.path().join("Notes/Inbox/Renamed.md").exists());
         assert!(
             fixture
