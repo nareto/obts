@@ -37,8 +37,11 @@ static MARKDOWN_TITLE_RE: Lazy<Regex> = Lazy::new(|| {
 
 static TAG_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?m)(?:^|\s)#([\p{L}\p{N}_\-/]+)").expect("valid tag regex"));
+/// A frontmatter block at the start of a file: an optional BOM, `---`, the YAML
+/// lines and a closing `---` line. The YAML group is absent for an empty block,
+/// which is still frontmatter and still where a `tags` key belongs.
 static FRONTMATTER_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?s)\A(?:\u{feff})?---\r?\n(.*?)\r?\n---(?:\r?\n|$)")
+    Regex::new(r"(?s)\A(?P<bom>\u{feff}?)---\r?\n(?:(?P<yaml>.*?)\r?\n)??(?P<close>---(?:\r?\n|$))")
         .expect("valid frontmatter regex")
 });
 
@@ -117,23 +120,66 @@ pub fn markdown_plain_text(content: &str) -> String {
 }
 
 pub fn parse_frontmatter(content: &str) -> (serde_json::Value, String) {
-    let Some(captures) = FRONTMATTER_RE.captures(content) else {
+    let Some(block) = split_frontmatter(content) else {
         return (serde_json::json!({}), content.to_string());
     };
-
-    let yaml = captures.get(1).map_or("", |m| m.as_str());
-    let full_match_end = captures.get(0).map_or(0, |m| m.end());
-    let body = content
-        .get(full_match_end..)
-        .unwrap_or_default()
-        .trim_start_matches(['\r', '\n'])
-        .to_string();
-    let frontmatter = serde_yaml::from_str::<serde_yaml::Value>(yaml)
-        .ok()
-        .and_then(|value| serde_json::to_value(value).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
+    // An empty block carries no keys; YAML would read it as `null`, while every
+    // reader of this value expects the metadata object.
+    let frontmatter = if block.yaml.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_yaml::from_str::<serde_yaml::Value>(block.yaml)
+            .ok()
+            .and_then(|value| serde_json::to_value(value).ok())
+            .unwrap_or_else(|| serde_json::json!({}))
+    };
+    let body = block.body.trim_start_matches(['\r', '\n']).to_string();
 
     (frontmatter, body)
+}
+
+/// A file's frontmatter block, split at the byte offsets it occupies so a caller
+/// can keep every other byte of the file as it was written.
+struct FrontmatterBlock<'a> {
+    /// A UTF-8 BOM before the opening fence: it marks the file's encoding and so
+    /// belongs to the file, never to the body.
+    bom: &'a str,
+    /// The opening fence's line ending, which the file's frontmatter follows.
+    ending: &'a str,
+    /// The YAML between the fences, with neither fence line.
+    yaml: &'a str,
+    /// The closing fence and everything after it, byte for byte.
+    fence_and_body: &'a str,
+    /// Everything after the closing fence's line ending: the body.
+    body: &'a str,
+}
+
+fn split_frontmatter(content: &str) -> Option<FrontmatterBlock<'_>> {
+    let captures = FRONTMATTER_RE.captures(content)?;
+    let close = captures.name("close")?;
+    let ending = if content[..close.start()].ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    Some(FrontmatterBlock {
+        bom: captures.name("bom").map_or("", |capture| capture.as_str()),
+        ending,
+        yaml: captures.name("yaml").map_or("", |capture| capture.as_str()),
+        fence_and_body: &content[close.start()..],
+        body: &content[close.end()..],
+    })
+}
+
+/// The body of a note exactly as written: everything after a leading BOM and
+/// after the frontmatter block. [`parse_frontmatter`] trims the body it reports
+/// for indexing, so a caller that must not disturb a byte of it reads it here.
+fn body_bytes(content: &str) -> &str {
+    match split_frontmatter(content) {
+        Some(block) => block.body,
+        None => content.strip_prefix('\u{feff}').unwrap_or(content),
+    }
 }
 
 pub fn extract_wikilinks(content: &str, context_window: usize) -> Vec<ExtractedLink> {
@@ -352,63 +398,105 @@ pub fn extract_frontmatter_tags(frontmatter: &Value) -> Vec<String> {
 /// Replaces the frontmatter `tags` key in place, leaving every other byte of
 /// the file untouched. The body, the other frontmatter keys, their order and the
 /// original line endings are preserved; the tag list itself is written as a
-/// block sequence (or `tags: []` when empty).
-pub fn set_frontmatter_tags(content: &str, tags: &[String]) -> String {
+/// block sequence (or `tags: []` when empty). A file without frontmatter gets one
+/// written in front of its unchanged content.
+///
+/// A file whose leading `---` block is not YAML key/value frontmatter is refused
+/// instead of rewritten — that block may be a horizontal rule at the top of the
+/// body — and so is frontmatter the line-based writer cannot splice a `tags` key
+/// into.
+pub fn set_frontmatter_tags(content: &str, tags: &[String]) -> Result<String, String> {
     let mut sorted = tags.to_vec();
     sorted.sort();
     sorted.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    let rendered = if sorted.is_empty() {
-        "tags: []".to_string()
-    } else {
-        let mut block = String::from("tags:\n");
-        for tag in &sorted {
-            block.push_str("  - ");
-            block.push_str(&yaml_scalar(tag));
-            block.push('\n');
+    let updated = match split_frontmatter(content) {
+        Some(block) => {
+            if !is_key_value_frontmatter(block.yaml) {
+                return Err(FRONTMATTER_NOT_KEY_VALUE.to_string());
+            }
+            let rendered = render_tag_list(&sorted, block.ending);
+            let yaml = replace_yaml_key(block.yaml, "tags", &rendered, block.ending);
+            let (bom, ending, tail) = (block.bom, block.ending, block.fence_and_body);
+            format!("{bom}---{ending}{yaml}{ending}{tail}")
         }
-        block.pop();
-        block
+        None => {
+            let (bom, body) = match content.strip_prefix('\u{feff}') {
+                Some(rest) => ("\u{feff}", rest),
+                None => ("", content),
+            };
+            let ending = line_ending(body);
+            let rendered = render_tag_list(&sorted, ending);
+            format!("{bom}---{ending}{rendered}{ending}---{ending}{body}")
+        }
     };
-    let Some(captures) = FRONTMATTER_RE.captures(content) else {
-        // No frontmatter yet: prepend one and keep the body byte-identical.
-        return format!("---\n{rendered}\n---\n\n{content}");
-    };
-    let yaml = captures.get(1).map_or("", |capture| capture.as_str());
-    let bom = if content.starts_with('\u{feff}') {
-        "\u{feff}"
-    } else {
-        ""
-    };
-    // `---\n` always precedes the captured YAML, so the remainder after the
-    // captured YAML starts with its closing fence and the untouched body.
-    let opening = bom.len() + 4;
-    let rest = &content[opening + yaml.len()..];
-    let new_yaml = replace_yaml_key(yaml, "tags", &rendered);
-    format!("{bom}---\n{new_yaml}{rest}")
+    if !only_tags_changed(content, &updated) {
+        return Err(FRONTMATTER_NOT_IN_PLACE.to_string());
+    }
+    Ok(updated)
+}
+
+/// Why a note whose leading `---` block is not YAML key/value frontmatter cannot
+/// take a tag update.
+const FRONTMATTER_NOT_KEY_VALUE: &str = "the note starts with a `---` block that is not YAML key/value frontmatter, so a tag update cannot tell its frontmatter from a horizontal rule in the body; fix or remove that block first";
+
+/// Why frontmatter the line-based writer cannot splice a `tags` key into is
+/// refused rather than rewritten.
+const FRONTMATTER_NOT_IN_PLACE: &str = "the note's YAML frontmatter is not a block mapping, so its tag list cannot be rewritten in place without changing other keys";
+
+/// Whether a `tags` key can be written into this frontmatter block: an empty
+/// block, or YAML that parses to a mapping. A scalar, a list or broken YAML at
+/// the top of a file is a body that only looks like frontmatter.
+fn is_key_value_frontmatter(yaml: &str) -> bool {
+    yaml.trim().is_empty()
+        || matches!(
+            serde_yaml::from_str::<serde_yaml::Value>(yaml),
+            Ok(serde_yaml::Value::Mapping(_))
+        )
+}
+
+/// The `tags` block for `sorted`, with the file's own line ending.
+fn render_tag_list(sorted: &[String], ending: &str) -> String {
+    if sorted.is_empty() {
+        return "tags: []".to_string();
+    }
+    let mut block = String::from("tags:");
+    for tag in sorted {
+        block.push_str(ending);
+        block.push_str("  - ");
+        block.push_str(&yaml_scalar(tag));
+    }
+    block
+}
+
+/// The first line ending in `text`, which is the file's own convention, or `\n`
+/// when the text has no line at all.
+fn line_ending(text: &str) -> &'static str {
+    match text.find('\n') {
+        Some(index) if text[..index].ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
 }
 
 /// Whether `after` differs from `before` only in the frontmatter `tags` list:
 /// the body is byte-identical and every other frontmatter key is unchanged.
 pub fn only_tags_changed(before: &str, after: &str) -> bool {
-    let (before_frontmatter, before_body) = parse_frontmatter(before);
-    let (after_frontmatter, after_body) = parse_frontmatter(after);
-    if before_body != after_body {
+    if body_bytes(before) != body_bytes(after) {
         return false;
     }
-    let mut before_rest = before_frontmatter.clone();
-    let mut after_rest = after_frontmatter;
-    if let Some(object) = before_rest.as_object_mut() {
+    let (mut before_frontmatter, _) = parse_frontmatter(before);
+    let (mut after_frontmatter, _) = parse_frontmatter(after);
+    if let Some(object) = before_frontmatter.as_object_mut() {
         object.remove("tags");
     }
-    if let Some(object) = after_rest.as_object_mut() {
+    if let Some(object) = after_frontmatter.as_object_mut() {
         object.remove("tags");
     }
-    before_rest == after_rest
+    before_frontmatter == after_frontmatter
 }
 
 /// Replaces one top-level YAML key (and its indented continuation lines) with
-/// `rendered`, or appends it when the key is absent.
-fn replace_yaml_key(yaml: &str, key: &str, rendered: &str) -> String {
+/// `rendered`, or appends it when the key is absent, in the file's line ending.
+fn replace_yaml_key(yaml: &str, key: &str, rendered: &str, ending: &str) -> String {
     let mut lines: Vec<&str> = yaml.lines().collect();
     let key_prefix = format!("{key}:");
     let mut replaced = false;
@@ -429,7 +517,7 @@ fn replace_yaml_key(yaml: &str, key: &str, rendered: &str) -> String {
     if !replaced {
         lines.push(rendered);
     }
-    lines.join("\n")
+    lines.join(ending)
 }
 
 /// YAML-safe single-line scalar for a tag.
@@ -1033,8 +1121,8 @@ pub fn breadcrumb_prefix(note_path: &str, note_title: &str, heading_path: &[Head
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_frontmatter_tags, extract_image_embeds, extract_tags, extract_wikilinks,
-        only_tags_changed, parse_frontmatter, set_frontmatter_tags,
+        body_bytes, extract_frontmatter_tags, extract_image_embeds, extract_tags,
+        extract_wikilinks, only_tags_changed, parse_frontmatter, set_frontmatter_tags,
     };
 
     #[test]
@@ -1096,7 +1184,7 @@ mod tests {
     fn set_frontmatter_tags_preserves_every_other_byte() {
         let content = "---\ncreated: 2026-01-01T00:00:00+00:00\ntags:\n  - space/old\n  - keep\nupdated: 2026-01-02T00:00:00+00:00\n---\n\n# Note\n\nBody #inline.\n";
         let updated =
-            set_frontmatter_tags(content, &["space/work".to_string(), "keep".to_string()]);
+            set_frontmatter_tags(content, &["space/work".to_string(), "keep".to_string()]).unwrap();
         assert!(updated.contains("created: 2026-01-01T00:00:00+00:00"));
         assert!(updated.contains("updated: 2026-01-02T00:00:00+00:00"));
         assert!(updated.ends_with("\n\n# Note\n\nBody #inline.\n"));
@@ -1113,7 +1201,7 @@ mod tests {
     #[test]
     fn set_frontmatter_tags_replaces_flow_lists_and_inserts_missing_keys() {
         let flow = "---\ntags: [a, b]\ntitle: T\n---\n\nBody\n";
-        let updated = set_frontmatter_tags(flow, &["c".to_string()]);
+        let updated = set_frontmatter_tags(flow, &["c".to_string()]).unwrap();
         assert!(only_tags_changed(flow, &updated));
         let (frontmatter, body) = parse_frontmatter(&updated);
         assert_eq!(
@@ -1124,18 +1212,22 @@ mod tests {
         assert_eq!(body, "Body\n");
 
         let missing = "---\ntitle: T\n---\n\nBody\n";
-        let updated = set_frontmatter_tags(missing, &["a".to_string()]);
+        let updated = set_frontmatter_tags(missing, &["a".to_string()]).unwrap();
         assert!(only_tags_changed(missing, &updated));
         assert!(updated.contains("tags:\n  - a"));
 
         let empty = "---\ntitle: T\n---\n\nBody\n";
-        assert!(set_frontmatter_tags(empty, &[]).contains("tags: []"));
+        assert!(
+            set_frontmatter_tags(empty, &[])
+                .unwrap()
+                .contains("tags: []")
+        );
     }
 
     #[test]
     fn set_frontmatter_tags_creates_frontmatter_without_touching_the_body() {
         let content = "Plain body\n";
-        let updated = set_frontmatter_tags(content, &["space/work".to_string()]);
+        let updated = set_frontmatter_tags(content, &["space/work".to_string()]).unwrap();
         assert!(updated.ends_with(content));
         let (frontmatter, body) = parse_frontmatter(&updated);
         assert_eq!(
@@ -1145,16 +1237,163 @@ mod tests {
         assert_eq!(body, "Plain body\n");
     }
 
+    /// A note without frontmatter keeps every byte of its body, including the
+    /// blank lines it starts with and a body it ends without a line ending.
+    #[test]
+    fn set_frontmatter_tags_keeps_leading_blank_lines_of_a_body_without_frontmatter() {
+        let body = "#alpha #beta\n\nProse with a [[Target]] link.\n\n- one\n- two";
+        for content in [format!("\n{body}"), format!("\n\n\n{body}")] {
+            let updated = set_frontmatter_tags(&content, &["space/work".to_string()]).unwrap();
+            assert!(updated.ends_with(&content), "{updated:?}");
+            assert!(only_tags_changed(&content, &updated));
+            let (frontmatter, frontmatterless_body) = parse_frontmatter(&updated);
+            assert_eq!(
+                extract_frontmatter_tags(&frontmatter),
+                vec!["space/work".to_string()]
+            );
+            assert_eq!(frontmatterless_body, body);
+        }
+    }
+
+    #[test]
+    fn set_frontmatter_tags_keeps_a_crlf_body_and_the_files_line_endings() {
+        for bom in ["", "\u{feff}"] {
+            let content = format!(
+                "{bom}---\r\ncreated: 2026-01-01T00:00:00+00:00\r\ntags:\r\n  - space/old\r\n---\r\n\r\nBody line.\r\n"
+            );
+            let updated = set_frontmatter_tags(&content, &["space/work".to_string()]).unwrap();
+            assert!(only_tags_changed(&content, &updated));
+            // The old tag's last byte must not survive the rewrite, and the
+            // whole file keeps one line ending behind its byte order mark.
+            let without_bom = updated.strip_prefix('\u{feff}').unwrap_or(&updated);
+            assert!(
+                !without_bom.replace("\r\n", "").contains('\n'),
+                "{updated:?}"
+            );
+            assert!(
+                updated.ends_with("\r\n---\r\n\r\nBody line.\r\n"),
+                "{updated:?}"
+            );
+            let (frontmatter, body) = parse_frontmatter(&updated);
+            assert_eq!(
+                extract_frontmatter_tags(&frontmatter),
+                vec!["space/work".to_string()]
+            );
+            assert_eq!(
+                frontmatter["created"],
+                serde_json::json!("2026-01-01T00:00:00+00:00")
+            );
+            assert_eq!(body, "Body line.\r\n");
+        }
+    }
+
+    #[test]
+    fn set_frontmatter_tags_keeps_a_byte_order_mark_out_of_the_body() {
+        let content = "\u{feff}Plain body\n";
+        let updated = set_frontmatter_tags(content, &["space/work".to_string()]).unwrap();
+        assert!(updated.starts_with("\u{feff}---\n"), "{updated:?}");
+        assert!(updated.ends_with("Plain body\n"), "{updated:?}");
+        assert!(only_tags_changed(content, &updated));
+        let (frontmatter, body) = parse_frontmatter(&updated);
+        assert_eq!(
+            extract_frontmatter_tags(&frontmatter),
+            vec!["space/work".to_string()]
+        );
+        assert_eq!(body, "Plain body\n");
+    }
+
+    #[test]
+    fn set_frontmatter_tags_writes_into_an_empty_frontmatter_block() {
+        for content in ["---\n---\n\nBody\n", "---\r\n---\r\n\r\nBody\r\n"] {
+            let updated = set_frontmatter_tags(content, &["space/work".to_string()]).unwrap();
+            assert!(only_tags_changed(content, &updated));
+            // The empty block takes the tag list; a second block is not written.
+            assert_eq!(updated.matches("---").count(), 2, "{updated:?}");
+            let (frontmatter, body) = parse_frontmatter(&updated);
+            assert_eq!(
+                extract_frontmatter_tags(&frontmatter),
+                vec!["space/work".to_string()]
+            );
+            assert!(body.starts_with("Body"), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn set_frontmatter_tags_writes_frontmatter_in_front_of_an_empty_file() {
+        let updated = set_frontmatter_tags("", &["space/work".to_string()]).unwrap();
+        assert_eq!(updated, "---\ntags:\n  - space/work\n---\n");
+        assert!(only_tags_changed("", &updated));
+    }
+
+    #[test]
+    fn set_frontmatter_tags_keeps_a_body_that_starts_with_a_horizontal_rule() {
+        let content = "---\n\nProse after a horizontal rule.\n";
+        let updated = set_frontmatter_tags(content, &["space/work".to_string()]).unwrap();
+        assert_eq!(
+            updated,
+            format!("---\ntags:\n  - space/work\n---\n{content}")
+        );
+        assert!(only_tags_changed(content, &updated));
+        assert_eq!(body_bytes(&updated), content);
+    }
+
+    #[test]
+    fn set_frontmatter_tags_refuses_a_block_that_only_looks_like_frontmatter() {
+        // A note whose body opens with `---` lines the bridge cannot read as
+        // key/value frontmatter: a tag update cannot tell it from a horizontal
+        // rule around body text, so it says so instead of rewriting the note.
+        for content in [
+            "---\nProse between two rules.\n---\n\nMore prose.\n",
+            "---\n- one\n- two\n---\n\nBody\n",
+            "---\ntitle: [unclosed\n---\n\nBody\n",
+        ] {
+            let error = set_frontmatter_tags(content, &["space/work".to_string()])
+                .expect_err("the block is not key/value frontmatter");
+            assert!(error.contains("not YAML key/value frontmatter"), "{error}");
+        }
+    }
+
+    #[test]
+    fn set_frontmatter_tags_refuses_frontmatter_it_cannot_rewrite_in_place() {
+        let content = "---\n{created: 2026-01-01T00:00:00+00:00}\n---\n\nBody\n";
+        let error = set_frontmatter_tags(content, &["space/work".to_string()])
+            .expect_err("a flow mapping cannot take another line");
+        assert!(error.contains("not a block mapping"), "{error}");
+    }
+
     #[test]
     fn only_tags_changed_rejects_body_and_key_changes() {
         let before = "---\ntags:\n  - a\nupdated: 1\n---\n\nBody\n";
         let tags_only = "---\ntags:\n  - b\nupdated: 1\n---\n\nBody\n";
         let timestamp_moved = "---\ntags:\n  - b\nupdated: 2\n---\n\nBody\n";
         let body_changed = "---\ntags:\n  - b\nupdated: 1\n---\n\nOther\n";
+        let body_gained_a_blank_line = "---\ntags:\n  - b\nupdated: 1\n---\n\n\nBody\n";
+        let frontmatter_gained_a_key = "---\ntags:\n  - b\nupdated: 1\ncreated: 2\n---\n\nBody\n";
 
         assert!(only_tags_changed(before, tags_only));
         assert!(!only_tags_changed(before, timestamp_moved));
         assert!(!only_tags_changed(before, body_changed));
+        assert!(!only_tags_changed(before, body_gained_a_blank_line));
+        assert!(!only_tags_changed(before, frontmatter_gained_a_key));
+    }
+
+    /// The body is compared as written: a blank line the update adds or drops is
+    /// a body change, and so is a leading blank line of a note without
+    /// frontmatter.
+    #[test]
+    fn only_tags_changed_compares_body_bytes_including_blank_lines() {
+        assert!(!only_tags_changed("\nBody\n", "Body\n"));
+        assert!(!only_tags_changed("Body\n", "\nBody\n"));
+        assert!(!only_tags_changed("\n\nBody\n", "\nBody\n"));
+        assert!(only_tags_changed("\nBody\n", "\nBody\n"));
+        assert!(only_tags_changed(
+            "\nBody\n",
+            "---\ntags:\n  - a\n---\n\nBody\n"
+        ));
+        assert!(!only_tags_changed(
+            "\nBody\n",
+            "---\ntags:\n  - a\n---\nBody\n"
+        ));
     }
 
     #[test]

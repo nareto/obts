@@ -5998,6 +5998,90 @@ mod relocation_tests {
         assert!(tagged.ends_with("# By link\n"), "{tagged}");
     }
 
+    /// The first line of a note may be blank and the note may carry no
+    /// frontmatter at all: adding frontmatter keeps every body byte, so the
+    /// batch tags it like any other note, and asking again changes nothing.
+    #[tokio::test]
+    async fn a_batch_tags_a_note_without_frontmatter_that_starts_with_a_blank_line() {
+        const BODY: &str = "\n#alpha #beta\n\nProse with a [[Target]] link.\n\n- one\n- two";
+        const PATH: &str = "Notes/Inbox/Leading blank line.md";
+        let fixture = fixture(move_and_edit_policy_with_tags()).await;
+        add_file(
+            &fixture,
+            "Notes/Inbox/Plain.md",
+            "---\ntags:\n  - space/old\n---\n\n# Plain\n\nBody\n",
+        )
+        .await;
+        add_file(&fixture, PATH, BODY).await;
+
+        async fn tag_both(
+            fixture: &Fixture,
+            plain: &str,
+            leading_blank_line: &str,
+        ) -> crate::batch_api::ApplyVaultChangesResponse {
+            let mut items = Vec::new();
+            for path in [plain, leading_blank_line] {
+                items.push(batch_item(serde_json::json!({
+                    "op": "update_tags",
+                    "id": path,
+                    "add": ["space/work"],
+                    "expected_revision": revision_of(fixture, path).await,
+                })));
+            }
+            fixture
+                .service
+                .apply_vault_changes(&fixture.auth, batch_request(items))
+                .await
+                .expect("the batch tags both notes")
+        }
+
+        let response = tag_both(&fixture, "Notes/Inbox/Plain.md", PATH).await;
+        assert_eq!(response.status, "applied");
+        assert_eq!(response.items_applied, 2);
+        assert_eq!(response.summary.added_tags.get("space/work"), Some(&2));
+        let plain =
+            std::fs::read_to_string(fixture.root.path().join("Notes/Inbox/Plain.md")).unwrap();
+        assert!(plain.contains("  - space/work"), "{plain}");
+        let tagged = std::fs::read_to_string(fixture.root.path().join(PATH)).unwrap();
+        assert_eq!(tagged, format!("---\ntags:\n  - space/work\n---\n{BODY}"));
+
+        // The same batch again is a no-op: both files keep the bytes the first
+        // one wrote.
+        let again = tag_both(&fixture, "Notes/Inbox/Plain.md", PATH).await;
+        assert_eq!(again.status, "applied");
+        assert_eq!(again.items_applied, 2);
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("Notes/Inbox/Plain.md")).unwrap(),
+            plain
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join(PATH)).unwrap(),
+            tagged
+        );
+    }
+
+    #[tokio::test]
+    async fn a_single_file_tag_update_accepts_a_note_that_starts_with_a_blank_line() {
+        const BODY: &str = "\n\n#alpha #beta\n\nProse with a [[Target]] link.";
+        const PATH: &str = "Notes/Inbox/Leading blank lines.md";
+        let fixture = fixture(move_and_edit_policy_with_tags()).await;
+        add_file(&fixture, PATH, BODY).await;
+        let revision = revision_of(&fixture, PATH).await;
+
+        let response = fixture
+            .service
+            .update_vault_file_tags(
+                &fixture.auth,
+                tag_request(PATH, &["space/work"], &[], Some(&revision)),
+            )
+            .await
+            .expect("the tag update keeps every body byte");
+
+        assert_eq!(response.tags, vec!["space/work".to_string()]);
+        let tagged = std::fs::read_to_string(fixture.root.path().join(PATH)).unwrap();
+        assert_eq!(tagged, format!("---\ntags:\n  - space/work\n---\n{BODY}"));
+    }
+
     #[tokio::test]
     async fn a_selection_is_refused_on_every_rights_write() {
         let fixture = fixture(delete_policy()).await;

@@ -5862,7 +5862,8 @@ fn apply_markdown_tag_update(
         let normalized = crate::authorization::normalize_tag(tag);
         crate::authorization::add_unique_tag(&mut tags, &normalized);
     }
-    let updated = crate::markdown::set_frontmatter_tags(content, &tags);
+    let updated = crate::markdown::set_frontmatter_tags(content, &tags)
+        .map_err(|reason| WriteError::InvalidUpdate { reason })?;
     if !crate::markdown::only_tags_changed(content, &updated) {
         return Err(WriteError::InvalidUpdate {
             reason: "the tag update would change more than the tags list".to_string(),
