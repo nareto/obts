@@ -2615,7 +2615,15 @@ mod tests {
                 .request("long-command", serde_json::Value::Null)
                 .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // "busy" is the in-flight request holding the filesystem, so wait for that
+        // state instead of giving the task time to reach it.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !headless.filesystem_busy() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request should hold the filesystem before status is read");
         let busy = app.clone().oneshot(Request::post("/mcp").header("content-type", "application/json").header("authorization", "Bearer synthetic-status-token").body(Body::from(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_status","arguments":{}}}"#)).unwrap()).await.unwrap();
         let busy_body = busy.into_body().collect().await.unwrap().to_bytes();
         let busy_json: serde_json::Value = serde_json::from_slice(&busy_body).unwrap();
