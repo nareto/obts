@@ -47,16 +47,12 @@ export class SseStream {
     }));
   }
 
-  async until(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (!predicate()) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new Error(`Timed out waiting for stream state; body so far: ${JSON.stringify(this.body)}`);
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, Math.min(remaining, 50));
-        this.waiters.push(() => { clearTimeout(timer); resolve(); });
-      });
-    }
+  /**
+   * Waits until the stream reaches a state. Every transition it can observe wakes the waiters, so
+   * there is no sampling interval and no deadline: the only clock is the suite's hang guard.
+   */
+  async until(predicate: () => boolean): Promise<void> {
+    while (!predicate()) await new Promise<void>((resolve) => { this.waiters.push(resolve); });
   }
 
   async frameCount(count: number): Promise<SseFrame[]> {
@@ -91,6 +87,9 @@ export class DashboardHarness {
     const writes = { count: 0 };
     const server = await createObtsServer({ dataDir, sessionSecret: 'synthetic-dashboard-signing-key' }, {
       ...options,
+      // Background sampling stays off unless a case asks for it, so no harness can tear its own
+      // data root down while a sampler is still running. A case that is about readiness opts in.
+      readiness: { autoStart: false, ...options.readiness },
       metadataPersistence: {
         ...options.metadataPersistence,
         writeFile: async (file, data) => {

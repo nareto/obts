@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { OperationalLog } from '../src/server/operationalLog.js';
 import { Browser, DashboardHarness } from './helpers/dashboardHttpHarness.js';
+import { eventually } from './helpers/eventually.js';
 
 const harness = new DashboardHarness();
 afterEach(async () => {
@@ -88,8 +89,8 @@ describe('dashboard readiness observation', () => {
   });
 
   it('samples once at startup outside any request and again on the timer', async () => {
-    const f = await owner({ readiness: { intervalMs: 60_000 } });
-    await vi.waitFor(() => expect(f.server.readiness.view().completedAtMs).not.toBeNull());
+    const f = await owner({ readiness: { autoStart: true, intervalMs: 60_000 } });
+    await eventually(() => f.server.readiness.view().completedAtMs !== null);
     expect((await f.dashboard()).health).toMatchObject({ state: 'verified' });
   });
 
