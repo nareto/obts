@@ -817,6 +817,39 @@ try {
     } finally { release(); }
   });
 
+  await scenario('a dashboard snapshot during a slow review load keeps its elapsed time', async ({page, fixture, navigate}) => {
+    await navigate('Conflicts');
+    let release;
+    const gate = new Promise(resolve => release = resolve);
+    let requests = 0;
+    await page.route('**/api/v1/vaults/sample-vault/conflicts/sample-conflict', async route => {
+      requests++;
+      await gate;
+      await route.fulfill({status: 200, json: fixture.review});
+    });
+    try {
+      const pending = page.waitForRequest('**/api/v1/vaults/sample-vault/conflicts/sample-conflict');
+      await page.locator('.conflict-queue-list').getByRole('button', {name: 'Review', exact: true}).first().click();
+      await pending;
+      await page.clock.runFor(5000);
+      const loading = page.locator('.conflict-loading');
+      await expect(loading).toContainText('Still loading… 5 s');
+      // A snapshot requested after the review supersedes it, so the review is requested again; the counter carries on.
+      const restarted = page.waitForRequest('**/api/v1/vaults/sample-vault/conflicts/sample-conflict');
+      const refreshed = page.waitForResponse(response => response.url().endsWith('/dashboard'));
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await page.clock.runFor(100);
+      await refreshed;
+      await restarted;
+      await page.clock.runFor(1000);
+      await expect(loading).toContainText(/Still loading… [5-9] s/);
+      assert.equal(requests, 2, 'the superseded review is requested once more');
+      release();
+      await expect(page.locator('.conflict-workbench')).toBeVisible();
+      await expect(page.locator('.conflict-loading')).toHaveCount(0);
+    } finally { release(); }
+  }, {prepare: async ({page}) => { await page.clock.install(); }});
+
   await scenario('a delayed review cannot resurrect a conflict invalidated by polling', async ({page, fixture, navigate}) => {
     await navigate('Conflicts');
     let release;
@@ -1981,10 +2014,11 @@ try {
     const legend = page.locator('.diff-source-legend');
     await expect(legend).toBeVisible();
     const legendBox = await legend.boundingBox();
-    assert.ok(legendBox && legendBox.height <= 60, `legend stays one readable row (${legendBox?.height}px)`);
+    assert.ok(legendBox && legendBox.height <= 80, `legend stays compact (${legendBox?.height}px)`);
     const note = page.locator('.legend-note');
     const noteBox = await note.boundingBox();
     assert.ok(noteBox && noteBox.height <= 32, `legend note is not squeezed into a tall column (${noteBox?.height}px)`);
+    assert.ok(noteBox && legendBox && noteBox.x + noteBox.width <= legendBox.x + legendBox.width + 1, 'legend note is fully visible, not clipped');
     await expect(page.locator('.conflict-resolution-toolbar')).toBeVisible();
     await expect(page.getByRole('button', {name: 'Review result', exact: true})).toBeVisible();
     await page.setViewportSize({width: 320, height: 800});

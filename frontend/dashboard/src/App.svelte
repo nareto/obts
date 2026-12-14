@@ -1548,7 +1548,10 @@
         const pendingRestart = interruptedReview;
         if (pendingRestart && selectedConflictId === pendingRestart.conflictId && conflicts.some((conflict) => conflict.conflict_id === pendingRestart.conflictId)) {
           // The snapshot superseded the pending request; start a fresh one against the newer snapshot.
-          void (pendingRestart.refresh ? refreshConflictReview(pendingRestart.conflictId) : loadReview(pendingRestart.conflictId));
+          // Keep the original start time so the elapsed counter does not jump back to zero on every snapshot.
+          void (pendingRestart.refresh
+            ? refreshConflictReview(pendingRestart.conflictId, pendingRestart.startedAt)
+            : loadReview(pendingRestart.conflictId, pendingRestart.startedAt));
         }
         dashboardStatusCurrent = true;
         lastRefreshed = new Date().toLocaleTimeString();
@@ -1820,8 +1823,8 @@
     }
   }
 
-  function loadReview(conflictId: string) {
-    return loadReviewRequest(conflictId, false);
+  function loadReview(conflictId: string, startedAt?: number) {
+    return loadReviewRequest(conflictId, false, startedAt);
   }
 
   function stopReviewSlowTimer() {
@@ -1856,7 +1859,7 @@
     return currentRequest(requestedVaultId, epoch) && request.generation === reviewRequestGeneration && selectedConflictId === request.conflictId;
   }
 
-  async function loadReviewRequest(conflictId: string, refresh: boolean): Promise<void> {
+  async function loadReviewRequest(conflictId: string, refresh: boolean, continuedFrom?: number): Promise<void> {
     if (!vaultId || !session) return;
     const requestedVaultId = vaultId;
     const key = `${requestedVaultId}:${conflictId}`;
@@ -1876,7 +1879,7 @@
     reviewError = null;
     if (refresh) actionError = '';
     review = review?.conflict.conflict_id === conflictId ? { ...review, stale: true } : null;
-    const startedAt = Date.now();
+    const startedAt = continuedFrom ?? Date.now();
     const request: ReviewRequest = { key, conflictId, refresh, startedAt, generation, promise: Promise.resolve() };
     reviewLoading = { conflictId, refresh, startedAt, generation };
     armReviewSlowTimer(startedAt);
@@ -1977,12 +1980,12 @@
   }
 
   /** Registered with the scheduler: live updates it causes (such as its own refresh event) queue behind it. */
-  function refreshConflictReview(conflictId: string) {
-    return tracked(() => refreshConflictReviewNow(conflictId));
+  function refreshConflictReview(conflictId: string, startedAt?: number) {
+    return tracked(() => refreshConflictReviewNow(conflictId, startedAt));
   }
 
-  function refreshConflictReviewNow(conflictId: string) {
-    return loadReviewRequest(conflictId, true);
+  function refreshConflictReviewNow(conflictId: string, startedAt?: number) {
+    return loadReviewRequest(conflictId, true, startedAt);
   }
 
   function openConflictFromList(conflict: DashboardConflict) {

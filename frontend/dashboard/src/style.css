@@ -4658,16 +4658,12 @@ pre {
 
   .diff-source-legend {
     top: var(--app-header-height, 56px);
-    flex-wrap: nowrap;
-    overflow-x: auto;
-  }
-
-  .diff-source-legend > * {
-    flex: 0 0 auto;
+    gap: 4px 8px;
   }
 
   .diff-source-legend .legend-note {
-    white-space: nowrap;
+    flex: 1 1 100%;
+    font-size: 11px;
   }
 
   .conflict-review-header {
