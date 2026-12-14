@@ -5128,12 +5128,15 @@ describe('Phase 1 sync without conflict resolution', () => {
       }
     };
 
-    const originalSnapshot = server.store.snapshot.bind(server.store);
+    const originalSnapshotVersioned = server.store.snapshotVersioned.bind(server.store);
     let injectReadinessRace = false;
     let raceInjected = false;
     let syncing: ReturnType<typeof plugin.syncOnce> | null = null;
-    server.store.snapshot = async () => {
-      const snapshot = await originalSnapshot();
+    // The readiness probe reads the versioned snapshot, so the race is injected there: hooking the
+    // plain snapshot left the probe answered while the vault was still quiescent, and the case's
+    // readiness half never sampled inside the paused transition it is about.
+    server.store.snapshotVersioned = async () => {
+      const snapshot = await originalSnapshotVersioned();
       if (injectReadinessRace && !raceInjected) {
         raceInjected = true;
         syncing = plugin.syncOnce();
@@ -5166,6 +5169,10 @@ describe('Phase 1 sync without conflict resolution', () => {
     injectReadinessRace = true;
     try {
       const ready = await fetch(`${baseUrl}/health/ready`);
+      // The probe is what started the concurrent sync, and it was answered while the main ref had
+      // moved and the metadata commit was still held, which is the window this case is about.
+      expect(raceInjected).toBe(true);
+      expect(paused).toBe(true);
       expect(ready.status).toBe(200);
       expect((await ready.json()) as Json).toMatchObject({ checks: { persistent_state: true } });
       expect((await server.store.snapshot()).vaults.find((vault) => vault.vault_id === admin.vaultId)?.status).toBe('active');
@@ -5185,7 +5192,7 @@ describe('Phase 1 sync without conflict resolution', () => {
     } finally {
       releaseRefUpdate();
       server.git.updateRef = originalUpdateRef;
-      server.store.snapshot = originalSnapshot;
+      server.store.snapshotVersioned = originalSnapshotVersioned;
       holdTransferPolls = false;
       releaseTransferPolls();
       globalThis.fetch = originalFetch;
