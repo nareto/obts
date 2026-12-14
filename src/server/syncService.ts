@@ -3105,6 +3105,14 @@ export class SyncService {
   }
 
   private async conflictReviewPaths(conflict: DeepReadonly<ConflictRecord>): Promise<ConflictReviewPath[]> {
+    // Only a complete analysis is cached: the fallback for missing commits is recomputed on every request.
+    if (
+      !(await this.git.commitExists(conflict.vault_id, conflict.base_commit)) ||
+      !(await this.git.commitExists(conflict.vault_id, conflict.current_main)) ||
+      !(await this.git.commitExists(conflict.vault_id, conflict.device_commit))
+    ) {
+      return fallbackConflictReviewPaths(conflict.affected_paths, new Map(), new Map(), new Map());
+    }
     const key = conflictReviewPathsCacheKey(conflict);
     const cached = this.conflictReviewPathCache.get(key);
     if (cached !== undefined) return cloneConflictReviewPaths(cached);
@@ -3123,13 +3131,6 @@ export class SyncService {
   }
 
   private async computeConflictReviewPaths(conflict: DeepReadonly<ConflictRecord>): Promise<ConflictReviewPath[]> {
-    if (
-      !(await this.git.commitExists(conflict.vault_id, conflict.base_commit)) ||
-      !(await this.git.commitExists(conflict.vault_id, conflict.current_main)) ||
-      !(await this.git.commitExists(conflict.vault_id, conflict.device_commit))
-    ) {
-      return fallbackConflictReviewPaths(conflict.affected_paths, new Map(), new Map(), new Map());
-    }
     const [baseBlobs, currentBlobs, deviceBlobs] = await Promise.all([
       this.blobOidMap(conflict.vault_id, conflict.base_commit),
       this.blobOidMap(conflict.vault_id, conflict.current_main),

@@ -813,27 +813,38 @@ describe('conflict review analysis cache', () => {
 
   it('does not cache a failed computation', async () => {
     const { git, sync, conflict } = await cacheFixture();
-    const changedPaths = vi.spyOn(git, 'changedPaths');
-    const originalCommitExists = git.commitExists.bind(git);
+    const originalChangedPaths = git.changedPaths.bind(git);
     let remainingFailures = 1;
-    const commitExists = vi.spyOn(git, 'commitExists').mockImplementation(async (vaultId, commit) => {
+    const changedPaths = vi.spyOn(git, 'changedPaths').mockImplementation(async (vaultId, base, commit) => {
       if (remainingFailures > 0) {
         remainingFailures -= 1;
         throw new Error('transient git failure');
       }
-      return await originalCommitExists(vaultId, commit);
+      return await originalChangedPaths(vaultId, base, commit);
     });
     const failedConflict: ConflictRecord = { ...conflict, conflict_id: 'conf_failed' };
     const outcomes = await Promise.allSettled([reviewPaths(sync, failedConflict), reviewPaths(sync, failedConflict)]);
     expect(outcomes.map((outcome) => outcome.status)).toEqual(['rejected', 'rejected']);
-    expect(commitExists).toHaveBeenCalledTimes(1);
-    expect(changedPaths).not.toHaveBeenCalled();
+    // Both callers shared the one failed computation.
+    expect(changedPaths).toHaveBeenCalledTimes(2);
     const recovered = await reviewPaths(sync, failedConflict);
     expect(recovered).toHaveLength(1);
-    expect(commitExists).toHaveBeenCalledTimes(4);
-    expect(changedPaths).toHaveBeenCalledTimes(2);
+    expect(changedPaths).toHaveBeenCalledTimes(4);
     expect(await reviewPaths(sync, failedConflict)).toEqual(recovered);
-    expect(changedPaths).toHaveBeenCalledTimes(2);
+    expect(changedPaths).toHaveBeenCalledTimes(4);
+  });
+
+  it('does not cache the fallback for a conflict whose commits are missing', async () => {
+    const { git, sync, conflict } = await cacheFixture();
+    const changedPaths = vi.spyOn(git, 'changedPaths');
+    const commitExists = vi.spyOn(git, 'commitExists');
+    const missing: ConflictRecord = { ...conflict, conflict_id: 'conf_missing', device_commit: 'f'.repeat(40) };
+    const first = await reviewPaths(sync, missing);
+    const second = await reviewPaths(sync, missing);
+    expect(second).toEqual(first);
+    expect(first.map((group) => group.affected_paths)).toEqual([['note.md']]);
+    expect(changedPaths).not.toHaveBeenCalled();
+    expect(commitExists).toHaveBeenCalledTimes(6);
   });
 
   it('separates cached analyses by the conflict fields the analysis reads', async () => {
