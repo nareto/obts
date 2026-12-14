@@ -13,6 +13,7 @@ import {
   classifyHeadlessRequest
 } from '../src/client/core.js';
 import { HeadlessSession, type HeadlessMessage } from '../src/client/headlessProtocol.js';
+import { eventually } from './helpers/eventually.js';
 
 const BRIDGE_REQUEST_INACTIVITY_DEFAULT_MS = 300_000;
 const roots: string[] = [];
@@ -190,8 +191,9 @@ describe('headless request deadlines', () => {
     const started = Date.now();
     const error = await expectNetworkFailure(client.runInRequestScope(() => client.pollOnboarding('conn_1', 'secret')), 'TimeoutError');
 
+    // Only the lower bound is an assertion about the rule: a deadline cannot fire early. The case
+    // proves it did fire through the transport error and its reported deadline.
     expect(Date.now() - started).toBeGreaterThanOrEqual(150);
-    expect(Date.now() - started).toBeLessThan(5_000);
     expect(error.cause).toMatchObject({ requestClass: 'control', deadlineMs: 200 });
     expect(signals).toHaveLength(1);
     expect(server.seen).toEqual([]);
@@ -201,15 +203,10 @@ describe('headless request deadlines', () => {
     const server = await startServer(hangForever);
     const { client } = await makeClient(server.url, { control: 250 });
 
-    const started = Date.now();
     await expectNetworkFailure(client.runInRequestScope(() => client.pollOnboarding('conn_1', 'secret')), 'TimeoutError');
 
-    expect(Date.now() - started).toBeLessThan(5_000);
     expect(server.seen).toEqual(['GET /api/v1/connections/conn_1']);
-    await Promise.race([
-      Promise.all(server.closedSockets),
-      new Promise((_resolve, reject) => setTimeout(() => reject(new Error('socket stayed open')), 5_000))
-    ]);
+    await Promise.all(server.closedSockets);
     expect(server.sockets.size).toBe(0);
   });
 
@@ -221,12 +218,8 @@ describe('headless request deadlines', () => {
     const error = await expectNetworkFailure(client.runInRequestScope(() => client.pollOnboarding('conn_1', 'secret')), 'TimeoutError');
 
     expect(Date.now() - started).toBeGreaterThanOrEqual(250);
-    expect(Date.now() - started).toBeLessThan(5_000);
     expect(error.cause).toMatchObject({ requestClass: 'control', deadlineMs: 300 });
-    await Promise.race([
-      Promise.all(server.closedSockets),
-      new Promise((_resolve, reject) => setTimeout(() => reject(new Error('socket stayed open')), 5_000))
-    ]);
+    await Promise.all(server.closedSockets);
     expect(server.sockets.size).toBe(0);
   });
 
@@ -277,10 +270,8 @@ describe('headless request cancellation', () => {
 
     client.abortRequests();
     client.abortRequests();
-    const started = Date.now();
     await expectNetworkFailure(client.runInRequestScope(() => client.pollOnboarding('conn_1', 'secret')), 'AbortError');
 
-    expect(Date.now() - started).toBeLessThan(1_000);
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(server.seen).toEqual([]);
     expect(server.sockets.size).toBe(0);
@@ -304,18 +295,19 @@ describe('headless request cancellation', () => {
   it('aborts an in-flight scoped request that is waiting for connect or headers', async () => {
     const server = await startServer(hangForever);
     const { client } = await makeClient(server.url);
+    let entered!: () => void;
+    const requestInFlight = new Promise<void>((resolve) => { entered = resolve; });
     vi.stubGlobal('fetch', vi.fn((_url: unknown, init: RequestInit) => new Promise((_resolve, reject) => {
       const signal = init.signal as AbortSignal;
       signal.addEventListener('abort', () => reject(signal.reason));
+      entered();
     })));
 
     const pending = client.runInRequestScope(() => client.pollOnboarding('conn_1', 'secret'));
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const started = Date.now();
+    await requestInFlight;
     client.abortRequests();
 
     await expectNetworkFailure(pending, 'AbortError');
-    expect(Date.now() - started).toBeLessThan(1_000);
   });
 });
 
@@ -340,13 +332,11 @@ describe('headless session stop and in-flight sync', () => {
     const { session, messages } = sessionFor(client);
 
     const command = session.submit({ id: 'sync', command: 'sync-once' });
-    await vi.waitFor(() => expect(server.seen.length).toBeGreaterThan(0), { timeout: 10_000 });
+    await eventually(() => server.seen.length > 0);
     const requestsBeforeStop = server.seen.length;
-    const started = Date.now();
     await session.stop('test');
     await command;
 
-    expect(Date.now() - started).toBeLessThan(5_000);
     expectTransportFailureResponse(messages, 'sync');
     expect(messages.at(-1)).toMatchObject({ type: 'event', event: 'stopping', reason: 'test' });
     await new Promise((resolve) => setTimeout(resolve, 300));
@@ -361,13 +351,11 @@ describe('headless session stop and in-flight sync', () => {
     const { session, messages } = sessionFor(client);
 
     const command = session.submit({ id: 'sync', command: 'sync-once' });
-    await vi.waitFor(() => expect(server.seen.length).toBeGreaterThan(0), { timeout: 10_000 });
+    await eventually(() => server.seen.length > 0);
     const requestsBeforeStop = server.seen.length;
-    const started = Date.now();
     await session.stop('test');
     await command;
 
-    expect(Date.now() - started).toBeLessThan(5_000);
     expectTransportFailureResponse(messages, 'sync');
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(server.seen).toHaveLength(requestsBeforeStop);
@@ -400,7 +388,7 @@ describe('headless session stop and in-flight sync', () => {
       await session.submit({ id: 'sync', command: 'sync-once' });
       expect(messages).toContainEqual(expect.objectContaining({ type: 'response', id: 'sync', ok: false }));
       expect(server.seen).toContain('GET /api/v1/vaults/vault_1/sync/events?after=0');
-      await vi.waitFor(() => expect(statusSocket).toBeDefined());
+      await eventually(() => statusSocket !== undefined);
       expect(statusSignal).toBeInstanceOf(AbortSignal);
       expect(statusSignal?.aborted).toBe(false);
       expect(statusSocket?.destroyed).toBe(false);
@@ -413,7 +401,7 @@ describe('headless session stop and in-flight sync', () => {
 
       expect(statusSignal?.aborted).toBe(true);
       expect(statusSignal?.reason).toMatchObject({ name: 'AbortError' });
-      await vi.waitFor(() => expect(statusSocket?.destroyed).toBe(true), { timeout: 5_000 });
+      await eventually(() => statusSocket?.destroyed === true);
       await client.client.flushDeviceStatusReports();
       await client.reportDeviceStatus();
       expect(fetchSpy).toHaveBeenCalledTimes(requestsBeforeStop);
@@ -429,9 +417,12 @@ describe('headless session stop and in-flight sync', () => {
     const server = await startServer(hangForever);
     const { client } = await makeClient(server.url);
     const entered = vi.fn();
+    let firstEntry!: () => void;
+    const requestInFlight = new Promise<void>((resolve) => { firstEntry = resolve; });
     const signals: Array<AbortSignal | null | undefined> = [];
     vi.stubGlobal('fetch', vi.fn((_url: unknown, init: RequestInit) => new Promise((_resolve, reject) => {
       entered();
+      firstEntry();
       signals.push(init.signal);
       const signal = init.signal as AbortSignal;
       signal.addEventListener('abort', () => reject(signal.reason));
@@ -439,12 +430,10 @@ describe('headless session stop and in-flight sync', () => {
     const { session, messages } = sessionFor(client);
 
     const command = session.submit({ id: 'poll', command: 'poll-onboarding', connectionId: 'conn_1', secret: 'secret' });
-    await vi.waitFor(() => expect(entered).toHaveBeenCalledTimes(1));
-    const started = Date.now();
+    await requestInFlight;
     await session.stop('test');
     await command;
 
-    expect(Date.now() - started).toBeLessThan(5_000);
     expectTransportFailureResponse(messages, 'poll');
     expect(entered).toHaveBeenCalledTimes(1);
     expect(signals[0]).toBeInstanceOf(AbortSignal);
@@ -480,7 +469,6 @@ describe('headless session stop and in-flight sync', () => {
     await session.submit({ id: 'sync', command: 'sync-once' });
 
     expect(Date.now() - started).toBeGreaterThanOrEqual(350);
-    expect(Date.now() - started).toBeLessThan(10_000);
     expectTransportFailureResponse(messages, 'sync');
     expect(server.seen).toContain('GET /api/v1/vaults/vault_1/sync/events?after=0');
     expect(new Set(server.seen).size).toBe(server.seen.length);

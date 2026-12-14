@@ -185,10 +185,13 @@ describe('headless client protocol', () => {
     const blocked = new Promise<void>((resolve) => {
       release = resolve;
     });
+    let syncStarted!: () => void;
+    const started = new Promise<void>((resolve) => { syncStarted = resolve; });
     const order: string[] = [];
     const client = fakeClient({
       syncOnce: vi.fn(async () => {
         order.push('sync-start');
+        syncStarted();
         await blocked;
         order.push('sync-end');
         return { status: 'Synced' };
@@ -202,7 +205,7 @@ describe('headless client protocol', () => {
 
     const first = session.submit({ id: 1, command: 'sync-once' });
     const second = session.submit({ id: 2, command: 'read-state' });
-    await vi.waitFor(() => expect(order).toContain('sync-start'));
+    await started;
     expect(order).not.toContain('read-state');
     release();
     await Promise.all([first, second]);
