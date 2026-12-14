@@ -5,26 +5,18 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createObtsServer, type ObtsServer } from '../src/server/app.js';
+import { eventually } from './helpers/eventually.js';
 
 type ResponseBody = Record<string, unknown>;
 
-async function waitForUnattributedResidue(
-  server: ObtsServer,
-  vaultId: string,
-  cookie: string | string[] | undefined,
-  timeoutMs = 1_000
-): Promise<ResponseBody> {
-  const deadline = Date.now() + timeoutMs;
-  let latest: ResponseBody = {};
-  do {
+/** Waits until the background worker has recorded the residue verdict the case is about. */
+async function waitForUnattributedResidue(server: ObtsServer, vaultId: string, cookie: string | string[] | undefined): Promise<ResponseBody> {
+  return await eventually(async () => {
     const response = await server.app.inject({ method: 'GET', url: `/api/v1/vault-deletions/${vaultId}`, headers: { cookie } });
     expect(response.statusCode).toBe(200);
-    latest = response.json() as ResponseBody;
-    if (latest.error_code === 'unattributed_residue') return latest;
-    const remaining = deadline - Date.now();
-    if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(10, remaining)));
-  } while (Date.now() < deadline);
-  return latest;
+    const latest = response.json() as ResponseBody;
+    return latest.error_code === 'unattributed_residue' ? latest : false;
+  });
 }
 
 describe('server-owned vault deletion lifecycle', () => {
@@ -44,7 +36,7 @@ describe('server-owned vault deletion lifecycle', () => {
       dataDir: join(root, 'server-data'),
       publicBaseUrl: 'http://127.0.0.1:0',
       sessionSecret: 'test-session-secret-with-enough-entropy'
-    });
+    }, { readiness: { autoStart: false } });
     const setup = await server.app.inject({
       method: 'POST',
       url: '/api/v1/setup',
@@ -88,12 +80,12 @@ describe('server-owned vault deletion lifecycle', () => {
     expect(accepted.statusCode).toBe(202);
     expect(accepted.json()).toMatchObject({ vault_id: vaultId, status: 'deleting', completed_at: null });
 
-    for (let attempt = 0; attempt < 50; attempt += 1) {
-      const status = await server.app.inject({ method: 'GET', url: '/api/v1/vault-deletions', headers: { cookie } });
+    const active = server;
+    await eventually(async () => {
+      const status = await active.app.inject({ method: 'GET', url: '/api/v1/vault-deletions', headers: { cookie } });
       const body = status.json() as { deletions: Array<ResponseBody> };
-      if (body.deletions[0]?.status === 'deleted') break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+      return body.deletions[0]?.status === 'deleted';
+    });
     const final = await server.app.inject({ method: 'GET', url: `/api/v1/vault-deletions/${vaultId}`, headers: { cookie } });
     expect(final.statusCode).toBe(200);
     const receipt = final.json() as ResponseBody;
@@ -115,7 +107,7 @@ describe('server-owned vault deletion lifecycle', () => {
 
   it('accepts deletion before a held admission drains and defers erasure until release', async () => {
     root = await mkdtemp(join(tmpdir(), 'obts-vault-delete-ordering-'));
-    server = await createObtsServer({ dataDir: join(root, 'server-data'), sessionSecret: 'test-session-secret-with-enough-entropy' });
+    server = await createObtsServer({ dataDir: join(root, 'server-data'), sessionSecret: 'test-session-secret-with-enough-entropy' }, { readiness: { autoStart: false } });
     const setup = await server.app.inject({
       method: 'POST',
       url: '/api/v1/setup',
@@ -148,16 +140,11 @@ describe('server-owned vault deletion lifecycle', () => {
 
     heldAdmission.release();
     heldAdmission = undefined;
-    let completed = false;
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      const status = await server.app.inject({ method: 'GET', url: `/api/v1/vault-deletions/${vaultId}`, headers: { cookie } });
-      if (status.statusCode === 200 && (status.json() as ResponseBody).status === 'deleted') {
-        completed = true;
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    expect(completed).toBe(true);
+    const active = server;
+    await eventually(async () => {
+      const status = await active.app.inject({ method: 'GET', url: `/api/v1/vault-deletions/${vaultId}`, headers: { cookie } });
+      return status.statusCode === 200 && (status.json() as ResponseBody).status === 'deleted';
+    });
     await expect(access(join(root, 'server-data', 'git', `${vaultId}.git`))).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(access(join(root, 'server-data', 'metadata', 'operation-history', vaultId))).rejects.toMatchObject({ code: 'ENOENT' });
   });
@@ -165,7 +152,11 @@ describe('server-owned vault deletion lifecycle', () => {
   it('resumes after Git erasure when later cleanup publication fails', async () => {
     root = await mkdtemp(join(tmpdir(), 'obts-vault-delete-resume-'));
     const dataDir = join(root, 'server-data');
-    server = await createObtsServer({ dataDir, sessionSecret: 'test-session-secret-with-enough-entropy' });
+    // The retry belongs to the worker; the case drives it instead of waiting out the production pause. The
+    // injected cleanup failure happens once, so the retry succeeds immediately.
+    server = await createObtsServer({ dataDir, sessionSecret: 'test-session-secret-with-enough-entropy' }, {
+      readiness: { autoStart: false }, vaultLifecycle: { retryDelayMs: 0 }
+    });
     const setup = await server.app.inject({
       method: 'POST',
       url: '/api/v1/setup',
@@ -180,12 +171,15 @@ describe('server-owned vault deletion lifecycle', () => {
       payload: { display_name: 'Resumable synthetic vault' }
     });
     const vaultId = (created.json() as { vault_id: string }).vault_id;
+    const active = server;
     const repository = join(dataDir, 'git', `${vaultId}.git`);
-    const originalCleanup = server.store.cleanupPersistenceTemps.bind(server.store);
+    const originalCleanup = active.store.cleanupPersistenceTemps.bind(active.store);
     let injected = true;
-    server.store.cleanupPersistenceTemps = async () => {
+    let phaseAtFailure: string | null = null;
+    active.store.cleanupPersistenceTemps = async () => {
       if (injected) {
         injected = false;
+        phaseAtFailure = (await active.store.snapshot()).deletion_jobs.find((candidate) => candidate.vault_id === vaultId)?.phase ?? null;
         throw new Error('synthetic cleanup failure after Git erasure');
       }
       await originalCleanup();
@@ -198,35 +192,16 @@ describe('server-owned vault deletion lifecycle', () => {
       payload: { confirmation: `DELETE ${vaultId}` }
     });
     expect(accepted.statusCode).toBe(202);
-    let sawErasingRetry = false;
-    for (let attempt = 0; attempt < 200; attempt += 1) {
-      const snapshot = await server.store.snapshot();
-      const job = snapshot.deletion_jobs.find((candidate) => candidate.vault_id === vaultId);
-      if (!job) break;
-      if (!injected && job.phase === 'erasing') {
-        sawErasingRetry = true;
-        await expect(lstat(repository)).rejects.toMatchObject({ code: 'ENOENT' });
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    expect(sawErasingRetry).toBe(true);
-    let completed = false;
-    for (let attempt = 0; attempt < 300; attempt += 1) {
-      const snapshot = await server.store.snapshot();
-      if (snapshot.deletion_receipts.some((receipt) => receipt.vault_id === vaultId)) {
-        completed = true;
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    expect(completed).toBe(true);
+    await eventually(() => !injected);
+    expect(phaseAtFailure).toBe('erasing');
+    await expect(lstat(repository)).rejects.toMatchObject({ code: 'ENOENT' });
+    await eventually(async () => (await active.store.snapshot()).deletion_receipts.some((receipt) => receipt.vault_id === vaultId));
   });
 
   it('keeps a deletion pending when its Git target was initially missing', async () => {
     root = await mkdtemp(join(tmpdir(), 'obts-vault-delete-missing-target-'));
     const dataDir = join(root, 'server-data');
-    server = await createObtsServer({ dataDir, sessionSecret: 'test-session-secret-with-enough-entropy' });
+    server = await createObtsServer({ dataDir, sessionSecret: 'test-session-secret-with-enough-entropy' }, { readiness: { autoStart: false } });
     const setup = await server.app.inject({
       method: 'POST',
       url: '/api/v1/setup',
@@ -250,8 +225,12 @@ describe('server-owned vault deletion lifecycle', () => {
       payload: { confirmation: `DELETE ${vaultId}` }
     });
     expect(accepted.statusCode).toBe(202);
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    const snapshot = await server.store.snapshot();
+    const active = server;
+    const snapshot = await eventually(async () => {
+      const latest = await active.store.snapshot();
+      const job = latest.deletion_jobs.find((candidate) => candidate.vault_id === vaultId);
+      return job?.error_code === 'storage_unavailable' ? latest : false;
+    });
     expect(snapshot.deletion_jobs.find((job) => job.vault_id === vaultId)).toMatchObject({
       phase: 'draining',
       error_code: 'storage_unavailable'
@@ -262,7 +241,7 @@ describe('server-owned vault deletion lifecycle', () => {
 
   it('rejects an admission whose durable check races barrier closure', async () => {
     root = await mkdtemp(join(tmpdir(), 'obts-vault-delete-admission-race-'));
-    server = await createObtsServer({ dataDir: join(root, 'server-data'), sessionSecret: 'test-session-secret-with-enough-entropy' });
+    server = await createObtsServer({ dataDir: join(root, 'server-data'), sessionSecret: 'test-session-secret-with-enough-entropy' }, { readiness: { autoStart: false } });
     const setup = await server.app.inject({
       method: 'POST',
       url: '/api/v1/setup',
@@ -309,7 +288,7 @@ describe('server-owned vault deletion lifecycle', () => {
   it('retains an unattributed transfer residue as pending across restart', async () => {
     root = await mkdtemp(join(tmpdir(), 'obts-vault-delete-restart-'));
     const dataDir = join(root, 'server-data');
-    server = await createObtsServer({ dataDir, sessionSecret: 'test-session-secret-with-enough-entropy' });
+    server = await createObtsServer({ dataDir, sessionSecret: 'test-session-secret-with-enough-entropy' }, { readiness: { autoStart: false } });
     const setup = await server.app.inject({
       method: 'POST',
       url: '/api/v1/setup',
@@ -335,7 +314,7 @@ describe('server-owned vault deletion lifecycle', () => {
     const pending = await waitForUnattributedResidue(server, vaultId, cookie);
     expect(pending).toMatchObject({ status: 'deleting', error_code: 'unattributed_residue' });
     await server.app.close();
-    server = await createObtsServer({ dataDir, sessionSecret: 'test-session-secret-with-enough-entropy' });
+    server = await createObtsServer({ dataDir, sessionSecret: 'test-session-secret-with-enough-entropy' }, { readiness: { autoStart: false } });
     const restored = await server.app.inject({ method: 'GET', url: `/api/v1/vault-deletions/${vaultId}`, headers: { cookie } });
     expect(restored.statusCode).toBe(200);
     expect(restored.json()).toMatchObject({ status: 'deleting' });
@@ -343,7 +322,7 @@ describe('server-owned vault deletion lifecycle', () => {
 
   it('keeps unknown targets indistinguishable before confirmation validation', async () => {
     root = await mkdtemp(join(tmpdir(), 'obts-vault-delete-scope-'));
-    server = await createObtsServer({ dataDir: join(root, 'server-data'), sessionSecret: 'test-session-secret-with-enough-entropy' });
+    server = await createObtsServer({ dataDir: join(root, 'server-data'), sessionSecret: 'test-session-secret-with-enough-entropy' }, { readiness: { autoStart: false } });
     const setup = await server.app.inject({
       method: 'POST',
       url: '/api/v1/setup',

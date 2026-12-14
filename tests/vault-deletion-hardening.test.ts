@@ -17,25 +17,29 @@ import {
   removeDeletionRootDirectoryChild,
   syncDeletionRoot
 } from '../src/server/deletionRoot.js';
-
-const sleep = async (ms: number) => await new Promise((resolve) => setTimeout(resolve, ms));
+import { eventually } from './helpers/eventually.js';
 
 /**
- * Waits until the background deletion worker has settled this vault: the job is either gone because
- * the deletion finished, or it carries the error code of the retry it recorded. A fixed sleep below
- * only says that nothing had happened yet, and on a shared four-core host the worker's own residue
- * classification takes longer than a few tens of milliseconds.
+ * Waits until the background deletion worker has settled this vault: the job is gone because the
+ * deletion finished, or it carries the error code of the retry it is waiting on (`errorCode` when the
+ * case asserts one). There is no deadline: on a loaded host the worker's own residue classification
+ * takes longer than any short budget, and a slow host must only make the wait longer.
  */
-async function settledDeletionSnapshot(server: ObtsServer, vaultId: string, timeoutMs = 60_000) {
-  const deadline = Date.now() + timeoutMs;
-  let snapshot = await server.store.snapshot();
-  while (Date.now() < deadline) {
+async function settledDeletion(server: ObtsServer, vaultId: string, errorCode?: string) {
+  return await eventually(async () => {
+    const snapshot = await server.store.snapshot();
     const job = snapshot.deletion_jobs.find((candidate) => candidate.vault_id === vaultId);
-    if (!job || job.error_code !== null) return snapshot;
-    await sleep(20);
-    snapshot = await server.store.snapshot();
-  }
-  return snapshot;
+    if (job === undefined) return snapshot;
+    return (errorCode === undefined ? job.error_code !== null : job.error_code === errorCode) ? snapshot : false;
+  });
+}
+
+/** Waits until the worker published the deletion receipt for this vault. */
+async function settledDeletionReceipt(server: ObtsServer, vaultId: string) {
+  return await eventually(async () => {
+    const snapshot = await server.store.snapshot();
+    return snapshot.deletion_receipts.some((receipt) => receipt.vault_id === vaultId);
+  });
 }
 
 const diagnosticReport = {
@@ -229,7 +233,7 @@ describe('vault deletion hardening', () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-delete-reconcile-'));
     roots.push(root);
     const dataDir = join(root, 'data');
-    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' });
+    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(server);
     const setup = await server.app.inject({ method: 'POST', url: '/api/v1/setup', payload: { username: 'owner', password: 'correct horse battery staple' } });
     const cookie = setup.headers['set-cookie'];
@@ -247,7 +251,7 @@ describe('vault deletion hardening', () => {
     });
     await server.app.close();
     servers.splice(servers.indexOf(server), 1);
-    const restarted = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' });
+    const restarted = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(restarted);
     const snapshot = await restarted.store.snapshot();
     expect(snapshot.deletion_jobs.some((job) => job.vault_id === vaultId)).toBe(true);
@@ -258,7 +262,7 @@ describe('vault deletion hardening', () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-startup-delete-gate-'));
     roots.push(root);
     const dataDir = join(root, 'data');
-    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' });
+    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(server);
     const setup = await server.app.inject({ method: 'POST', url: '/api/v1/setup', payload: { username: 'owner', password: 'correct horse battery staple' } });
     const cookie = setup.headers['set-cookie'];
@@ -277,7 +281,7 @@ describe('vault deletion hardening', () => {
     });
     await server.app.close();
     servers.splice(servers.indexOf(server), 1);
-    const restarted = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' });
+    const restarted = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(restarted);
     const snapshot = await restarted.store.snapshot();
     expect(snapshot.vaults.find((vault) => vault.vault_id === vaultId)?.root_commit).toBeNull();
@@ -288,7 +292,7 @@ describe('vault deletion hardening', () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-transfer-root-fault-'));
     roots.push(root);
     const dataDir = join(root, 'data');
-    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' });
+    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(server);
     const setup = await server.app.inject({ method: 'POST', url: '/api/v1/setup', payload: { username: 'owner', password: 'correct horse battery staple' } });
     const cookie = setup.headers['set-cookie'];
@@ -304,7 +308,7 @@ describe('vault deletion hardening', () => {
       method: 'DELETE', url: `/api/v1/vaults/${vaultId}`, headers: { cookie, 'x-obts-csrf': csrf }, payload: { confirmation: `DELETE ${vaultId}` }
     });
     expect(accepted.statusCode).toBe(202);
-    const snapshot = await settledDeletionSnapshot(server, vaultId);
+    const snapshot = await settledDeletion(server, vaultId);
     expect(snapshot.deletion_jobs.some((job) => job.vault_id === vaultId)).toBe(true);
     expect(snapshot.deletion_receipts.some((receipt) => receipt.vault_id === vaultId)).toBe(false);
     await expect(lstat(join(dataDir, 'git', `${vaultId}.git`))).resolves.toBeTruthy();
@@ -314,7 +318,7 @@ describe('vault deletion hardening', () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-transfer-unknown-'));
     roots.push(root);
     const dataDir = join(root, 'data');
-    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' });
+    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(server);
     const setup = await server.app.inject({ method: 'POST', url: '/api/v1/setup', payload: { username: 'owner', password: 'correct horse battery staple' } });
     const cookie = setup.headers['set-cookie'];
@@ -328,7 +332,7 @@ describe('vault deletion hardening', () => {
       method: 'DELETE', url: `/api/v1/vaults/${vaultId}`, headers: { cookie, 'x-obts-csrf': csrf }, payload: { confirmation: `DELETE ${vaultId}` }
     });
     expect(accepted.statusCode).toBe(202);
-    const snapshot = await settledDeletionSnapshot(server, vaultId);
+    const snapshot = await settledDeletion(server, vaultId);
     expect(snapshot.deletion_jobs.some((job) => job.vault_id === vaultId)).toBe(true);
     expect(snapshot.deletion_receipts.some((receipt) => receipt.vault_id === vaultId)).toBe(false);
     await expect(lstat(join(dataDir, 'git', `${vaultId}.git`))).resolves.toBeTruthy();
@@ -342,7 +346,7 @@ describe('vault deletion hardening', () => {
     await mkdir(outside, { recursive: true });
     const symlinkedGit = join(root, 'git-link');
     await symlink(outside, symlinkedGit);
-    await expect(createObtsServer({ dataDir, gitStoreDir: symlinkedGit, sessionSecret: 'hardening-test-session-secret' })).rejects.toThrow();
+    await expect(createObtsServer({ dataDir, gitStoreDir: symlinkedGit, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } })).rejects.toThrow();
   });
 
   it('rejects a target repository symlink and preserves the outside sentinel', async () => {
@@ -352,7 +356,7 @@ describe('vault deletion hardening', () => {
     const outside = join(root, 'outside-repository');
     await mkdir(outside, { recursive: true });
     await writeFile(join(outside, 'sentinel'), 'preserve');
-    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' });
+    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(server);
     const setup = await server.app.inject({ method: 'POST', url: '/api/v1/setup', payload: { username: 'owner', password: 'correct horse battery staple' } });
     const cookie = setup.headers['set-cookie'];
@@ -368,7 +372,7 @@ describe('vault deletion hardening', () => {
       method: 'DELETE', url: `/api/v1/vaults/${vaultId}`, headers: { cookie, 'x-obts-csrf': csrf }, payload: { confirmation: `DELETE ${vaultId}` }
     });
     expect(accepted.statusCode).toBe(202);
-    const snapshot = await settledDeletionSnapshot(server, vaultId);
+    const snapshot = await settledDeletion(server, vaultId);
     expect(snapshot.deletion_jobs.some((job) => job.vault_id === vaultId)).toBe(true);
     expect(snapshot.deletion_receipts.some((receipt) => receipt.vault_id === vaultId)).toBe(false);
     expect(await readFile(join(outside, 'sentinel'), 'utf8')).toBe('preserve');
@@ -378,7 +382,7 @@ describe('vault deletion hardening', () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-diagnostic-admission-'));
     roots.push(root);
     const dataDir = join(root, 'data');
-    const server = await createObtsServer({ dataDir, diagnosticIngestEnabled: true, sessionSecret: 'hardening-test-session-secret' });
+    const server = await createObtsServer({ dataDir, diagnosticIngestEnabled: true, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(server);
     const setup = await server.app.inject({ method: 'POST', url: '/api/v1/setup', payload: { username: 'owner', password: 'correct horse battery staple' } });
     const cookie = setup.headers['set-cookie'];
@@ -422,7 +426,8 @@ describe('vault deletion hardening', () => {
     );
     await mutationEntered;
     const deletionPromise = server.lifecycle.beginDeletion({ ownerUserId: auth.user.user_id, vaultId, confirmation: `DELETE ${vaultId}` });
-    await sleep(40);
+    // Every metadata mutation queues behind the held diagnostic one, so the deletion's durable append
+    // cannot land before the release below whatever order the two reach the store in.
     const durableBeforeRelease = JSON.parse(await readFile(join(dataDir, 'metadata', 'phase1.json'), 'utf8')) as { deletion_receipts: unknown[] };
     expect(durableBeforeRelease.deletion_receipts).toHaveLength(0);
     releaseMutation();
@@ -430,17 +435,13 @@ describe('vault deletion hardening', () => {
     const deletion = await deletionPromise;
     expect(deletion.status).toBe('deleting');
     mutateSpy.mockRestore();
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      if ((await server.store.snapshot()).deletion_receipts.some((receipt) => receipt.vault_id === vaultId)) break;
-      await sleep(10);
-    }
-    expect((await server.store.snapshot()).deletion_receipts.some((receipt) => receipt.vault_id === vaultId)).toBe(true);
+    await settledDeletionReceipt(server, vaultId);
   });
 
   it('rejects stale device admission after deletion closes the barrier', async () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-diagnostic-late-admission-'));
     roots.push(root);
-    const server = await createObtsServer({ dataDir: join(root, 'data'), diagnosticIngestEnabled: true, sessionSecret: 'hardening-test-session-secret' });
+    const server = await createObtsServer({ dataDir: join(root, 'data'), diagnosticIngestEnabled: true, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(server);
     const setup = await server.app.inject({ method: 'POST', url: '/api/v1/setup', payload: { username: 'owner', password: 'correct horse battery staple' } });
     const cookie = setup.headers['set-cookie'];
@@ -461,7 +462,7 @@ describe('vault deletion hardening', () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-transfer-malformed-session-'));
     roots.push(root);
     const dataDir = join(root, 'data');
-    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' });
+    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(server);
     const { vaultId, cookie, csrf } = await createSessionVault(server, 'malformed transfer');
     const sessionDir = join(dataDir, 'transfers', 'trn_malformed');
@@ -474,7 +475,7 @@ describe('vault deletion hardening', () => {
       method: 'DELETE', url: `/api/v1/vaults/${vaultId}`, headers: { cookie, 'x-obts-csrf': csrf }, payload: { confirmation: `DELETE ${vaultId}` }
     });
     expect(accepted.statusCode).toBe(202);
-    const snapshot = await settledDeletionSnapshot(server, vaultId);
+    const snapshot = await settledDeletion(server, vaultId, 'unattributed_residue');
     expect(snapshot.deletion_receipts.some((receipt) => receipt.vault_id === vaultId)).toBe(false);
     expect(snapshot.deletion_jobs.find((job) => job.vault_id === vaultId)?.error_code).toBe('unattributed_residue');
     await expect(lstat(join(dataDir, 'transfers', 'trn_malformed', 'session.json'))).resolves.toBeTruthy();
@@ -486,7 +487,7 @@ describe('vault deletion hardening', () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-transfer-owner-marker-'));
     roots.push(root);
     const dataDir = join(root, 'data');
-    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' });
+    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(server);
     const { vaultId, cookie, csrf } = await createSessionVault(server, 'transfer owner marker');
     const auth = await addSyntheticDevice(server, vaultId);
@@ -506,7 +507,7 @@ describe('vault deletion hardening', () => {
       method: 'DELETE', url: `/api/v1/vaults/${vaultId}`, headers: { cookie, 'x-obts-csrf': csrf }, payload: { confirmation: `DELETE ${vaultId}` }
     });
     expect(accepted.statusCode).toBe(202);
-    const snapshot = await settledDeletionSnapshot(server, vaultId);
+    const snapshot = await settledDeletion(server, vaultId, 'unattributed_residue');
     expect(snapshot.deletion_receipts.some((receipt) => receipt.vault_id === vaultId)).toBe(false);
     expect(snapshot.deletion_jobs.find((job) => job.vault_id === vaultId)?.error_code).toBe('unattributed_residue');
     await expect(lstat(join(dataDir, 'transfers', created.descriptor.transfer_id))).resolves.toBeTruthy();
@@ -524,7 +525,7 @@ describe('vault deletion hardening', () => {
       const root = await mkdtemp(join(tmpdir(), `obts-temp-${label}-`));
       roots.push(root);
       const dataDir = join(root, 'data');
-      const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' });
+      const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
       servers.push(server);
       const { vaultId, cookie, csrf } = await createSessionVault(server, `temp ${label}`);
       const name = label === 'merge-index' ? `merge-index-${vaultId}` : `quarantine-${vaultId}-${label}`;
@@ -535,11 +536,7 @@ describe('vault deletion hardening', () => {
         method: 'DELETE', url: `/api/v1/vaults/${vaultId}`, headers: { cookie, 'x-obts-csrf': csrf }, payload: { confirmation: `DELETE ${vaultId}` }
       });
       expect(accepted.statusCode).toBe(202);
-      let snapshot = await server.store.snapshot();
-      for (let attempt = 0; attempt < 100 && snapshot.deletion_jobs.find((job) => job.vault_id === vaultId)?.error_code !== 'unattributed_residue'; attempt += 1) {
-        await sleep(10);
-        snapshot = await server.store.snapshot();
-      }
+      const snapshot = await settledDeletion(server, vaultId, 'unattributed_residue');
       expect(snapshot.deletion_receipts.some((receipt) => receipt.vault_id === vaultId)).toBe(false);
       expect(snapshot.deletion_jobs.find((job) => job.vault_id === vaultId)?.error_code).toBe('unattributed_residue');
       await expect(lstat(tempDir)).resolves.toBeTruthy();
@@ -553,7 +550,7 @@ describe('vault deletion hardening', () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-git-unknown-residue-'));
     roots.push(root);
     const dataDir = join(root, 'data');
-    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' });
+    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(server);
     const { vaultId, cookie, csrf } = await createSessionVault(server, 'unknown Git residue');
     await writeFile(join(dataDir, 'git', 'unknown-material'), 'sentinel');
@@ -561,7 +558,7 @@ describe('vault deletion hardening', () => {
       method: 'DELETE', url: `/api/v1/vaults/${vaultId}`, headers: { cookie, 'x-obts-csrf': csrf }, payload: { confirmation: `DELETE ${vaultId}` }
     });
     expect(accepted.statusCode).toBe(202);
-    const snapshot = await settledDeletionSnapshot(server, vaultId);
+    const snapshot = await settledDeletion(server, vaultId, 'unattributed_residue');
     expect(snapshot.deletion_receipts.some((receipt) => receipt.vault_id === vaultId)).toBe(false);
     expect(snapshot.deletion_jobs.find((job) => job.vault_id === vaultId)?.error_code).toBe('unattributed_residue');
     await expect(lstat(join(dataDir, 'git', 'unknown-material'))).resolves.toBeTruthy();
@@ -572,7 +569,7 @@ describe('vault deletion hardening', () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-git-matching-residue-'));
     roots.push(root);
     const dataDir = join(root, 'data');
-    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' });
+    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(server);
     const { vaultId, cookie, csrf } = await createSessionVault(server, 'matching Git residue');
     const foreign = await server.app.inject({
@@ -585,21 +582,13 @@ describe('vault deletion hardening', () => {
       method: 'DELETE', url: `/api/v1/vaults/${vaultId}`, headers: { cookie, 'x-obts-csrf': csrf }, payload: { confirmation: `DELETE ${vaultId}` }
     });
     expect(accepted.statusCode).toBe(202);
-    let blockedSnapshot = await server.store.snapshot();
-    for (let attempt = 0; attempt < 200 && blockedSnapshot.deletion_jobs.find((job) => job.vault_id === vaultId)?.error_code !== 'unattributed_residue'; attempt += 1) {
-      await sleep(10);
-      blockedSnapshot = await server.store.snapshot();
-    }
+    const blockedSnapshot = await settledDeletion(server, vaultId, 'unattributed_residue');
     expect(blockedSnapshot.deletion_receipts.some((receipt) => receipt.vault_id === vaultId)).toBe(false);
     expect(blockedSnapshot.deletion_jobs.find((job) => job.vault_id === vaultId)?.error_code).toBe('unattributed_residue');
     await expect(lstat(unknownRepository)).resolves.toBeTruthy();
     await expect(lstat(join(dataDir, 'git', `${vaultId}.git`))).resolves.toBeTruthy();
     await rm(unknownRepository, { recursive: true, force: true });
-    for (let attempt = 0; attempt < 200; attempt += 1) {
-      if ((await server.store.snapshot()).deletion_receipts.some((receipt) => receipt.vault_id === vaultId)) break;
-      await sleep(10);
-    }
-    expect((await server.store.snapshot()).deletion_receipts.some((receipt) => receipt.vault_id === vaultId)).toBe(true);
+    await settledDeletionReceipt(server, vaultId);
     await expect(lstat(join(dataDir, 'git', `${foreignVaultId}.git`))).resolves.toBeTruthy();
   });
 
@@ -683,7 +672,7 @@ describe('vault deletion hardening', () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-device-self-deletion-'));
     roots.push(root);
     const dataDir = join(root, 'data');
-    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' });
+    const server = await createObtsServer({ dataDir, sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(server);
     const { vaultId, cookie, csrf } = await createSessionVault(server, 'self endpoint');
     const tokenSecret = 'hardening-device-self-token';
@@ -739,19 +728,23 @@ describe('vault deletion hardening', () => {
   it('lets queued sync admission lose to deletion after the lock holder drains', async () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-sync-lock-deletion-'));
     roots.push(root);
-    const server = await createObtsServer({ dataDir: join(root, 'data'), sessionSecret: 'hardening-test-session-secret' });
+    const server = await createObtsServer({ dataDir: join(root, 'data'), sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(server);
     const { vaultId } = await createSessionVault(server, 'sync lock');
     let release!: () => void;
+    let entered!: () => void;
+    const holding = new Promise<void>((resolve) => { entered = resolve; });
     const held = new Promise<void>((resolve) => { release = resolve; });
-    const first = server.sync.runWithVaultLock(vaultId, async () => await held);
-    await sleep(10);
+    const first = server.sync.runWithVaultLock(vaultId, async () => { entered(); await held; });
+    await holding;
     const queued = server.sync.runWithVaultLock(vaultId, async () => undefined);
     const db = await server.store.snapshot();
     const user = db.users[0];
     if (!user) throw new Error('sync lock user missing');
     const deletion = server.lifecycle.beginDeletion({ ownerUserId: user.user_id, vaultId, confirmation: `DELETE ${vaultId}` });
-    await sleep(20);
+    // The queued admission is decided when the lock holder drains, so the barrier must already be
+    // closing by then; waiting for it is the state the case is about, not a budget for it.
+    await eventually(() => server.lifecycle.isBlocked(vaultId));
     release();
     await first;
     await expect(queued).rejects.toMatchObject({ code: 'vault_deleting' });
@@ -761,7 +754,7 @@ describe('vault deletion hardening', () => {
   it('keeps invalid receipts discoverable without throwing or reopening admission', async () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-receipt-invalid-'));
     roots.push(root);
-    const server = await createObtsServer({ dataDir: join(root, 'data'), sessionSecret: 'hardening-test-session-secret' });
+    const server = await createObtsServer({ dataDir: join(root, 'data'), sessionSecret: 'hardening-test-session-secret' }, { readiness: { autoStart: false } });
     servers.push(server);
     await server.store.mutate((db) => {
       db.deletion_receipts.push({

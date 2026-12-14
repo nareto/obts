@@ -10,6 +10,7 @@ import { createObtsServer, type ObtsServer } from '../src/server/app.js';
 import * as deletionRoot from '../src/server/deletionRoot.js';
 import { MetadataStore } from '../src/server/metadataStore.js';
 import { OperationHistoryStore } from '../src/server/operationHistoryStore.js';
+import { eventually } from './helpers/eventually.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => ({ ...await importOriginal<typeof fs>() }));
 
@@ -148,7 +149,7 @@ describe.each(['recovery', 'initial'])('operation history descriptor-relative %s
       headers: { cookie, 'x-obts-csrf': csrf }, payload: { confirmation: `DELETE ${vaultId}` }
     });
     expect(accepted.statusCode).toBe(202);
-    await vi.waitFor(() => expect(failed).toBe(true));
+    await eventually(() => failed);
     const pending = await server.store.snapshot();
     expect(pending.deletion_jobs.some((job) => job.vault_id === vaultId)).toBe(true);
     expect(pending.deletion_receipts).toEqual([]);
@@ -168,10 +169,7 @@ describe.each(['recovery', 'initial'])('operation history descriptor-relative %s
     });
     const restarted = await createObtsServer(options);
     servers.push(restarted);
-    await vi.waitFor(async () => {
-      const snapshot = await restarted.store.snapshot();
-      expect(snapshot.deletion_receipts.some((receipt) => receipt.vault_id === vaultId)).toBe(true);
-    });
+    await eventually(async () => (await restarted.store.snapshot()).deletion_receipts.some((receipt) => receipt.vault_id === vaultId));
     expect(parentSynced).toBe(true);
     expect((await restarted.store.snapshot()).operation_history_by_vault?.[vaultId]).toBeUndefined();
     await expect(restarted.store.findArchivedAttempt(vaultId, 'dev_deleted', 'attempt_deleted')).rejects.toThrow();

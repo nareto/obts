@@ -11,6 +11,7 @@ import { OperationHistoryStore } from '../src/server/operationHistoryStore.js';
 import { OperationalLog } from '../src/server/operationalLog.js';
 import { ReadinessSampler } from '../src/server/readinessSampler.js';
 import { commit, historyCheckpointFixture, manifest, multipart } from './helpers/historyCheckpointFixture.js';
+import { eventually } from './helpers/eventually.js';
 
 const roots: string[] = [];
 const servers: ObtsServer[] = [];
@@ -37,7 +38,7 @@ async function fixture(options: Parameters<typeof createObtsServer>[1] = {}) {
   roots.push(root);
   const f = await historyCheckpointFixture(root);
   await f.server.app.close();
-  f.server = await createObtsServer({ dataDir: root, sessionSecret: 'checkpoint-test-secret' }, options);
+  f.server = await createObtsServer({ dataDir: root, sessionSecret: 'checkpoint-test-secret' }, { readiness: { autoStart: false }, ...options });
   servers.push(f.server);
   const session = await f.server.app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: {
     username: 'owner', password: 'test-password-with-entropy'
@@ -184,7 +185,7 @@ it('server shutdown drains a real sync archive publication, closes ledger handle
   expect((await pushing).status).toBe('merged');
   await closing;
   expect(close).toHaveBeenCalledTimes(1);
-  f.server = await createObtsServer({ dataDir: f.root, sessionSecret: 'checkpoint-test-secret' });
+  f.server = await createObtsServer({ dataDir: f.root, sessionSecret: 'checkpoint-test-secret' }, { readiness: { autoStart: false } });
   servers.push(f.server);
   expect((await f.server.app.inject({ method: 'GET', url: '/health/ready' })).statusCode).toBe(200);
   expect(await f.server.store.exportOperationHistory(f.auth.vault.vault_id)).toEqual(expected);
@@ -221,7 +222,7 @@ it('missing acknowledged history blocks real readiness, diagnostics, history rea
   }
   await f.server.app.close();
   await rename(saved, ledgerPath(f));
-  f.server = await createObtsServer({ dataDir: f.root, sessionSecret: 'checkpoint-test-secret' });
+  f.server = await createObtsServer({ dataDir: f.root, sessionSecret: 'checkpoint-test-secret' }, { readiness: { autoStart: false } });
   servers.push(f.server);
   expect((await f.server.app.inject({ method: 'GET', url: '/health/ready' })).statusCode).toBe(200);
   expect(await f.server.store.exportOperationHistory(vaultId)).toEqual(rows);
@@ -255,7 +256,7 @@ it('redacts malformed historical JSON on real push failure and keeps readiness l
     expect([JSON.stringify(response), ready.body, diagnostic.body, ...logs].join('')).not.toContain(value);
   }
   await f.server.app.close();
-  f.server = await createObtsServer({ dataDir: f.root, sessionSecret: 'checkpoint-test-secret' });
+  f.server = await createObtsServer({ dataDir: f.root, sessionSecret: 'checkpoint-test-secret' }, { readiness: { autoStart: false } });
   servers.push(f.server);
   expect((await f.server.app.inject({ method: 'GET', url: '/health/ready' })).statusCode).toBe(200);
   expect(await f.server.store.exportOperationHistory(vaultId)).toEqual(rows);
@@ -309,9 +310,7 @@ it('vault deletion waits for active sync archival ownership before erasure and c
   expect(denied.statusCode).toBe(409);
   releaseOwner.resolve();
   expect((await pushing).status).toBe('merged');
-  await vi.waitFor(async () => {
-    expect((await f.server.store.snapshot()).deletion_receipts.some((receipt) => receipt.vault_id === vaultId)).toBe(true);
-  });
+  await eventually(async () => (await f.server.store.snapshot()).deletion_receipts.some((receipt) => receipt.vault_id === vaultId));
   const final = await f.server.store.snapshot();
   expect(final.sync_operations.filter((row) => row.vault_id === vaultId)).toEqual([]);
   expect(final.operation_history_by_vault?.[vaultId]).toBeUndefined();
@@ -321,7 +320,7 @@ it('vault deletion waits for active sync archival ownership before erasure and c
   await expect(access(join(f.root, 'metadata', 'operation-history', vaultId))).rejects.toMatchObject({ code: 'ENOENT' });
   await expect(access(f.server.git.repoPath(vaultId))).rejects.toMatchObject({ code: 'ENOENT' });
   await f.server.app.close();
-  f.server = await createObtsServer({ dataDir: f.root, sessionSecret: 'checkpoint-test-secret' });
+  f.server = await createObtsServer({ dataDir: f.root, sessionSecret: 'checkpoint-test-secret' }, { readiness: { autoStart: false } });
   servers.push(f.server);
   expect((await f.server.store.snapshot()).deletion_receipts).toEqual(final.deletion_receipts);
   expect((await f.server.store.snapshot()).vaults).toEqual([]);
