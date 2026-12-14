@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import git from 'isomorphic-git';
 import { publishRecoveryFixture } from './helpers/publishRecoveryFixture.js';
 import { commit, historyCheckpointFixture, manifest, multipart, refInventory } from './helpers/historyCheckpointFixture.js';
+import { eventually } from './helpers/eventually.js';
 
 import { NodeDataAdapter } from '../src/client/nodeDataAdapter.js';
 import { ObtsPluginClient, PluginBlockedError } from '../obsidian-plugin/src/core/client.js';
@@ -6962,8 +6963,13 @@ describe('Phase 1 sync without conflict resolution', () => {
       }
       return;
     }
-    let settled = await phone.syncOnce();
-    for (let attempt = 0; attempt < 3 && settled.status !== 'Synced'; attempt++) settled = await phone.syncOnce();
+    // The recovery parks the queued push behind the retired transfer, so an attempt can report
+    // Checking. How many that takes is the plugin's business: the case waits for the state instead
+    // of counting attempts, and any other status is an outcome it has to see, not retry.
+    const settled = await eventually(async () => {
+      const result = await phone.syncOnce();
+      return result.status === 'Ahead' || result.status === 'Checking' ? false : result;
+    });
     expect(settled.status).toBe('Synced');
     await mkdirp(join(phoneDir, 'new-local-empty'));
     const beforeDirectorySync = (await server.store.exportOperationHistory(admin.vaultId)).at(-1)!.operation_sequence!;
@@ -7446,9 +7452,14 @@ describe('Phase 1 sync without conflict resolution', () => {
     const deviceDir = join(root, 'pinned-device');
     await mkdirp(deviceDir);
     const device = await pairPlugin(admin, deviceDir, 'pinned-device');
+    // A sync that leaves a push queued reports Ahead or Checking and the next attempt picks it
+    // up, so the state the call sites wait for is settled, not a number of attempts. Any other
+    // status is an outcome the case has to see, not retry.
     const settle = async (plugin: ObtsPluginClient) => {
-      let settled = await plugin.syncOnce();
-      for (let attempt = 0; attempt < 3 && settled.status !== 'Synced'; attempt++) settled = await plugin.syncOnce();
+      const settled = await eventually(async () => {
+        const result = await plugin.syncOnce();
+        return result.status === 'Ahead' || result.status === 'Checking' ? false : result;
+      });
       expect(settled.status).toBe('Synced');
     };
 
