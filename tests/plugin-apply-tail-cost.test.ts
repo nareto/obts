@@ -237,5 +237,5 @@ describe('committed apply tail is proportional to the change', () => {
     expect(Buffer.from(await resumedCore.readBlobOid(localOid)).toString('utf8'))
       .toBe('local bytes that no watcher saw\n');
     expect((await resumedCore.readState()).last_error_code).toBe('conflict_review_required');
-  }, 120_000);
+  });
 });

@@ -101,7 +101,7 @@ describe('ancestry cost on a real repository', () => {
       expect(forward).toBeLessThanOrEqual(distance + 3);
       expect(backward).toBeLessThanOrEqual(distance + 3);
     }
-  }, 120_000);
+  });
 
   it('keeps the cursor guard bounded when the write advances the cursors by one commit', async () => {
     const { dir, core, commits } = await longHistory(1500);
@@ -131,5 +131,5 @@ describe('ancestry cost on a real repository', () => {
     const written = await core.readState();
     expect(written).toMatchObject({ local_main: tip, local_head: tip, server_device_ref: tip });
     expect(reads.reads).toBeLessThanOrEqual(16);
-  }, 120_000);
+  });
 });

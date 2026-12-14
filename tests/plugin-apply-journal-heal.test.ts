@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ObtsPluginClient } from '../src/client/core.js';
 import { MemoryDataAdapter } from './helpers/memoryDataAdapter.js';
@@ -22,6 +22,7 @@ const settings = { serverUrl: 'http://127.0.0.1:1', deviceName: 'heal-fixture' }
 const roots: string[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })));
 });
 
@@ -158,8 +159,10 @@ async function applyUntilSuspension(value: Vault, target: string, plan: CrashPla
       for (const [filePath, bytes] of Object.entries(plan.localEditAfterWrites)) {
         await writeFile(join(value.root, filePath), bytes);
       }
-      // Bundle identities are millisecond stamps; keep the tail's strictly newer.
-      await new Promise((resolve) => { setTimeout(resolve, 5); });
+      // Bundle identities are millisecond stamps, so the tail's must be stamped later. Move the clock
+      // instead of sleeping: how long the write above takes must not decide the identity order.
+      const realNow = Date.now;
+      vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 1000);
     };
     const updateRef = core.updateRef.bind(core);
     core.updateRef = async (ref: string, ...rest: any[]) => {
@@ -349,7 +352,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(evidence.receipt).toMatchObject({ reason: 'empty', size: 0, sha256: sha256('') });
     expect(await queuedBytes(core, 'note-b.md')).toBe(EDITED_AFTER_CRASH);
     expect(await fileBytes(join(value.root, 'keep.md'))).toBe(KEEP);
-  }, 60_000);
+  });
 
   it('case 2 resumes from truncated JSON and records the not_json class', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -366,7 +369,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     const evidence = await quarantineEvidence(value.root);
     expect(evidence.bytes).toBe(written);
     expect(evidence.receipt).toMatchObject({ reason: 'not_json', size: written.length, sha256: sha256(written) });
-  }, 60_000);
+  });
 
   it('case 3 resumes from a schema-invalid journal and records the schema class', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -383,7 +386,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     const evidence = await quarantineEvidence(value.root);
     expect(evidence.bytes).toBe(written);
     expect(evidence.receipt).toMatchObject({ reason: 'schema', sha256: sha256(written) });
-  }, 60_000);
+  });
 
   it('case 4 keeps a completed removal completed and archives its displaced preimage', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'gone.md': 'removed by the server\n', 'keep.md': KEEP });
@@ -402,7 +405,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(archived).toBe('removed by the server\n');
     expect(await fileBytes(value.journalPath)).toBeNull();
     expect((await quarantineEvidence(value.root)).names).toHaveLength(1);
-  }, 60_000);
+  });
 
   it('case 5 finishes a committed tail once the local edit is preserved, without bundle explosion', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -424,7 +427,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect((await core.readQueue()).status).toBe('queued_local');
     expect(await bundleIds(value.root)).toHaveLength(2);
     expect((await quarantineEvidence(value.root)).names).toHaveLength(1);
-  }, 60_000);
+  });
 
   it('case 6 retires a bundle-less planned journal only when nothing visible moved', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -451,7 +454,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(state.apply_validation_reason ?? null).toBeNull();
     expect(state.local_main).toBe(value.base);
     expect((await quarantineEvidence(value.root)).names).toHaveLength(1);
-  }, 60_000);
+  });
 
   it('case 7 stays blocked when a displaced preimage exists but no bundle does', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -501,7 +504,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     });
     expect((await quarantineEvidence(value.root)).names).toHaveLength(1);
     expect(await fileBytes(join(value.root, '.obts', 'recovery-displaced', applyId, `${encodeURIComponent('note-a.md')}.entry`))).toBeNull();
-  }, 60_000);
+  });
 
   it('case 8 blocks when two different qualifying identities own a verified bundle', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -535,7 +538,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await core.readState()).toMatchObject({ last_error_code: 'apply_journal_recovery_required' });
     expect(await bundleIds(value.root)).toHaveLength(2);
     expect((await quarantineEvidence(value.root)).names).toHaveLength(1);
-  }, 60_000);
+  });
 
   it('case 9 quarantines the same corrupt bytes once across restarts', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'keep.md': KEEP });
@@ -566,7 +569,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(evidence.names).toHaveLength(1);
     expect(evidence.bytes).toBe(written);
     expect(evidence.receipt).toMatchObject({ reason: 'not_json', sha256: sha256(written) });
-  }, 60_000);
+  });
 
   it('case 10 refuses a reconstruction whose locked identity has no verified bundle', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -591,7 +594,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await core.resolveRef('refs/heads/main')).toBe(value.base);
     expect(await core.resolveRef('refs/heads/local')).toBe(value.base);
     expect(await readdir(join(value.root, '.obts', 'recovery', authentic.recovery_bundle_id))).toContain('journal');
-  }, 60_000);
+  });
 
   it('case 11 keeps the latch and the active journal when the quarantine barrier fails', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -621,7 +624,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await fileBytes(value.journalPath)).toBeNull();
     expect(await fileBytes(join(value.root, 'note-a.md'))).toBe(NOTE_A_TARGET);
     expect((await quarantineEvidence(value.root)).names).toHaveLength(1);
-  }, 60_000);
+  });
 
   it('case 12 leaves a readable journal on the ordinary recovery path with no quarantine', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -636,7 +639,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await fileBytes(join(value.root, 'note-b.md'))).toBe(NOTE_B_TARGET);
     expect(await quarantineNames(value.root)).toHaveLength(0);
     expect(await core.readState()).toMatchObject({ last_error_code: null });
-  }, 60_000);
+  });
 
   it('case 13 admits a new apply after a successful heal', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -655,7 +658,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await fileBytes(join(value.root, 'note-later.md'))).toBe('a later delta\n');
     expect(await core.readState()).toMatchObject({ local_main: later, last_error_code: null });
     expect(await fileBytes(value.journalPath)).toBeNull();
-  }, 60_000);
+  });
 
   it('case 14 heals a torn journal on the first startup without losing local bytes', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -692,7 +695,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(state.status_label).not.toBe('Out of sync — local recovery required');
     expect((await quarantineEvidence(value.root)).bytes).toBe(written);
     expect((await core.readQueue()).changed_paths).toEqual([]);
-  }, 60_000);
+  });
 
   it('case 15 preserves a path the user edited after the crash and never overwrites it', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -715,7 +718,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect((await core.readQueue()).status).toBe('queued_local');
     expect(await fileBytes(value.journalPath)).toBeNull();
     expect(await core.readState()).toMatchObject({ status_label: 'Ahead', last_error_code: null });
-  }, 60_000);
+  });
 
   it('case 16 lets the explicit rebuild proceed past an unreadable journal after quarantining it', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -757,7 +760,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
       `${encodeURIComponent('note-a.md')}.entry`))).toBeNull();
     expect(await fileBytes(join(value.root, '.obts', 'recovery-displaced', 'apply_rebuild_escape_fixture',
       `${encodeURIComponent('note-a.md')}.entry`))).toBe(NOTE_A);
-  }, 60_000);
+  });
 
   it('case 17 lets the explicit reset proceed past an unreadable journal after quarantining it', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -787,7 +790,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await fileBytes(value.lockPath)).toBeNull();
     expect((await quarantineEvidence(value.root)).bytes).toBe(written);
     expect(await fileBytes(join(value.root, 'note-a.md'))).toBe(NOTE_A);
-  }, 60_000);
+  });
 
   it('case 18 never replays the lingering horizon of a settled apply and keeps a torn lock blocked', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -825,7 +828,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     });
     expect(await bundleIds(value.root)).toHaveLength(1);
     expect((await quarantineEvidence(value.root)).bytes).toBe(written);
-  }, 60_000);
+  });
 
   it('case 19 reconstructs an interrupted rebuild from its own rebuild bundle', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -844,7 +847,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await fileBytes(join(value.root, 'note-b.md'))).toBe(NOTE_B_TARGET);
     expect(await core.readState()).toMatchObject({ last_error_code: null });
     expect((await quarantineEvidence(value.root)).names).toHaveLength(1);
-  }, 60_000);
+  });
 
   it('case 20 resumes a readable interrupted rebuild that published a legacy pull_apply manifest', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -870,7 +873,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     const state = await core.readState();
     expect(state.last_error_code).toBeNull();
     expect(state.apply_validation_reason ?? null).toBeNull();
-  }, 60_000);
+  });
 
   it('case 21 retires a planned-phase tear even when an unrelated bundle exists', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -897,7 +900,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     const state = await core.readState();
     expect(state.last_error_code).toBeNull();
     expect((await quarantineEvidence(value.root)).bytes).toBe(written);
-  }, 60_000);
+  });
 
   it('case 22 blocks when the bundle naming the interrupted apply cannot be verified', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -928,7 +931,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await fileBytes(join(value.root, 'note-b.md'))).toBe(NOTE_B);
     expect(await readdir(join(value.root, '.obts', 'recovery', bundleId))).toContain('manifest.json');
     expect((await quarantineEvidence(value.root)).names).toHaveLength(1);
-  }, 60_000);
+  });
 
   it('case 23 refuses the no-mutation proof when the pending acknowledgement is unreadable', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -943,7 +946,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await fileBytes(value.journalPath)).toBe(written);
     expect(await core.readState()).toMatchObject({ last_error_code: 'apply_journal_recovery_required' });
     expect((await quarantineEvidence(value.root)).names).toHaveLength(1);
-  }, 60_000);
+  });
 
   it('case 24 heals on the next start after a kill between journal removal and the latch write', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -970,7 +973,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     const state = await core.readState();
     expect(state.last_error_code).toBeNull();
     expect(state.apply_validation_reason ?? null).toBeNull();
-  }, 60_000);
+  });
 
   it('case 25 lets the explicit rebuild drop an unparseable apply lock after quarantining', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -996,7 +999,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await fileBytes(value.lockPath)).toBeNull();
     expect((await quarantineEvidence(value.root)).bytes).toBe(written);
     await expect(core.acquireApplyLock('apply_after_escape')).resolves.toBeUndefined();
-  }, 60_000);
+  });
 
   it('case 26 never reuses a quarantine copy whose bytes do not match', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1020,7 +1023,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await fileBytes(join(value.root, '.obts', 'recovery-corrupt', fresh, 'apply-journal.json'))).toBe(written);
     expect(await fileBytes(join(staleDir, 'apply-journal.json'))).toBe(written.slice(0, 12));
     expect(await fileBytes(value.journalPath)).toBeNull();
-  }, 60_000);
+  });
 
   it('case 27 copies surviving journal siblings byte-exactly and sweeps stale partial staging', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1052,7 +1055,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await readdir(join(value.root, '.obts', 'recovery-corrupt'))).not.toContain(staleName);
     expect(await fileBytes(join(value.root, '.obts', tmpSibling))).toBe('{"phase": "writ');
     expect(await fileBytes(value.journalPath)).toBeNull();
-  }, 60_000);
+  });
 
   it('case 28 records an over-budget journal sibling as skipped instead of reading it', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1071,7 +1074,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(evidence.receipt).toMatchObject({ reason: 'not_json', skipped: [bigSibling] });
     expect(await fileBytes(join(value.root, '.obts', 'recovery-corrupt', evidence.names[0] as string, bigSibling))).toBeNull();
     expect(await fileBytes(value.journalPath)).toBeNull();
-  }, 60_000);
+  });
 
   it('case 29 clears the recorded validation reason when the replacement apply succeeds', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1098,7 +1101,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(state.local_main).toBe(target);
     expect(state.last_error_code).toBeNull();
     expect(state.apply_validation_reason ?? null).toBeNull();
-  }, 60_000);
+  });
 
   it('case 33 blocks an over-budget journal without quarantining it', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'keep.md': KEEP });
@@ -1115,7 +1118,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
       apply_validation_reason: 'recovery_state_corrupt'
     });
     expect(await quarantineNames(value.root)).toHaveLength(0);
-  }, 60_000);
+  });
 
   it('case 34 reconstructs an interrupted rebuild that published a legacy pull_apply manifest', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1137,7 +1140,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await fileBytes(join(value.root, 'note-b.md'))).toBe(NOTE_B_TARGET);
     expect(await core.readState()).toMatchObject({ last_error_code: null });
     expect((await quarantineEvidence(value.root)).names).toHaveLength(1);
-  }, 60_000);
+  });
 
   it('case 35 heals a torn apply whose vault kept local head ahead of main', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1192,7 +1195,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(state.apply_validation_reason ?? null).toBeNull();
     expect((await quarantineEvidence(value.root)).bytes).toBe(written);
     expect((await core.readQueue()).pending_commit).toBe(proposal);
-  }, 90_000);
+  });
 
   it('case 41 resumes a tear in a vault whose local head is ahead through the horizon', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1237,7 +1240,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(state.last_error_code).toBeNull();
     expect(state.apply_validation_reason ?? null).toBeNull();
     expect(await core.readBlobIfPresent(proposal, 'keep.md')).toBeInstanceOf(Buffer);
-  }, 60_000);
+  });
 
   it('case 36 retires a planned tear even when a settled tail bundle records the current main', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1283,7 +1286,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(state.apply_validation_reason ?? null).toBeNull();
     expect(state.local_main).toBe(firstTarget);
     expect((await quarantineEvidence(value.root)).bytes).toBe(written);
-  }, 90_000);
+  });
 
   it('case 37 never selects the settled rebuild whose target is its own base', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1319,7 +1322,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
       apply_validation_reason: 'recovery_state_corrupt',
       local_main: value.base
     });
-  }, 90_000);
+  });
 
   it('case 38 keeps a torn lock with no carrier and no bundle blocked instead of retiring', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'keep.md': KEEP });
@@ -1342,7 +1345,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await bundleIds(value.root)).toHaveLength(0);
     expect((await quarantineEvidence(value.root)).bytes).toBe(written);
     await expect(core.acquireApplyLock(journal.apply_id)).resolves.toBeUndefined();
-  }, 60_000);
+  });
 
   it('case 39 archives the pre-image the explicit escape abandons so a later tear still retires', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1376,7 +1379,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect((await quarantineEvidence(value.root)).bytes).toBeDefined();
     expect(await fileBytes(join(value.root, 'note-a.md'))).toBe(NOTE_A);
     expect(written.length).toBeGreaterThan(0);
-  }, 90_000);
+  });
 
   it('case 42 reuses an existing quarantine copy whose name carries a collision counter', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1396,7 +1399,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await quarantineNames(value.root)).toEqual([countered]);
     expect(await fileBytes(join(counteredDir, 'apply-journal.json'))).toBe(written);
     expect(await fileBytes(value.journalPath)).toBeNull();
-  }, 60_000);
+  });
 
   it('case 43 sources a reconstruction from the pre-write bundle, never from a later bundle of the same window', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1462,7 +1465,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
       apply_validation_reason: null
     });
     expect((await quarantineEvidence(value.root)).bytes).toBe(written);
-  }, 120_000);
+  });
 
   it('case 40 never treats an unreadable lock as an unparseable one', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'keep.md': KEEP });
@@ -1490,7 +1493,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     const { core: unparseable } = restart(value);
     await expect(unparseable.dropApplyLockWithoutIdentity()).resolves.toBe(true);
     expect(await fileBytes(value.lockPath)).toBeNull();
-  }, 60_000);
+  });
 
   it('case 44 heals a torn journal through a torn lock instead of dead-ending in apply_lock_active', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1520,7 +1523,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(state.apply_validation_reason ?? null).toBeNull();
     expect((await core.readQueue()).changed_paths).toEqual([]);
     expect((await quarantineEvidence(value.root)).bytes).toBe(written);
-  }, 120_000);
+  });
 
   it('case 45 lets the explicit rebuild clear an identity-less lock whose journal is gone', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'keep.md': KEEP });
@@ -1537,7 +1540,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await fileBytes(value.lockPath)).toBeNull();
     await expect(core.acquireApplyLock('apply_after_orphan_torn')).resolves.toBeUndefined();
     expect(await fileBytes(value.journalPath)).toBeNull();
-  }, 90_000);
+  });
 
   it('case 46 reconstructs and resumes when the horizon is the only carrier left', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1563,7 +1566,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(state.local_main).toBe(target);
     expect(state.last_error_code).toBeNull();
     expect((await quarantineEvidence(value.root)).bytes).toBe(written);
-  }, 120_000);
+  });
 
   it('case 47 archives an abandoned pre-image beside an unrelated same-identity archive so a later tear retires', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1601,7 +1604,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await fileBytes(value.journalPath)).toBeNull();
     expect(await fileBytes(value.lockPath)).toBeNull();
     expect((await second.readState()).last_error_code).toBeNull();
-  }, 120_000);
+  });
 
   it('case 48 blocks with a named code when the abandoned pre-image cannot be archived', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'keep.md': KEEP });
@@ -1625,7 +1628,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await fileBytes(join(value.root, '.obts', 'apply-displaced', escaped, entry))).toBe(NOTE_A);
     expect(await fileBytes(value.journalPath)).not.toBeNull();
     expect((await core.readState()).last_error_code).toBe('apply_journal_recovery_required');
-  }, 60_000);
+  });
 
   it('case 49 keeps the journal when the lock naming the window cannot be reclaimed', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'keep.md': KEEP });
@@ -1650,7 +1653,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
       apply_validation_reason: 'recovery_state_corrupt'
     });
     expect((await quarantineEvidence(value.root)).bytes).toBe(written);
-  }, 60_000);
+  });
 
   it('case 50 keeps the journal when a readable acknowledgement is still pending', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'keep.md': KEEP });
@@ -1670,7 +1673,7 @@ describe('unreadable apply journal containment and reconstruction', () => {
     expect(await fileBytes(value.journalPath)).toBe(written);
     expect(await core.readState()).toMatchObject({ last_error_code: 'apply_journal_recovery_required' });
     expect((await quarantineEvidence(value.root)).bytes).toBe(written);
-  }, 60_000);
+  });
 });
 
 describe('unreadable apply journal heal over the mobile adapter shape', () => {
@@ -1692,7 +1695,7 @@ describe('unreadable apply journal heal over the mobile adapter shape', () => {
     const names = await mobile.quarantine();
     expect(names).toHaveLength(1);
     expect(await mobile.read(`.obts/recovery-corrupt/${names[0]}/apply-journal.json`)).toBe(written);
-  }, 90_000);
+  });
 
   it('case 31 reconstructs and finishes the delta without native sync hooks', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1715,7 +1718,7 @@ describe('unreadable apply journal heal over the mobile adapter shape', () => {
     expect(JSON.parse((await mobile.read('.obts/pending-applied-ack.json')) as string))
       .toMatchObject({ target_main: target });
     expect(await mobile.quarantine()).toHaveLength(1);
-  }, 90_000);
+  });
 
   it('case 32 keeps the journal and the latch when publishing the quarantine fails', async () => {
     const value = await vault({ 'note-a.md': NOTE_A, 'note-b.md': NOTE_B, 'keep.md': KEEP });
@@ -1743,5 +1746,5 @@ describe('unreadable apply journal heal over the mobile adapter shape', () => {
     expect((await mobile.core.fsp.readdir('.obts/recovery-corrupt')).filter((name: string) => name.startsWith('.partial-')))
       .toHaveLength(0);
     expect(await mobile.read('note-a.md')).toBe(NOTE_A);
-  }, 90_000);
+  });
 });

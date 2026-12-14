@@ -585,4 +585,4 @@ it('finishes a real shared-headless own-push tick while status transport remains
     send.mockRestore();
     await f.close();
   }
-}, 120_000);
+});

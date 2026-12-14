@@ -366,7 +366,7 @@ describe('file footprint apply (OBTS-SYNC-DELTA-001)', () => {
     const queue = await value.core.readQueue();
     expect(queue.pending_commit).toMatch(/^[0-9a-f]{40}$/u);
     expect(await serverFile(value.core, queue.pending_commit, 'notes/c.md')).toBe('local concurrent bytes\n');
-  }, 120_000);
+  });
 
   it('retains differing elapsed horizons and falls back for stale hinted bytes', async () => {
     const value = await fixture();

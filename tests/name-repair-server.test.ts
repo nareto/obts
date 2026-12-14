@@ -111,7 +111,7 @@ describe('OBTS-DASH-NAME-001 name repair API', () => {
     expect(stale.json.error.code).toBe('stale_name_repair');
     const db = await server.store.snapshot();
     expect(db.sync_operations.filter((operation) => operation.operation_type === 'name_repair')).toEqual([]);
-  }, 60_000);
+  });
 
   it('rolls a prepared repair forward after main moved but metadata was not committed', async () => {
     await seedUnportableVault();
@@ -150,7 +150,7 @@ describe('OBTS-DASH-NAME-001 name repair API', () => {
     expect(db.audit_log.filter((entry) => entry.action === 'vault_name_repair_applied')).toHaveLength(1);
     const after = await post(`/api/v1/vaults/${vaultId}/name-repair/preview`, {});
     expect(after.renames).toEqual([]);
-  }, 60_000);
+  });
 
   it('blocks the vault when a prepared repair no longer matches its recorded decision', async () => {
     await seedUnportableVault();
@@ -182,5 +182,5 @@ describe('OBTS-DASH-NAME-001 name repair API', () => {
     const db = await server.store.snapshot();
     expect(db.vaults.find((vault) => vault.vault_id === vaultId)?.status).toBe('blocked_integrity');
     expect(db.vaults.find((vault) => vault.vault_id === vaultId)?.current_main).toBe(preview.expected_main);
-  }, 60_000);
+  });
 });

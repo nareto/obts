@@ -430,4 +430,4 @@ it('ignores a mailboxed block after the direct syncOnce clear before local captu
     await core.deviceStatusReporter.flush();
     await fixture.close();
   }
-}, 120_000);
+});

@@ -73,5 +73,5 @@ describe('committed tail scan-cache proof', () => {
     const localOid = (await core.listTreeBlobOids(localMain)).get(NOTE_PATH);
     expect(localOid).toMatch(/^[0-9a-f]{40}$/u);
     expect(Buffer.from(await core.readBlobOid(localOid)).toString('utf8')).toBe(localEdit);
-  }, 120_000);
+  });
 });
