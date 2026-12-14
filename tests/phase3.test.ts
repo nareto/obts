@@ -12,6 +12,13 @@ import { hashToken } from '../src/server/authService.js';
 import { OperationHistoryStore } from '../src/server/operationHistoryStore.js';
 import { MetadataStore } from '../src/server/metadataStore.js';
 
+// Fixture servers never start the readiness sampler: it samples on a timer, which puts
+// background Git work behind a case's own assertions and its teardown. Every readiness
+// assertion here asks `GET /health/ready`, and that route samples on demand.
+function createFixtureServer(overrides: Parameters<typeof createObtsServer>[0]): Promise<ObtsServer> {
+  return createObtsServer(overrides, { readiness: { autoStart: false } });
+}
+
 describe('Phase 3 deployable history state', () => {
   const roots: string[] = [];
   const checkpointServers: ObtsServer[] = [];
@@ -151,12 +158,12 @@ describe('Phase 3 deployable history state', () => {
   it('fails readiness when restored Git state has no matching metadata database', async () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-phase3-orphan-git-'));
     roots.push(root);
-    const server = await createObtsServer({ dataDir: root });
+    const server = await createFixtureServer({ dataDir: root });
     await server.git.initializeVault('vlt_orphan_restore');
     await server.app.close();
     await rm(join(root, 'metadata', 'phase1.json'));
 
-    const restored = await createObtsServer({ dataDir: root });
+    const restored = await createFixtureServer({ dataDir: root });
     const readiness = await restored.app.inject({ method: 'GET', url: '/health/ready' });
     expect(readiness.statusCode).toBe(503);
     expect(readiness.json()).toMatchObject({
@@ -169,7 +176,7 @@ describe('Phase 3 deployable history state', () => {
   it('blocks a restored vault whose Git repository permissions are unsafe', async () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-phase3-permissions-'));
     roots.push(root);
-    const server = await createObtsServer({ dataDir: root });
+    const server = await createFixtureServer({ dataDir: root });
     const vaultId = 'vlt_permission_restore';
     const currentMain = await server.git.initializeVault(vaultId);
     await server.store.mutate((db) => {
@@ -187,7 +194,7 @@ describe('Phase 3 deployable history state', () => {
     await server.app.close();
     await chmod(join(root, 'git', `${vaultId}.git`), 0o770);
 
-    const restored = await createObtsServer({ dataDir: root });
+    const restored = await createFixtureServer({ dataDir: root });
     try {
       expect((await restored.store.snapshot()).vaults[0]?.status).toBe('blocked_integrity');
       const readiness = await restored.app.inject({ method: 'GET', url: '/health/ready' });
@@ -205,7 +212,7 @@ describe('Phase 3 deployable history state', () => {
   it('keeps an integrity block until the local operator repair command validates repaired state', async () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-phase3-operator-repair-'));
     roots.push(root);
-    const server = await createObtsServer({ dataDir: root });
+    const server = await createFixtureServer({ dataDir: root });
     const vaultId = 'vlt_operator_repair';
     const currentMain = await server.git.initializeVault(vaultId);
     await server.store.mutate((db) => {
@@ -224,7 +231,7 @@ describe('Phase 3 deployable history state', () => {
 
     const repository = join(root, 'git', `${vaultId}.git`);
     await chmod(repository, 0o770);
-    const blocked = await createObtsServer({ dataDir: root });
+    const blocked = await createFixtureServer({ dataDir: root });
     expect((await blocked.store.snapshot()).vaults[0]?.status).toBe('blocked_integrity');
     await blocked.app.close();
 
@@ -255,7 +262,7 @@ describe('Phase 3 deployable history state', () => {
     expect(repaired).toMatchObject({ code: 0, stderr: '' });
     expect(JSON.parse(repaired.stdout)).toEqual({ vault_id: vaultId, status: 'active' });
 
-    const ready = await createObtsServer({ dataDir: root });
+    const ready = await createFixtureServer({ dataDir: root });
     try {
       expect((await ready.store.snapshot()).vaults[0]?.status).toBe('active');
       expect((await ready.app.inject({ method: 'GET', url: '/health/ready' })).statusCode).toBe(200);
@@ -270,7 +277,7 @@ describe('Phase 3 deployable history state', () => {
   it('fails readiness for restored persistent directories with non-owner access', async () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-phase3-directory-permissions-'));
     roots.push(root);
-    const server = await createObtsServer({ dataDir: root });
+    const server = await createFixtureServer({ dataDir: root });
     const vaultId = 'vlt_restrictive_permissions';
     const repository = join(root, 'git', `${vaultId}.git`);
     const currentMain = await server.git.initializeVault(vaultId);
@@ -291,7 +298,7 @@ describe('Phase 3 deployable history state', () => {
 
     const metadataDir = join(root, 'metadata');
     await chmod(metadataDir, 0o770);
-    const restored = await createObtsServer({ dataDir: root });
+    const restored = await createFixtureServer({ dataDir: root });
     try {
       const readiness = await restored.app.inject({ method: 'GET', url: '/health/ready' });
       expect(readiness.statusCode).toBe(503);
@@ -309,11 +316,11 @@ describe('Phase 3 deployable history state', () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-phase3-root-permissions-'));
     roots.push(root);
     const dataDir = join(root, 'data');
-    const server = await createObtsServer({ dataDir });
+    const server = await createFixtureServer({ dataDir });
     await server.app.close();
 
     await chmod(dataDir, 0o750);
-    const restored = await createObtsServer({ dataDir });
+    const restored = await createFixtureServer({ dataDir });
     try {
       const readiness = await restored.app.inject({ method: 'GET', url: '/health/ready' });
       expect(readiness.statusCode).toBe(503);
@@ -330,12 +337,12 @@ describe('Phase 3 deployable history state', () => {
   it('fails readiness when the restored metadata database allows group or other access', async () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-phase3-metadata-permissions-'));
     roots.push(root);
-    const server = await createObtsServer({ dataDir: root });
+    const server = await createFixtureServer({ dataDir: root });
     await server.app.close();
 
     const metadataFile = join(root, 'metadata', 'phase1.json');
     await chmod(metadataFile, 0o640);
-    const restored = await createObtsServer({ dataDir: root });
+    const restored = await createFixtureServer({ dataDir: root });
     try {
       const readiness = await restored.app.inject({ method: 'GET', url: '/health/ready' });
       expect(readiness.statusCode).toBe(503);
@@ -384,7 +391,7 @@ describe('Phase 3 deployable history state', () => {
     expect(persisted.sync_operations.every((row: { status: string }) => row.status === 'aborted')).toBe(true);
     expect(persisted.operation_history_by_vault[vaultId].pending_batch.rows).toHaveLength(2);
     for (let restart = 0; restart < 2; restart++) {
-      f.server = await createObtsServer({ dataDir: root, sessionSecret: 'checkpoint-test-secret' });
+      f.server = await createFixtureServer({ dataDir: root, sessionSecret: 'checkpoint-test-secret' });
       checkpointServers.push(f.server);
       try {
         expect((await f.server.app.inject({ method: 'GET', url: '/health/ready' })).statusCode).toBe(200);
@@ -456,7 +463,7 @@ describe('Phase 3 deployable history state', () => {
       return { path, db, rows, counts, refs, allRefs, retry };
     };
     const a = await capture('A');
-    f.server = await createObtsServer({ dataDir, sessionSecret: 'checkpoint-test-secret' });
+    f.server = await createFixtureServer({ dataDir, sessionSecret: 'checkpoint-test-secret' });
     checkpointServers.push(f.server);
     remote.server = f.server;
     const bCommit = await commit(remote, remoteCommit, { 'later.md': 'checkpoint B\n' });
@@ -492,7 +499,7 @@ describe('Phase 3 deployable history state', () => {
         expect(await refInventory(f)).toBe(checkpoint.allRefs);
         continue;
       }
-      f.server = await createObtsServer({ dataDir, sessionSecret: 'checkpoint-test-secret' });
+      f.server = await createFixtureServer({ dataDir, sessionSecret: 'checkpoint-test-secret' });
       checkpointServers.push(f.server);
       try {
         const ready = await f.server.app.inject({ method: 'GET', url: '/health/ready' });
@@ -552,7 +559,7 @@ describe('Phase 3 deployable history state', () => {
     roots.push(root);
     const sourceDir = join(root, 'source');
     const restoredDir = join(root, 'restored');
-    const source = await createObtsServer({ dataDir: sourceDir });
+    const source = await createFixtureServer({ dataDir: sourceDir });
     const vaultId = 'vlt_consistent_restore';
     const conflictId = 'conf_consistent_restore';
     const rootCommit = await source.git.initializeVault(vaultId);
@@ -639,7 +646,7 @@ describe('Phase 3 deployable history state', () => {
       '-d',
       `refs/obts/conflicts/${conflictId}/current`
     ]);
-    const restored = await createObtsServer({ dataDir: restoredDir });
+    const restored = await createFixtureServer({ dataDir: restoredDir });
     try {
       const readiness = await restored.app.inject({ method: 'GET', url: '/health/ready' });
       expect(readiness.statusCode).toBe(200);

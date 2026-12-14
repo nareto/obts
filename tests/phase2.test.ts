@@ -12,6 +12,13 @@ import type { MetadataDb } from '../src/server/metadataStore.js';
 
 type Json = Record<string, unknown>;
 
+// Fixture servers never start the readiness sampler: it samples on a timer, which puts
+// background Git work behind a case's own assertions and its teardown. A case about
+// readiness asks `GET /health/ready`, and that route samples on demand.
+function createFixtureServer(overrides: Parameters<typeof createObtsServer>[0]): Promise<ObtsServer> {
+  return createObtsServer(overrides, { readiness: { autoStart: false } });
+}
+
 async function operationHistory(server: ObtsServer, vaultId: string) {
   return await server.store.exportOperationHistory(vaultId);
 }
@@ -67,7 +74,7 @@ describe('Phase 2 dashboard conflict resolution', () => {
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'obts-phase2-'));
-    server = await createObtsServer({
+    server = await createFixtureServer({
       dataDir: join(root, 'server-data'),
       publicBaseUrl: 'http://127.0.0.1:0',
       sessionSecret: 'test-session-secret-with-enough-entropy'
@@ -319,7 +326,7 @@ describe('Phase 2 dashboard conflict resolution', () => {
     });
 
     await server.app.close();
-    server = await createObtsServer({
+    server = await createFixtureServer({
       dataDir: join(root, 'server-data'), publicBaseUrl: 'http://127.0.0.1:0',
       sessionSecret: 'test-session-secret-with-enough-entropy'
     });
@@ -1636,7 +1643,7 @@ describe('Phase 2 dashboard conflict resolution', () => {
       await rm(join(root, 'server-data'), { recursive: true });
       await cp(image, join(root, 'server-data'), { recursive: true });
     }
-    server = await createObtsServer({
+    server = await createFixtureServer({
       dataDir: join(root, 'server-data'),
       publicBaseUrl: 'http://127.0.0.1:0',
       sessionSecret: 'test-session-secret-with-enough-entropy'
@@ -1900,7 +1907,7 @@ describe('Phase 2 dashboard conflict resolution', () => {
     archiveHistory.mockRestore();
 
     await server.app.close();
-    server = await createObtsServer({
+    server = await createFixtureServer({
       dataDir: join(root, 'server-data'),
       publicBaseUrl: 'http://127.0.0.1:0',
       sessionSecret: 'test-session-secret-with-enough-entropy'
@@ -1984,7 +1991,7 @@ describe('Phase 2 dashboard conflict resolution', () => {
     expect((await fetch(`${baseUrl}/health/ready`)).status).toBe(200);
 
     await server.app.close();
-    server = await createObtsServer({
+    server = await createFixtureServer({
       dataDir: join(root, 'server-data'),
       publicBaseUrl: 'http://127.0.0.1:0',
       sessionSecret: 'test-session-secret-with-enough-entropy'
@@ -2034,7 +2041,7 @@ describe('Phase 2 dashboard conflict resolution', () => {
     archiveHistory.mockRestore();
 
     await server.app.close();
-    server = await createObtsServer({
+    server = await createFixtureServer({
       dataDir: join(root, 'server-data'),
       publicBaseUrl: 'http://127.0.0.1:0',
       sessionSecret: 'test-session-secret-with-enough-entropy'
@@ -2158,7 +2165,7 @@ describe('Phase 2 dashboard conflict resolution', () => {
     archiveHistory.mockRestore();
 
     await server.app.close();
-    server = await createObtsServer({
+    server = await createFixtureServer({
       dataDir: join(root, 'server-data'),
       publicBaseUrl: 'http://127.0.0.1:0',
       sessionSecret: 'test-session-secret-with-enough-entropy'

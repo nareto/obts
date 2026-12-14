@@ -30,6 +30,13 @@ import { parseChunkPushCreateRequest, parseDevicePushManifest } from '../src/sha
 
 type Json = Record<string, unknown>;
 
+// Fixture servers never start the readiness sampler: it samples on a timer, which puts
+// background Git work behind a case's own assertions and its teardown. A case about
+// readiness asks `GET /health/ready`, and that route samples on demand.
+function createFixtureServer(overrides: Parameters<typeof createObtsServer>[0]): Promise<ObtsServer> {
+  return createObtsServer(overrides, { readiness: { autoStart: false } });
+}
+
 class BrowserSession {
   cookie = '';
   csrf = '';
@@ -104,7 +111,7 @@ describe('Phase 1 sync without conflict resolution', () => {
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'obts-phase1-'));
-    server = await createObtsServer({
+    server = await createFixtureServer({
       dataDir: join(root, 'server-data'),
       publicBaseUrl: 'http://127.0.0.1:0',
       sessionSecret: 'test-session-secret-with-enough-entropy'
@@ -276,7 +283,7 @@ describe('Phase 1 sync without conflict resolution', () => {
       reset_token: expect.stringMatching(/^obts_reset_/u)
     });
 
-    const disabledAdminServer = await createObtsServer({
+    const disabledAdminServer = await createFixtureServer({
       dataDir: cliDataDir,
       publicBaseUrl: 'http://sync.example.test',
       sessionSecret: 'cli-test-session-secret-with-enough-entropy'
@@ -311,7 +318,7 @@ describe('Phase 1 sync without conflict resolution', () => {
       disabled: false
     });
 
-    server = await createObtsServer({
+    server = await createFixtureServer({
       dataDir: join(root, 'server-data'),
       publicBaseUrl: 'http://127.0.0.1:0',
       sessionSecret: 'test-session-secret-with-enough-entropy'
@@ -2223,7 +2230,7 @@ describe('Phase 1 sync without conflict resolution', () => {
   });
 
   it('uses a secure __Host dashboard session cookie for HTTPS deployments', async () => {
-    const httpsServer = await createObtsServer({
+    const httpsServer = await createFixtureServer({
       dataDir: join(root, 'https-server-data'),
       publicBaseUrl: 'https://obts.example.test',
       sessionSecret: 'test-session-secret-with-enough-entropy'
@@ -5416,7 +5423,7 @@ describe('Phase 1 sync without conflict resolution', () => {
         }
       }
     }
-    server = await createObtsServer({ dataDir: fixture.dataDir, sessionSecret: 'checkpoint-test-secret' });
+    server = await createFixtureServer({ dataDir: fixture.dataDir, sessionSecret: 'checkpoint-test-secret' });
     fixture.f.server = server;
     baseUrl = await server.app.listen({ port: 0, host: '127.0.0.1' });
     const history = await server.store.exportOperationHistory(fixture.vaultId);
@@ -6690,7 +6697,7 @@ describe('Phase 1 sync without conflict resolution', () => {
     legacySession.result = { status: 'rejected', code: 'git_error', message: 'Git operation failed.' };
     await writeFile(sessionPath, `${JSON.stringify(legacySession, null, 2)}\n`);
 
-    server = await createObtsServer({
+    server = await createFixtureServer({
       dataDir: join(root, 'server-data'),
       publicBaseUrl: `http://127.0.0.1:${port}`,
       sessionSecret: 'test-session-secret-with-enough-entropy'
@@ -7237,7 +7244,7 @@ describe('Phase 1 sync without conflict resolution', () => {
 
   it('resumes a multi-pack upload whose aggregate exceeds the legacy request limit', async () => {
     await server.app.close();
-    server = await createObtsServer({
+    server = await createFixtureServer({
       dataDir: join(root, 'chunk-server-data'),
       publicBaseUrl: 'http://127.0.0.1:0',
       sessionSecret: 'test-session-secret-with-enough-entropy',
@@ -7392,7 +7399,7 @@ describe('Phase 1 sync without conflict resolution', () => {
 
   it('serves pinned chunked transfers after main advances and retention prunes earlier events', async () => {
     await server.app.close();
-    server = await createObtsServer({
+    server = await createFixtureServer({
       dataDir: join(root, 'pinned-chunk-server-data'),
       publicBaseUrl: 'http://127.0.0.1:0',
       sessionSecret: 'test-session-secret-with-enough-entropy',
@@ -8282,7 +8289,7 @@ describe('Phase 1 sync without conflict resolution', () => {
     expect(JSON.parse(await readFile(checkpoint, 'utf8')).manifest).toMatchObject({ root_ignore_capability: 'root-ignore-v1', root_ignore_oid: policyOid });
     const port = Number(new URL(baseUrl).port);
     await server.app.close();
-    server = await createObtsServer({
+    server = await createFixtureServer({
       dataDir: join(root, 'server-data'), publicBaseUrl: `http://127.0.0.1:${port}`,
       sessionSecret: 'test-session-secret-with-enough-entropy'
     });
