@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { NodeDataAdapter } from '../src/client/nodeDataAdapter.js';
+import { eventually } from './helpers/eventually.js';
 
 type Json = Record<string, any>;
 
@@ -18,12 +19,8 @@ async function settle(turns = 16) {
   for (let index = 0; index < turns; index += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
-async function waitFor(predicate: () => boolean | Promise<boolean>, timeout = 25000) {
-  const deadline = Date.now() + timeout;
-  while (!(await predicate())) {
-    if (Date.now() > deadline) throw new Error('Timed out waiting for the expected background sync behavior.');
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+async function waitFor(predicate: () => boolean | Promise<boolean>) {
+  await eventually(predicate);
   await settle();
 }
 
@@ -231,6 +228,14 @@ async function createHarness(options: { mobile: boolean }) {
     backgroundTick() {
       harness.backgroundInterval().fn();
     },
+    /**
+     * Freezes the plugin's own clock (`Date`) and returns the instant it now reads. The retry horizon the
+     * plugin stamps is then comparable without the host's elapsed time shrinking it.
+     */
+    freezePluginClock(at: number) {
+      vm.runInContext(`Date.now = () => ${at}`, context);
+      return at;
+    },
     // Drives the coalescing debounce deterministically instead of sleeping for
     // it: whatever the triggers queued runs as exactly one attempt.
     async runQueuedSyncNow() {
@@ -391,10 +396,11 @@ describe('automatic retry policy', () => {
       throw new harness.TransportError(409, 'unexpected_local_failure', 'local failure');
     };
 
+    const pluginNow = harness.freezePluginClock(Date.now());
     harness.backgroundTick();
     await waitFor(async () => harness.plugin.syncRunning === false &&
       (await harness.client.readState()).last_error_code === 'unexpected_local_failure');
-    const firstDelay = harness.plugin.automaticRetryNotBefore - Date.now();
+    const firstDelay = harness.plugin.automaticRetryNotBefore - pluginNow;
     expect(firstDelay).toBeGreaterThan(5000);
     expect(firstDelay).toBeLessThanOrEqual(10000);
     const failed = await harness.client.readState();
@@ -412,11 +418,11 @@ describe('automatic retry policy', () => {
     harness.backgroundTick();
     await waitFor(() => harness.notify.attempts.length === 2);
     await waitFor(() => harness.plugin.syncRunning === false && harness.plugin.automaticRetryNotBefore > 0);
-    const secondDelay = harness.plugin.automaticRetryNotBefore - Date.now();
+    const secondDelay = harness.plugin.automaticRetryNotBefore - pluginNow;
     expect(secondDelay).toBeGreaterThan(firstDelay);
 
     for (let index = 0; index < 12; index += 1) harness.plugin.recordTransientSyncFailure();
-    const cappedDelay = harness.plugin.automaticRetryNotBefore - Date.now();
+    const cappedDelay = harness.plugin.automaticRetryNotBefore - pluginNow;
     expect(cappedDelay).toBeGreaterThan(4 * 60 * 1000);
     expect(cappedDelay).toBeLessThanOrEqual(5 * 60 * 1000);
     await harness.dispose();
