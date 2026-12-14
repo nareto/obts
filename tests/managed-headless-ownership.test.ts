@@ -1,28 +1,21 @@
 import { mkdtemp, mkdir, open, link, lstat, unlink, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
+import { eventually } from './helpers/eventually.js';
+
 const modulePath = fileURLToPath(new URL('../dist/src/client/managedHeadlessOwnership.js', import.meta.url));
 
-function waitForFile(path: string, child: ReturnType<typeof spawn>): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const deadline = Date.now() + 5000;
-    const poll = async (): Promise<void> => {
-      try {
-        resolve(await readFile(path, 'utf8'));
-      } catch {
-        if (child.exitCode !== null || Date.now() >= deadline) {
-          reject(new Error('Managed Node child did not publish its lock capability.'));
-          return;
-        }
-        setTimeout(() => void poll(), 20);
-      }
-    };
-    void poll();
+/** Waits for the file the child publishes, or fails as soon as the child is gone without writing it. */
+async function waitForFile(path: string, child: ReturnType<typeof spawn>): Promise<string> {
+  const exited = once(child, 'exit').then(() => {
+    throw new Error('Managed Node child exited before publishing its lock capability.');
   });
+  return await Promise.race([eventually(async () => await readFile(path, 'utf8')), exited]);
 }
 
 describe('managed Linux headless ownership', () => {
@@ -105,20 +98,12 @@ describe('managed Linux headless ownership', () => {
       expect(ownership).toMatchObject({ accepted: true, extra: false, loose: false, badApply: false });
       expect(spawnSync('flock', ['--exclusive', '--nonblock', lock, 'true']).status).not.toBe(0);
       const childPid = Number(await readFile(pidFile, 'utf8'));
+      const supervisorGone = once(supervisor, 'exit');
       supervisor.kill('SIGKILL');
-      await new Promise(resolve => setTimeout(resolve, 100));
+      await supervisorGone;
       expect(spawnSync('flock', ['--exclusive', '--nonblock', lock, 'true']).status).not.toBe(0);
       process.kill(childPid, 'SIGTERM');
-      const deadline = Date.now() + 5000;
-      let acquired = false;
-      while (Date.now() < deadline) {
-        if (spawnSync('flock', ['--exclusive', '--nonblock', lock, 'true']).status === 0) {
-          acquired = true;
-          break;
-        }
-        await new Promise(resolve => setTimeout(resolve, 20));
-      }
-      expect(acquired).toBe(true);
+      await eventually(() => spawnSync('flock', ['--exclusive', '--nonblock', lock, 'true']).status === 0);
     } finally {
       supervisor.kill('SIGKILL');
       await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
