@@ -5240,8 +5240,10 @@ describe('Phase 1 sync without conflict resolution', () => {
 
     const originalPromote = server.git.promoteTransferObjects.bind(server.git);
     const originalUpdateRef = server.git.updateRef.bind(server.git);
+    const staleTransitionTimestamp = '2000-01-01T00:00:00.000Z';
+    let preparedTimestamp: string | undefined;
     let staleTimestampInjected = false;
-    let freshTimestampObserved = false;
+    let refreshedAfterPromotion = false;
     server.git.promoteTransferObjects = async (...args: Parameters<typeof server.git.promoteTransferObjects>) => {
       await originalPromote(...args);
       await server.store.mutate((db) => {
@@ -5251,7 +5253,8 @@ describe('Phase 1 sync without conflict resolution', () => {
           candidate.operation_type === 'device_push'
         );
         expect(operation).toBeDefined();
-        operation!.updated_at = '2000-01-01T00:00:00.000Z';
+        preparedTimestamp = operation!.updated_at;
+        operation!.updated_at = staleTransitionTimestamp;
         staleTimestampInjected = true;
       });
     };
@@ -5262,7 +5265,12 @@ describe('Phase 1 sync without conflict resolution', () => {
           candidate.status === 'prepared' &&
           candidate.operation_type === 'device_push'
         );
-        freshTimestampObserved = Boolean(operation && Date.now() - Date.parse(operation.updated_at) < 5_000);
+        // The refresh has to move the prepared transition's timestamp forward, otherwise the
+        // server's grace window treats a slow promotion as an aged record. Being newer than the
+        // timestamp the push was prepared with is that rule, without a wall-clock window.
+        refreshedAfterPromotion = Boolean(operation && preparedTimestamp !== undefined &&
+          operation.updated_at !== staleTransitionTimestamp &&
+          Date.parse(operation.updated_at) > Date.parse(preparedTimestamp));
       }
       await originalUpdateRef(...args);
     };
@@ -5270,7 +5278,7 @@ describe('Phase 1 sync without conflict resolution', () => {
     try {
       await expect(plugin.syncOnce()).resolves.toMatchObject({ status: 'Synced' });
       expect(staleTimestampInjected).toBe(true);
-      expect(freshTimestampObserved).toBe(true);
+      expect(refreshedAfterPromotion).toBe(true);
     } finally {
       server.git.promoteTransferObjects = originalPromote;
       server.git.updateRef = originalUpdateRef;
