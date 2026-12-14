@@ -879,6 +879,16 @@ pub enum ConfigError {
 }
 
 pub fn expand_env_placeholders(raw: &str) -> Result<String, ConfigError> {
+    expand_env_placeholders_with(raw, |var| env::var(var).ok())
+}
+
+/// Expand `${VAR}` and `${VAR:-default}` placeholders against `lookup` instead of
+/// the process environment, so a test never mutates environment shared with the
+/// other test threads.
+fn expand_env_placeholders_with(
+    raw: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String, ConfigError> {
     let mut out = String::with_capacity(raw.len());
     let mut cursor = 0usize;
 
@@ -902,15 +912,10 @@ pub fn expand_env_placeholders(raw: &str) -> Result<String, ConfigError> {
         }
 
         let (var, default) = split_env_placeholder_spec(spec);
-        let value = match env::var(var) {
-            Ok(value) => {
-                if value.is_empty() {
-                    default.unwrap_or("").to_string()
-                } else {
-                    value
-                }
-            }
-            Err(_) => {
+        let value = match lookup(var) {
+            Some(value) if !value.is_empty() => value,
+            Some(_) => default.unwrap_or("").to_string(),
+            None => {
                 if let Some(default) = default {
                     default.to_string()
                 } else {
@@ -1128,7 +1133,10 @@ mod tests {
 
     use tempfile::NamedTempFile;
 
-    use super::{AppConfig, ConfigError, EmbeddingMode, expand_env_placeholders};
+    use super::{
+        AppConfig, ConfigError, EmbeddingMode, expand_env_placeholders,
+        expand_env_placeholders_with,
+    };
 
     fn run_config_test<T>(test: impl FnOnce() -> T) -> T {
         test()
@@ -1142,49 +1150,45 @@ mod tests {
 
     #[test]
     fn expands_env_placeholders() {
-        let key = "VAULT_BRIDGE_TEST_ENV";
-        // SAFETY: unit test runs single-threaded in process context and cleans up.
-        unsafe {
-            std::env::set_var(key, "expanded-value");
-        }
-        let expanded = expand_env_placeholders("value: ${VAULT_BRIDGE_TEST_ENV}")
-            .expect("placeholder should expand");
+        let expanded = expand_env_placeholders_with("value: ${VAULT_BRIDGE_TEST_ENV}", |var| {
+            (var == "VAULT_BRIDGE_TEST_ENV").then(|| "expanded-value".to_string())
+        })
+        .expect("placeholder should expand");
         assert_eq!(expanded, "value: expanded-value");
-        // SAFETY: see above.
-        unsafe {
-            std::env::remove_var(key);
-        }
     }
 
     #[test]
     fn missing_env_placeholder_is_error() {
-        let error = expand_env_placeholders("value: ${VAULT_BRIDGE_MISSING_ENV}")
+        let error = expand_env_placeholders_with("value: ${VAULT_BRIDGE_MISSING_ENV}", |_| None)
             .expect_err("missing variable should error");
         assert!(matches!(error, ConfigError::MissingEnvVar { .. }));
     }
 
     #[test]
     fn supports_env_placeholder_default_for_missing_value() {
-        let expanded = expand_env_placeholders("value: ${VAULT_BRIDGE_OPTIONAL_ENV:-fallback}")
-            .expect("missing optional variable should use fallback");
+        let expanded =
+            expand_env_placeholders_with("value: ${VAULT_BRIDGE_OPTIONAL_ENV:-fallback}", |_| None)
+                .expect("missing optional variable should use fallback");
         assert_eq!(expanded, "value: fallback");
     }
 
     #[test]
     fn supports_env_placeholder_default_for_empty_value() {
-        let key = "VAULT_BRIDGE_EMPTY_OPTIONAL_ENV";
-        // SAFETY: unit test runs single-threaded in process context and cleans up.
-        unsafe {
-            std::env::set_var(key, "");
-        }
-        let expanded =
-            expand_env_placeholders("value: ${VAULT_BRIDGE_EMPTY_OPTIONAL_ENV:-fallback}")
-                .expect("empty variable should use fallback");
+        let expanded = expand_env_placeholders_with(
+            "value: ${VAULT_BRIDGE_EMPTY_OPTIONAL_ENV:-fallback}",
+            |var| (var == "VAULT_BRIDGE_EMPTY_OPTIONAL_ENV").then(String::new),
+        )
+        .expect("empty variable should use fallback");
         assert_eq!(expanded, "value: fallback");
-        // SAFETY: see above.
-        unsafe {
-            std::env::remove_var(key);
-        }
+    }
+
+    // The process-wide entry point still reads the environment it is given.
+    #[test]
+    fn expands_placeholders_from_the_process_environment() {
+        assert_eq!(
+            expand_env_placeholders("value: ${PATH}").expect("the process PATH should expand"),
+            format!("value: {}", std::env::var("PATH").expect("process PATH"))
+        );
     }
 
     #[test]
