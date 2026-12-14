@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { webcrypto } from 'node:crypto';
 import vm from 'node:vm';
 import { NodeDataAdapter } from '../../src/client/nodeDataAdapter.js';
+import { eventually } from './eventually.js';
 
 export class UiElement {
   text = '';
@@ -136,12 +137,8 @@ export async function mobileHarness(root: string, serverUrl: string, options: { 
 
 export type MobileHarness = Awaited<ReturnType<typeof mobileHarness>>;
 
-export async function waitUntil(predicate: () => boolean | Promise<boolean>, timeout = 15000) {
-  const end = Date.now() + timeout;
-  while (!(await predicate())) {
-    if (Date.now() > end) throw new Error('Timed out waiting for test boundary.');
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
+export async function waitUntil(predicate: () => boolean | Promise<boolean>): Promise<void> {
+  await eventually(predicate);
 }
 export async function click(modal: any, text: string) {
   const button = modal.contentEl.buttons.find((candidate: any) => candidate.text === text);

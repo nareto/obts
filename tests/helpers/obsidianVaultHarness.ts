@@ -3,6 +3,7 @@ import { webcrypto } from 'node:crypto';
 import vm from 'node:vm';
 
 import { NodeDataAdapter } from '../../src/client/nodeDataAdapter.js';
+import { eventually } from './eventually.js';
 
 /**
  * Runs the built plugin artifact (`obsidian-plugin/main.js`) inside a VM whose
@@ -330,10 +331,6 @@ export async function createObsidianVaultHarness(options: VaultHarnessOptions) {
 
 export type VaultHarness = Awaited<ReturnType<typeof createObsidianVaultHarness>>;
 
-export async function waitUntil(predicate: () => boolean | Promise<boolean>, timeout = 15000): Promise<void> {
-  const deadline = Date.now() + timeout;
-  while (!(await predicate())) {
-    if (Date.now() > deadline) throw new Error('Timed out waiting for the expected vault state.');
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+export async function waitUntil(predicate: () => boolean | Promise<boolean>): Promise<void> {
+  await eventually(predicate);
 }

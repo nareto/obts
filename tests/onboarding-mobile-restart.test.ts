@@ -116,7 +116,7 @@ async function settleAutomatically(device: Harness) {
   await waitUntil(async () => {
     const state = await device.core.readState();
     return state.status_label === 'Synced' && (await device.core.readQueue()).pending_commit === null;
-  }, 30000);
+  });
 }
 async function verifyRecovery(phoneRoot: string) {
   const recoveryRoot = join(phoneRoot, '.obts/recovery');
@@ -440,7 +440,7 @@ describe('packaged mobile onboarding recovery', () => {
     await restarted.plugin.runExclusiveAction(() => restarted.core.syncOnce());
     // The restarted device also queues its own catch-up attempt right after
     // initialization, so convergence is what must be observed, not one instant.
-    await waitUntil(async () => (await restarted.core.readState()).status_label === 'Synced', 30000);
+    await waitUntil(async () => (await restarted.core.readState()).status_label === 'Synced');
     expect((await restarted.core.readState()).status_label).toBe('Synced');
     expect((await server.store.snapshot()).devices).toHaveLength(2);
   }));
