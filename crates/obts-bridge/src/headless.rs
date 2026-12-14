@@ -12,7 +12,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::task::JoinHandle;
@@ -985,6 +985,40 @@ async fn request_on_process(
         return Err(exited_error(status, process.pid));
     }
     let id = next_id.fetch_add(1, Ordering::Relaxed);
+    exchange_until_response(
+        &mut process.stdout,
+        &mut process.stdin,
+        process.pid,
+        id,
+        command,
+        arguments,
+        trace,
+        state,
+        inactivity_timeout,
+    )
+    .await
+}
+
+/// Write one request line, then read protocol lines until the response arrives.
+/// Every progress event renews the inactivity window, so the window is armed per
+/// line rather than once per request. The transport is generic so the loop can be
+/// driven over an in-process pipe, without a child process on a real clock.
+#[allow(clippy::too_many_arguments)]
+async fn exchange_until_response<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    pid: Option<u32>,
+    id: u64,
+    command: &str,
+    arguments: Value,
+    trace: &mut CommandTrace,
+    state: &RwLock<Value>,
+    inactivity_timeout: Duration,
+) -> Result<Value, HeadlessError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut request = match arguments {
         Value::Object(map) => map,
         Value::Null => serde_json::Map::new(),
@@ -998,18 +1032,21 @@ async fn request_on_process(
     request.insert("command".to_string(), json!(command));
     let request_line = serde_json::to_string(&request)?;
     timeout(inactivity_timeout, async {
-        process.stdin.write_all(request_line.as_bytes()).await?;
-        process.stdin.write_all(b"\n").await?;
-        process.stdin.flush().await
+        writer.write_all(request_line.as_bytes()).await?;
+        writer.write_all(b"\n").await?;
+        writer.flush().await
     })
     .await
     .map_err(|_| HeadlessError::Timeout)??;
 
     let mut state_event_seen = false;
     loop {
-        let line = timeout(inactivity_timeout, next_process_line(process))
+        let Some(line) = timeout(inactivity_timeout, next_protocol_line(reader))
             .await
-            .map_err(|_| HeadlessError::Timeout)??;
+            .map_err(|_| HeadlessError::Timeout)??
+        else {
+            return Err(closed_transport_error(pid)?);
+        };
         let message: Value = serde_json::from_str(&line)?;
         match message.get("type").and_then(Value::as_str) {
             Some("event") => match message.get("event").and_then(Value::as_str) {
@@ -1509,23 +1546,21 @@ pub fn spawn_maintenance(
     })
 }
 
-async fn next_process_line(process: &mut HeadlessProcess) -> Result<String, HeadlessError> {
+/// Read one bounded protocol line. `Ok(None)` means the peer closed the stream
+/// between messages; the caller decides which failure that is for its transport.
+async fn next_protocol_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<String>, HeadlessError> {
     let mut bytes = Vec::new();
     loop {
-        let available = process.stdout.fill_buf().await?;
+        let available = reader.fill_buf().await?;
         if available.is_empty() {
             if !bytes.is_empty() {
                 return Err(HeadlessError::Protocol(
                     "headless client closed an unterminated JSON-line message".to_string(),
                 ));
             }
-            return Err(peek_exit_status(process.pid)?
-                .map(|status| exited_error(status, process.pid))
-                .unwrap_or(HeadlessError::Exited {
-                    pid: process.pid,
-                    code: None,
-                    signal: None,
-                }));
+            return Ok(None);
         }
         if let Some(newline) = available.iter().position(|byte| *byte == b'\n') {
             if bytes.len().saturating_add(newline) > MAX_HEADLESS_MESSAGE_BYTES {
@@ -1534,12 +1569,12 @@ async fn next_process_line(process: &mut HeadlessProcess) -> Result<String, Head
                 ));
             }
             bytes.extend_from_slice(&available[..newline]);
-            process.stdout.consume(newline + 1);
+            reader.consume(newline + 1);
             if bytes.last() == Some(&b'\r') {
                 bytes.pop();
             }
             return std::str::from_utf8(&bytes)
-                .map(ToOwned::to_owned)
+                .map(|line| Some(line.to_owned()))
                 .map_err(|_| {
                     HeadlessError::Protocol("headless client emitted non-UTF-8 output".to_string())
                 });
@@ -1551,8 +1586,21 @@ async fn next_process_line(process: &mut HeadlessProcess) -> Result<String, Head
         }
         let consumed = available.len();
         bytes.extend_from_slice(available);
-        process.stdout.consume(consumed);
+        reader.consume(consumed);
     }
+}
+
+/// The peer closed the protocol stream: report the child's exit status when it is
+/// already visible, otherwise the end of the stream itself.
+fn closed_transport_error(pid: Option<u32>) -> Result<HeadlessError, HeadlessError> {
+    Ok(match peek_exit_status(pid)? {
+        Some(status) => exited_error(status, pid),
+        None => HeadlessError::Exited {
+            pid,
+            code: None,
+            signal: None,
+        },
+    })
 }
 
 fn exited_error(status: ExitStatus, pid: Option<u32>) -> HeadlessError {
@@ -1580,10 +1628,25 @@ async fn read_until_event(
     event: &str,
     inactivity_timeout: Duration,
 ) -> Result<Value, HeadlessError> {
+    read_event_on(&mut process.stdout, process.pid, event, inactivity_timeout).await
+}
+
+/// Read startup lines until `event` arrives, renewing the inactivity window on
+/// every progress line. Generic over the transport for the same reason as
+/// [`exchange_until_response`].
+async fn read_event_on<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    pid: Option<u32>,
+    event: &str,
+    inactivity_timeout: Duration,
+) -> Result<Value, HeadlessError> {
     loop {
-        let line = timeout(inactivity_timeout, next_process_line(process))
+        let Some(line) = timeout(inactivity_timeout, next_protocol_line(reader))
             .await
-            .map_err(|_| HeadlessError::Timeout)??;
+            .map_err(|_| HeadlessError::Timeout)??
+        else {
+            return Err(closed_transport_error(pid)?);
+        };
         let message: Value = serde_json::from_str(&line)?;
         match message.get("type").and_then(Value::as_str) {
             Some("fatal") if is_valid_fatal_message(&message) => {
@@ -1761,24 +1824,114 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use std::fs::write;
-    use std::process::Stdio;
-    use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, RwLock};
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
     use tempfile::tempdir;
-    use tokio::io::BufReader;
-    use tokio::process::Command;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
 
     use crate::config::ClientConfig;
     use crate::filesystem::FilesystemSource;
 
     use super::{
-        CommandTrace, CommitTrailer, HeadlessClient, HeadlessError, HeadlessProcess,
-        HeadlessRuntimeState, LocalChangesHint, LocalRenamePair, MAX_TRACED_CHECKPOINTS,
-        is_valid_progress_event, register_failure, request_on_process, spawn_maintenance,
+        CommandTrace, CommitTrailer, HeadlessClient, HeadlessError, HeadlessRuntimeState,
+        LocalChangesHint, LocalRenamePair, MAX_HEADLESS_MESSAGE_BYTES, MAX_TRACED_CHECKPOINTS,
+        exchange_until_response, is_valid_progress_event, read_event_on, register_failure,
+        spawn_maintenance,
     };
+
+    /// The inactivity budget a request-driven case arms for every protocol line.
+    const REQUEST_WINDOW: Duration = Duration::from_millis(50);
+    /// A child pause shorter than [`REQUEST_WINDOW`], so the window is renewed
+    /// instead of expiring, on the fastest and the slowest host alike.
+    const PROGRESS_PAUSE: Duration = Duration::from_millis(40);
+    /// A child pause longer than any budget under test.
+    const SILENCE: Duration = Duration::from_millis(1_000);
+
+    /// The child's end of an in-process protocol pipe. Pauses are virtual time, so
+    /// a case never measures host speed.
+    struct ChildPipe {
+        reader: BufReader<ReadHalf<DuplexStream>>,
+        writer: WriteHalf<DuplexStream>,
+    }
+
+    impl ChildPipe {
+        fn new(stream: DuplexStream) -> Self {
+            let (reader, writer) = tokio::io::split(stream);
+            Self {
+                reader: BufReader::new(reader),
+                writer,
+            }
+        }
+
+        /// Read the request line the bridge writes before it reads a response.
+        async fn next_request(&mut self) {
+            let mut line = String::new();
+            self.reader
+                .read_line(&mut line)
+                .await
+                .expect("read request line");
+            assert!(
+                line.ends_with('\n') && line.contains("\"command\""),
+                "the bridge must send one JSON request line: {line:?}"
+            );
+        }
+
+        /// Send one protocol line. A case may stop reading before its script ends,
+        /// which is not a failure of the code under test.
+        async fn send(&mut self, message: &str) {
+            let _ = self.writer.write_all(message.as_bytes()).await;
+            let _ = self.writer.write_all(b"\n").await;
+            let _ = self.writer.flush().await;
+        }
+
+        async fn send_raw(&mut self, bytes: &[u8]) {
+            let _ = self.writer.write_all(bytes).await;
+            let _ = self.writer.flush().await;
+        }
+
+        async fn pause(&mut self, elapsed: Duration) {
+            tokio::time::sleep(elapsed).await;
+        }
+    }
+
+    /// Both ends of the headless protocol pipe.
+    fn protocol_pipe() -> (
+        BufReader<ReadHalf<DuplexStream>>,
+        WriteHalf<DuplexStream>,
+        ChildPipe,
+    ) {
+        let (parent, child) = tokio::io::duplex(64 * 1024);
+        let (parent_reader, parent_writer) = tokio::io::split(parent);
+        (
+            BufReader::new(parent_reader),
+            parent_writer,
+            ChildPipe::new(child),
+        )
+    }
+
+    /// Drive one request over an in-process pipe, the way the bridge drives a
+    /// supervised child.
+    async fn request_over_pipe(
+        reader: &mut BufReader<ReadHalf<DuplexStream>>,
+        writer: &mut WriteHalf<DuplexStream>,
+        inactivity_timeout: Duration,
+        trace: &mut CommandTrace,
+    ) -> Result<Value, HeadlessError> {
+        exchange_until_response(
+            reader,
+            writer,
+            None,
+            1,
+            "long-command",
+            Value::Null,
+            trace,
+            &RwLock::new(Value::Null),
+            inactivity_timeout,
+        )
+        .await
+    }
 
     fn valid_state() -> Value {
         json!({
@@ -1800,29 +1953,6 @@ mod tests {
 
     fn ready_line() -> String {
         json!({ "type": "event", "event": "ready", "state": valid_state() }).to_string()
-    }
-
-    async fn scripted_process(script: &str) -> HeadlessProcess {
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg(script)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let mut child = command.spawn().expect("spawn scripted headless process");
-        let pid = child.id();
-        let stdin = child.stdin.take().expect("script stdin");
-        let stdout = child.stdout.take().expect("script stdout");
-        HeadlessProcess {
-            child,
-            pid,
-            group_owned: false,
-            owner_lock_path: None,
-            stdin,
-            stdout: BufReader::new(stdout),
-        }
     }
 
     #[test]
@@ -1916,34 +2046,37 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    // Regression: a command that keeps reporting progress must never be read as
+    // hung, so every progress line renews the inactivity window. The clock is
+    // virtual: the child's pauses are shorter than the window by construction.
+    #[tokio::test(start_paused = true)]
     async fn progress_events_reset_request_inactivity_timeout() {
-        let mut process = scripted_process(
-            r#"read -r _
-            sleep 0.03
-            printf '%s\n' '{"type":"event","event":"progress","status":"one","diagnosticPoint":"sync_download"}'
-            sleep 0.03
-            printf '%s\n' '{"type":"event","event":"progress","status":"two","diagnosticPoint":"sync_download"}'
-            sleep 0.03
-            printf '%s\n' '{"type":"event","event":"progress","status":"three","diagnosticPoint":"upload_finalize"}'
-            printf '%s\n' '{"type":"response","id":1,"ok":true,"result":{"status":"done"}}'"#,
-        )
-        .await;
-        let started = Instant::now();
+        let (mut reader, mut writer, mut child) = protocol_pipe();
+        let script = tokio::spawn(async move {
+            child.next_request().await;
+            child.pause(PROGRESS_PAUSE).await;
+            child
+                .send(r#"{"type":"event","event":"progress","status":"one","diagnosticPoint":"sync_download"}"#)
+                .await;
+            child.pause(PROGRESS_PAUSE).await;
+            child
+                .send(r#"{"type":"event","event":"progress","status":"two","diagnosticPoint":"sync_download"}"#)
+                .await;
+            child.pause(PROGRESS_PAUSE).await;
+            child
+                .send(r#"{"type":"event","event":"progress","status":"three","diagnosticPoint":"upload_finalize"}"#)
+                .await;
+            child
+                .send(r#"{"type":"response","id":1,"ok":true,"result":{"status":"done"}}"#)
+                .await;
+        });
+        let started = tokio::time::Instant::now();
         let mut trace = CommandTrace::new();
-        let result = request_on_process(
-            &mut process,
-            &mut trace,
-            &AtomicU64::new(1),
-            &RwLock::new(Value::Null),
-            "long-command",
-            Value::Null,
-            Duration::from_millis(50),
-        )
-        .await
-        .expect("progress should keep the request alive");
+        let result = request_over_pipe(&mut reader, &mut writer, REQUEST_WINDOW, &mut trace)
+            .await
+            .expect("progress should keep the request alive");
+        script.await.expect("scripted child task");
 
-        assert!(started.elapsed() >= Duration::from_millis(75));
         assert_eq!(result, json!({ "status": "done" }));
         let points: Vec<&str> = trace
             .checkpoints
@@ -1951,7 +2084,11 @@ mod tests {
             .map(|(point, _)| point.as_str())
             .collect();
         assert_eq!(points, ["sync_download", "upload_finalize"]);
-        assert!(trace.checkpoints[1].1 >= trace.checkpoints[0].1 + 50);
+        assert!(
+            started.elapsed() > REQUEST_WINDOW,
+            "the exchange must outlive one window, so each line renewed it: elapsed={:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -1974,22 +2111,21 @@ mod tests {
         assert!(trace.summary().ends_with(" (+4 more)"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn silent_request_exceeds_inactivity_timeout() {
-        let mut process = scripted_process(
-            r#"read -r _
-            sleep 0.10
-            printf '%s\n' '{"type":"response","id":1,"ok":true,"result":null}'"#,
-        )
-        .await;
-        let error = request_on_process(
-            &mut process,
-            &mut CommandTrace::new(),
-            &AtomicU64::new(1),
-            &RwLock::new(Value::Null),
-            "silent-command",
-            Value::Null,
+        let (mut reader, mut writer, mut child) = protocol_pipe();
+        let _script = tokio::spawn(async move {
+            child.next_request().await;
+            child.pause(SILENCE).await;
+            child
+                .send(r#"{"type":"response","id":1,"ok":true,"result":null}"#)
+                .await;
+        });
+        let error = request_over_pipe(
+            &mut reader,
+            &mut writer,
             Duration::from_millis(25),
+            &mut CommandTrace::new(),
         )
         .await
         .expect_err("silence should time out");
@@ -1997,22 +2133,19 @@ mod tests {
         assert!(matches!(error, HeadlessError::Timeout));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn invalid_protocol_traffic_fails_instead_of_renewing_activity() {
-        let mut process = scripted_process(
-            r#"read -r _
-            printf '%s\n' '{}'
-            sleep 0.10"#,
-        )
-        .await;
-        let error = request_on_process(
-            &mut process,
+        let (mut reader, mut writer, mut child) = protocol_pipe();
+        let _script = tokio::spawn(async move {
+            child.next_request().await;
+            child.send("{}").await;
+            child.pause(SILENCE).await;
+        });
+        let error = request_over_pipe(
+            &mut reader,
+            &mut writer,
+            REQUEST_WINDOW,
             &mut CommandTrace::new(),
-            &AtomicU64::new(1),
-            &RwLock::new(Value::Null),
-            "invalid-command",
-            Value::Null,
-            Duration::from_millis(50),
         )
         .await
         .expect_err("unknown messages must fail the protocol");
@@ -2028,97 +2161,109 @@ mod tests {
             r#"{"type":"event","event":"progress","status":"active","diagnosticPoint":"sync","extra":"payload"}"#,
             r#"{"type":"response","id":1,"ok":true}"#,
         ] {
-            let mut process =
-                scripted_process(&format!("read -r _\nprintf '%s\\n' '{message}'")).await;
-            let error = request_on_process(
-                &mut process,
-                &mut CommandTrace::new(),
-                &AtomicU64::new(1),
-                &RwLock::new(Value::Null),
-                "invalid-command",
-                Value::Null,
+            let (mut reader, mut writer, mut child) = protocol_pipe();
+            let script = tokio::spawn(async move {
+                child.next_request().await;
+                child.send(message).await;
+            });
+            let error = request_over_pipe(
+                &mut reader,
+                &mut writer,
                 Duration::from_millis(250),
+                &mut CommandTrace::new(),
             )
             .await
             .expect_err("malformed recognized traffic must fail");
-            assert!(matches!(error, HeadlessError::Protocol(_)));
+            assert!(matches!(error, HeadlessError::Protocol(_)), "{message}");
+            script.await.expect("scripted child task");
         }
     }
 
     #[tokio::test]
     async fn unterminated_response_at_eof_fails_closed() {
-        let mut process = scripted_process(
-            r#"read -r _
-printf '%s' '{"type":"response","id":1,"ok":true,"result":null}'"#,
-        )
-        .await;
-        let error = request_on_process(
-            &mut process,
-            &mut CommandTrace::new(),
-            &AtomicU64::new(1),
-            &RwLock::new(Value::Null),
-            "unterminated-command",
-            Value::Null,
+        let (mut reader, mut writer, mut child) = protocol_pipe();
+        let script = tokio::spawn(async move {
+            child.next_request().await;
+            child
+                .send_raw(br#"{"type":"response","id":1,"ok":true,"result":null}"#)
+                .await;
+        });
+        let error = request_over_pipe(
+            &mut reader,
+            &mut writer,
             Duration::from_secs(1),
+            &mut CommandTrace::new(),
         )
         .await
         .expect_err("unterminated output must not complete a request");
+        script.await.expect("scripted child task");
         assert!(matches!(error, HeadlessError::Protocol(_)));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn oversized_stdout_frame_fails_before_unbounded_accumulation() {
-        let mut process = scripted_process(
-            r#"read -r _
-dd if=/dev/zero bs=1048577 count=1 2>/dev/null | tr '\000' x
-sleep 1"#,
-        )
-        .await;
-        let error = request_on_process(
-            &mut process,
-            &mut CommandTrace::new(),
-            &AtomicU64::new(1),
-            &RwLock::new(Value::Null),
-            "oversized-command",
-            Value::Null,
+        let (mut reader, mut writer, mut child) = protocol_pipe();
+        let _script = tokio::spawn(async move {
+            child.next_request().await;
+            child
+                .send_raw(&vec![b'x'; MAX_HEADLESS_MESSAGE_BYTES + 1])
+                .await;
+            child.pause(SILENCE).await;
+        });
+        let error = request_over_pipe(
+            &mut reader,
+            &mut writer,
             Duration::from_secs(2),
+            &mut CommandTrace::new(),
         )
         .await
         .expect_err("oversized child frames must fail");
         assert!(matches!(error, HeadlessError::Protocol(_)));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn startup_progress_resets_the_inactivity_timeout() {
-        let directory = tempdir().expect("temporary script directory");
-        let script_path = directory.path().join("startup-progress.sh");
-        write(
-            &script_path,
-            format!(
-                r#"sleep 0.60
-printf '%s\n' '{{"type":"event","event":"progress","status":"recovering one","diagnosticPoint":"startup_recovery"}}'
-sleep 0.60
-printf '%s\n' '{{"type":"event","event":"progress","status":"recovering two","diagnosticPoint":"startup_recovery"}}'
-sleep 0.60
-printf '%s\n' '{ready}'
-"#,
-                ready = ready_line()
-            ),
-        )
-        .expect("write startup script");
-        let config = ClientConfig {
-            headless_command: format!("sh {}", script_path.display()),
-            vault_dir: directory.path().join("vault").display().to_string(),
-            request_inactivity_timeout_seconds: 1,
-            ..ClientConfig::default()
-        };
-        let started = Instant::now();
-        let client = HeadlessClient::spawn(&config)
+        let (mut reader, _parent_writer, mut child) = protocol_pipe();
+        let ready = ready_line();
+        let script = tokio::spawn(async move {
+            for status in ["recovering one", "recovering two"] {
+                child.pause(PROGRESS_PAUSE).await;
+                child
+                    .send(&format!(
+                        r#"{{"type":"event","event":"progress","status":"{status}","diagnosticPoint":"startup_recovery"}}"#
+                    ))
+                    .await;
+            }
+            child.pause(PROGRESS_PAUSE).await;
+            child.send(&ready).await;
+        });
+        let started = tokio::time::Instant::now();
+        let state = read_event_on(&mut reader, None, "ready", REQUEST_WINDOW)
             .await
             .expect("startup progress should keep the child alive");
+        script.await.expect("scripted child task");
 
-        assert!(started.elapsed() >= Duration::from_millis(1_500));
-        assert!(client.runtime_status().up);
+        assert_eq!(state, valid_state());
+        assert!(
+            started.elapsed() > REQUEST_WINDOW,
+            "startup must outlive one window, so each line renewed it: elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_silence_exceeds_the_inactivity_timeout() {
+        let (mut reader, _parent_writer, mut child) = protocol_pipe();
+        let ready = ready_line();
+        let _script = tokio::spawn(async move {
+            child.pause(SILENCE).await;
+            child.send(&ready).await;
+        });
+        let error = read_event_on(&mut reader, None, "ready", REQUEST_WINDOW)
+            .await
+            .expect_err("a startup gap above the window must fail the child");
+
+        assert!(matches!(error, HeadlessError::Timeout));
     }
 
     #[tokio::test]
