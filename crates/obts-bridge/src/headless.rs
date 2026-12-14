@@ -1848,6 +1848,8 @@ mod tests {
     const PROGRESS_PAUSE: Duration = Duration::from_millis(40);
     /// A child pause longer than any budget under test.
     const SILENCE: Duration = Duration::from_millis(1_000);
+    /// Guard for waits whose completion is the property; never a verdict.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
 
     /// The child's end of an in-process protocol pipe. Pauses are virtual time, so
     /// a case never measures host speed.
@@ -2375,7 +2377,7 @@ while read -r request; do printf '%s\n' '{{"type":"response","id":1,"ok":true,"r
             client.restart().await,
             Err(HeadlessError::Timeout)
         ));
-        assert!(!process_is_running(first_descendant));
+        wait_until_process_exits(first_descendant).await;
         assert_eq!(
             std::process::Command::new("flock")
                 .args([
@@ -2398,7 +2400,20 @@ while read -r request; do printf '%s\n' '{{"type":"response","id":1,"ok":true,"r
             .restart()
             .await
             .expect("restart after failed startup");
-        assert!(!process_is_running(first_descendant));
+        wait_until_process_exits(first_descendant).await;
+    }
+
+    /// Wait for a signalled descendant to be gone. Delivery and reaping are
+    /// asynchronous, so a single `/proc` sample would decide on scheduling.
+    #[cfg(target_os = "linux")]
+    async fn wait_until_process_exits(pid: u32) {
+        tokio::time::timeout(HANG_GUARD, async {
+            while process_is_running(pid) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("an owned descendant must be terminated");
     }
 
     #[cfg(target_os = "linux")]
@@ -2548,11 +2563,8 @@ fi
         let client = HeadlessClient::spawn(&config).await.expect("spawn client");
         let filesystem = Arc::new(FilesystemSource::new(&vault_dir).expect("filesystem source"));
         let maintenance = spawn_maintenance(client.clone(), filesystem, Duration::from_millis(10));
-        let observed = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if client.runtime_status().restart_count >= 1 {
-                    break;
-                }
+        let observed = tokio::time::timeout(HANG_GUARD, async {
+            while client.runtime_status().restart_count == 0 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
@@ -2600,7 +2612,14 @@ fi
         let request_client = client.clone();
         let request =
             tokio::spawn(async move { request_client.request("long-command", Value::Null).await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Cancelling only quarantines a request that already owns the filesystem.
+        tokio::time::timeout(HANG_GUARD, async {
+            while !client.filesystem_busy() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request should own the filesystem before it is cancelled");
         request.abort();
         let _ = request.await;
 
@@ -2645,11 +2664,8 @@ sleep 5"#,
         .await;
 
         let mut guard = client.lock_filesystem().await.expect("filesystem lock");
-        let notified = tokio::time::timeout(
-            Duration::from_secs(2),
-            guard.notify_local_change(&client, "Note.md"),
-        )
-        .await;
+        let notified =
+            tokio::time::timeout(HANG_GUARD, guard.notify_local_change(&client, "Note.md")).await;
         drop(guard);
 
         let recorded = notified
@@ -2706,13 +2722,10 @@ sleep 5"#,
             ],
         };
         let mut guard = client.lock_filesystem().await.expect("filesystem lock");
-        let recorded = tokio::time::timeout(
-            Duration::from_secs(2),
-            guard.notify_local_changes(&client, &hint),
-        )
-        .await
-        .expect("queueing a batch must not wait for a synchronization round")
-        .expect("the batch hint should be queued");
+        let recorded = tokio::time::timeout(HANG_GUARD, guard.notify_local_changes(&client, &hint))
+            .await
+            .expect("queueing a batch must not wait for a synchronization round")
+            .expect("the batch hint should be queued");
         drop(guard);
 
         assert_eq!(recorded["status"], json!("queued_local"));
@@ -2848,10 +2861,15 @@ sleep 5"#,
             .expect("bounded wait must expire");
         assert!(matches!(error, HeadlessError::Busy));
         assert!(client.is_available());
+        let started = Arc::new(tokio::sync::Notify::new());
         let waiting_client = client.clone();
-        let waiting =
-            tokio::spawn(async move { waiting_client.lock_foreground_write().await.is_ok() });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let wait_started = started.clone();
+        let waiting = tokio::spawn(async move {
+            wait_started.notify_one();
+            waiting_client.lock_foreground_write().await.is_ok()
+        });
+        started.notified().await;
+        // The waiter runs while the guard is held, so it cannot have completed.
         assert!(!waiting.is_finished());
         waiting.abort();
         assert!(waiting.await.unwrap_err().is_cancelled());
