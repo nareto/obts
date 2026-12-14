@@ -9,7 +9,7 @@ import git from 'isomorphic-git';
 import { ObtsPluginClient } from '../src/client/core.js';
 import { NodeDataAdapter } from '../src/client/nodeDataAdapter.js';
 import { createObtsServer, type ObtsServer } from '../src/server/app.js';
-import { CHILD_SEAM_DEADLINE_MS } from './helpers/childSeam.js';
+import { awaitChildSeam } from './helpers/childSeam.js';
 
 const BASE = 'first\n\nunchanged middle\n\nlast\n';
 const REMOTE = BASE.replace('first', 'remote');
@@ -19,6 +19,8 @@ const roots: string[] = [];
 const servers: ObtsServer[] = [];
 const nativeWrite = NodeDataAdapter.prototype.writeBinary;
 const pluginMain = createRequire(import.meta.url)('../obsidian-plugin/src/main.cjs') as any;
+/** A horizon that stays live however long the case's Git and server work takes on a loaded host. */
+const HORIZON_LIVE_MS = 24 * 60 * 60 * 1000;
 const stableJson = (value: any): string => JSON.stringify(value, (_key, item) =>
   item && typeof item === 'object' && !Array.isArray(item)
     ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)))
@@ -381,11 +383,7 @@ describe('client stale authoring cohorts with the real server', () => {
     if (seam === 'upload') await f.core.queueStaleCohort(c, f.m0);
     const child = fork('tests/fixtures/stale-proposal-child.mjs', [f.dir, f.url, seam], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
     try {
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Stale seam timeout')), CHILD_SEAM_DEADLINE_MS);
-        child.once('message', (message: any) => { clearTimeout(timer); expect(message.seam).toBe(seam); resolve(); });
-        child.once('exit', () => { clearTimeout(timer); reject(new Error('Child exited before the durable seam')); });
-      });
+      expect(await awaitChildSeam(child, 'Stale seam')).toMatchObject({ seam });
       const killed = new Promise((resolve) => child.once('exit', (_code, signal) => resolve(signal)));
       child.kill('SIGKILL');
       expect(await killed).toBe('SIGKILL');
@@ -827,7 +825,7 @@ describe('accepted ordinary rename base boundaries', () => {
         injected = true;
         await mutate(async (saved: any) => {
           if (kind === 'obligation') saved.obligations['renamed.md'] = { base: f.m0, generation: 0, signature: 'uncaptured' };
-          else if (kind === 'horizon') saved.horizons.push({ apply_id: 'apply_racing', base: f.m0, touched: ['note.md'], expiry: Date.now() + 3000 });
+          else if (kind === 'horizon') saved.horizons.push({ apply_id: 'apply_racing', base: f.m0, touched: ['note.md'], expiry: Date.now() + HORIZON_LIVE_MS });
           else if (kind === 'accepted identity') saved.accepted_proposal = { commit: f.m0, base: null };
           else saved.intent = { parent: f.m0, tree: proposal.commit.tree, base: f.m0,
             captures: { 'untouched.md': 0 }, rename_pairs: [], commit: f.p, outcome: 'merged', main: f.p };
@@ -925,11 +923,7 @@ describe('accepted ordinary rename base boundaries', () => {
     const f = await pendingRename();
     const child = fork('tests/fixtures/stale-proposal-child.mjs', [f.dir, f.url, seam], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
     try {
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Publication seam timeout')), CHILD_SEAM_DEADLINE_MS);
-        child.once('message', (message: any) => { clearTimeout(timer); expect(message.seam).toBe(seam); resolve(); });
-        child.once('exit', () => { clearTimeout(timer); reject(new Error('Child exited before publication seam')); });
-      });
+      expect(await awaitChildSeam(child, 'Publication seam')).toMatchObject({ seam });
       const killed = new Promise((resolve) => child.once('exit', (_code, signal) => resolve(signal)));
       child.kill('SIGKILL');
       expect(await killed).toBe('SIGKILL');
@@ -1069,11 +1063,7 @@ it.each(['replacement-intent', 'replacement-ref', 'accepted-record', 'accepted-c
   if (seam.startsWith('replacement')) await f.core.adapter.write('.gitignore', 'excluded.md\n');
   const child = fork('tests/fixtures/stale-proposal-child.mjs', [f.dir, f.url, seam], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
   try {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Publication seam timeout')), CHILD_SEAM_DEADLINE_MS);
-      child.once('message', (message: any) => { clearTimeout(timer); expect(message.seam).toBe(seam); resolve(); });
-      child.once('exit', () => { clearTimeout(timer); reject(new Error('Child exited before publication seam')); });
-    });
+    expect(await awaitChildSeam(child, 'Publication seam')).toMatchObject({ seam });
     const killed = new Promise((resolve) => child.once('exit', (_code, signal) => resolve(signal)));
     child.kill('SIGKILL'); expect(await killed).toBe('SIGKILL');
   } finally { if (child.exitCode === null) child.kill('SIGKILL'); }
@@ -2047,18 +2037,7 @@ it.each(['held-rebuild', 'accepted-record', 'accepted-clear'] as const)('keeps h
     await f.core.rebuildFromServerMain();
   const child = fork('tests/fixtures/stale-proposal-child.mjs', [f.dir, f.url, seam], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
   try {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Held publication seam timeout')), 20000);
-      child.once('message', (message: any) => {
-        clearTimeout(timer);
-        expect(message.seam).toBe(seam);
-        resolve();
-      });
-      child.once('exit', () => {
-        clearTimeout(timer);
-        reject(new Error('Child exited before held seam'));
-      });
-    });
+    expect(await awaitChildSeam(child, 'Held publication seam')).toMatchObject({ seam });
     const killed = new Promise((resolve) => child.once('exit', (_code, signal) => resolve(signal)));
     child.kill('SIGKILL');
     expect(await killed).toBe('SIGKILL');
@@ -2089,17 +2068,7 @@ it.each(['replacement-intent', 'replacement-ref'] as const)('carries held P thro
   await f.core.adapter.write('.gitignore', 'excluded.md\n');
   const child = fork('tests/fixtures/stale-proposal-child.mjs', [f.dir, f.url, seam], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
   try {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Held replacement seam timeout')), 20000);
-      child.once('message', () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      child.once('exit', () => {
-        clearTimeout(timer);
-        reject(new Error('Child exited before held replacement seam'));
-      });
-    });
+    expect(await awaitChildSeam(child, 'Held replacement seam')).toMatchObject({ seam });
     const killed = new Promise((resolve) => child.once('exit', (_code, signal) => resolve(signal)));
     child.kill('SIGKILL');
     expect(await killed).toBe('SIGKILL');
@@ -2172,17 +2141,7 @@ it.each(['replacement-intent', 'replacement-ref'] as const)('recovers root-polic
   await f.core.adapter.write('.gitignore', 'excluded.md\n');
   const child = fork('tests/fixtures/stale-proposal-child.mjs', [f.dir, f.url, seam], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
   try {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Reset replacement seam timeout')), 20000);
-      child.once('message', () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      child.once('exit', () => {
-        clearTimeout(timer);
-        reject(new Error('Child exited before reset seam'));
-      });
-    });
+    expect(await awaitChildSeam(child, 'Reset replacement seam')).toMatchObject({ seam });
     const killed = new Promise((resolve) => child.once('exit', (_code, signal) => resolve(signal)));
     child.kill('SIGKILL');
     expect(await killed).toBe('SIGKILL');
