@@ -46,7 +46,9 @@ async function setMain(f: Fixture, main: string): Promise<void> {
 }
 
 export async function historyCheckpointFixture(dataDir: string): Promise<Fixture> {
-  const server = await createObtsServer({ dataDir, sessionSecret: 'checkpoint-test-secret' });
+  // The cases here build history through the store and never read health, so the deep sampler would only
+  // run Git against the fixture's data directory while the case works.
+  const server = await createObtsServer({ dataDir, sessionSecret: 'checkpoint-test-secret' }, { readiness: { autoStart: false } });
   const setup = await server.app.inject({ method: 'POST', url: '/api/v1/setup', payload: { username: 'owner', password: 'test-password-with-entropy' } });
   expect(setup.statusCode).toBe(201);
   const created = await server.app.inject({
