@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { runCli } from '../src/cli.js';
-import { createObtsServer, type ObtsServer } from '../src/server/app.js';
+import { createObtsServer, type CreateObtsServerOptions, type ObtsServer } from '../src/server/app.js';
 import { AuthError } from '../src/server/authService.js';
 import { sha256Hex } from '../src/server/gitService.js';
 import type { MetadataDb, MetadataPersistenceAdapter } from '../src/server/metadataStore.js';
@@ -19,6 +19,7 @@ import {
 } from '../src/server/operationalLog.js';
 import { API_VERSION, type DevicePushManifest } from '../src/shared/types.js';
 import packageJson from '../package.json' with { type: 'json' };
+import { eventually } from './helpers/eventually.js';
 
 const roots: string[] = [];
 const servers: ObtsServer[] = [];
@@ -39,20 +40,21 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map(async (root) => await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })));
 });
 
-async function create(level: LogLevel = 'debug', sink?: (line: string) => void, onRoute?: NonNullable<Parameters<typeof createObtsServer>[1]>['onRoute']) {
+async function create(level: LogLevel = 'debug', sink?: (line: string) => void, options: CreateObtsServerOptions = {}) {
   const root = await mkdtemp(join(tmpdir(), 'obts-request-log-'));
   roots.push(root);
   const lines: string[] = [];
   const log = new OperationalLog(level, sink ?? ((line) => lines.push(line)));
-  const server = await createObtsServer({ dataDir: join(root, 'data'), sessionSecret: 'request-log-fixture-signing-key' }, { operationalLog: log, ...(onRoute ? { onRoute } : {}) });
+  // No case here is about readiness, so the server's own background sample stays out of every window.
+  const server = await createObtsServer({ dataDir: join(root, 'data'), sessionSecret: 'request-log-fixture-signing-key' }, { readiness: { autoStart: false }, operationalLog: log, ...options });
   servers.push(server);
   const rows = () => lines.map((line) => JSON.parse(line) as LogRow);
   const requests = () => rows().filter((row) => row.event === 'http_request');
   return { server, log, lines, rows, requests, root };
 }
 
-async function fixture(level: LogLevel = 'debug', sink?: (line: string) => void) {
-  const f = await create(level, sink);
+async function fixture(level: LogLevel = 'debug', sink?: (line: string) => void, options: CreateObtsServerOptions = {}) {
+  const f = await create(level, sink, options);
   const setup = await f.server.app.inject({
     method: 'POST', url: '/api/v1/setup',
     payload: { username: USER_NAME, password: PASSWORD, display_name: USER_DISPLAY }
@@ -346,7 +348,7 @@ describe('server request and lifecycle observations', () => {
 
   it('matches the complete registered route set with no missing or stale allowlist entries', async () => {
     const registered = new Set<string>();
-    const f = await create('silent', undefined, (route) => { registered.add(route.url); });
+    const f = await create('silent', undefined, { onRoute: (route) => { registered.add(route.url); } });
     await f.server.app.ready();
     expect([...registered].sort()).toEqual([...LOG_ROUTES].sort());
     expect(new Set(LOG_ROUTES).size).toBe(LOG_ROUTES.length);
@@ -512,10 +514,11 @@ describe('server request and lifecycle observations', () => {
       expect(f.requests().at(-1)).toMatchObject({ push_status: 'processing', chunk_count: 1, transfer_id: transferId });
       expect(f.rows().filter((row) => row.event === 'push_integrated')).toEqual([]);
       release();
-      await vi.waitFor(() => expect(f.rows().find((row) => row.event === 'push_integrated')).toMatchObject({
+      await eventually(() => f.rows().find((row) => row.event === 'push_integrated') !== undefined);
+      expect(f.rows().find((row) => row.event === 'push_integrated')).toMatchObject({
         vault_id: f.vaultId, device_id: f.deviceId, transfer_id: transferId, push_status: 'merged', event_seq: expect.any(Number),
         persist_count: 8, persist_ms: expect.any(Number), git_ms: expect.any(Number)
-      }), { timeout: 5000 });
+      });
       expect(f.rows().filter((row) => row.event === 'push_integrated')).toHaveLength(1);
       expect(publications).toHaveLength(8);
       const descriptor = publications.at(-2)!;
@@ -529,7 +532,7 @@ describe('server request and lifecycle observations', () => {
       expect(publications.at(-1)).toEqual(acknowledged);
       for (const marker of [CONTENT_MARKER, PATH_MARKER, f.token, f.connectionSecret, PASSWORD]) expect(f.lines.join('')).not.toContain(marker);
       const auth = await f.server.auth.authenticateDevice(`Bearer ${f.token}`, f.vaultId);
-      await vi.waitFor(async () => expect((await f.server.chunkTransfers.getPush(auth, transferId)).status).toBe('completed'));
+      await eventually(async () => (await f.server.chunkTransfers.getPush(auth, transferId)).status === 'completed');
     } finally { release(); }
   });
 
@@ -628,9 +631,10 @@ describe('server request and lifecycle observations', () => {
     for (const [callback, delay] of intervals.mock.calls) {
       if (delay === 24 * 60 * 60 * 1000 || delay === 60 * 60 * 1000) (callback as () => void)();
     }
-    await vi.waitFor(() => {
-      expect(f.rows().some((row) => row.event === 'background_task_failed' && row.task === 'diagnostic_prune' && row.error_class === 'TypeError')).toBe(true);
-      expect(f.rows().some((row) => row.event === 'background_task_failed' && row.task === 'receipt_expiry')).toBe(true);
+    await eventually(() => {
+      const failed = (task: string, errorClass: string) => f.rows().some((row) =>
+        row.event === 'background_task_failed' && row.task === task && row.error_class === errorClass);
+      return failed('diagnostic_prune', 'TypeError') && failed('receipt_expiry', 'Error');
     });
     expect(f.lines.join('')).not.toContain(CONTENT_MARKER);
     expect(f.lines.join('')).not.toContain(PASSWORD);
@@ -649,7 +653,8 @@ describe('server request and lifecycle observations', () => {
   });
 
   it.each([false, true])('preserves background retry completion with a throwing sink: %s', async (throwing) => {
-    const f = await fixture('debug', throwing ? () => { throw new Error('sink failed'); } : undefined);
+    // The retry backoff is the test's: the case is about the retry completing, not about waiting a second.
+    const f = await fixture('debug', throwing ? () => { throw new Error('sink failed'); } : undefined, { transfers: { retryBaseMs: 0 } });
     const transferId = await transfer(f, await commit(f, f.m0));
     vi.spyOn(f.server.sync, 'pushDeviceCommit').mockRejectedValueOnce(new TypeError(CONTENT_MARKER));
     const response = await f.server.app.inject({
@@ -658,7 +663,7 @@ describe('server request and lifecycle observations', () => {
     });
     expect(response.statusCode).toBe(202);
     const auth = await f.server.auth.authenticateDevice(`Bearer ${f.token}`, f.vaultId);
-    await vi.waitFor(async () => expect((await f.server.chunkTransfers.getPush(auth, transferId)).status).toBe('completed'), { timeout: 5000 });
+    await eventually(async () => (await f.server.chunkTransfers.getPush(auth, transferId)).status === 'completed');
     if (!throwing) {
       expect(f.rows().filter((row) => row.event === 'background_task_failed')).toEqual([
         expect.objectContaining({ task: 'transfer_processing', error_class: 'TypeError', level: 'warn' })
@@ -691,7 +696,7 @@ describe('server request and lifecycle observations', () => {
     socket.write('POST /api/v1/setup HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{"username":');
     await receiving;
     socket.destroy();
-    await vi.waitFor(() => expect(f.requests()).toHaveLength(1));
+    await eventually(() => f.requests().length === 1);
     expect(f.requests()[0]).toMatchObject({ outcome: 'aborted', route: '/api/v1/setup', status: null });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(f.requests()).toHaveLength(1);
@@ -713,13 +718,26 @@ describe('server request and lifecycle observations', () => {
       socket.write('GET /api/v1/setup/status HTTP/1.1\r\nHost: localhost\r\n\r\n');
       await receiving;
       socket.destroy();
-      await vi.waitFor(() => expect(f.requests()).toHaveLength(1));
+      await eventually(() => f.requests().length === 1);
       expect(f.requests()[0]).toMatchObject({ outcome: 'aborted', route: '/api/v1/setup/status', status: null });
     } finally { release(); socket.destroy(); }
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(f.requests()).toHaveLength(1);
   });
 });
+
+/**
+ * A localhost port that is free right now. The CLI only accepts a concrete port, so the reservation has to
+ * be released before `serve` binds it.
+ */
+async function freePort(): Promise<number> {
+  const reservation = createServer();
+  await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
+  const address = reservation.address();
+  if (!address || typeof address === 'string') throw new Error('Missing reserved test port');
+  await new Promise<void>((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
+  return address.port;
+}
 
 describe('CLI operational logging boundary', () => {
   it('keeps health/setup JSON stdout pure and rejects invalid serve levels before startup', async () => {
@@ -745,23 +763,16 @@ describe('CLI operational logging boundary', () => {
     roots.push(root);
     const lines: string[] = [];
     let stderr = '';
-    const reservation = createServer();
-    await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
-    const address = reservation.address();
-    if (!address || typeof address === 'string') throw new Error('Missing reserved test port');
-    const port = address.port;
-    await new Promise<void>((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
+    const port = await freePort();
     const run = runCli(['serve', '--host', '127.0.0.1', '--port', String(port)], { OBTS_DATA_DIR: join(root, 'data') }, {
       stdout: (line) => lines.push(line), stderr: (line) => { stderr += line; }
     });
     try {
-      await vi.waitFor(() => {
-        expect(stderr).toBe('');
-        expect(lines.some((line) => JSON.parse(line).event === 'server_listening')).toBe(true);
-      });
-      const listening = lines.map((line) => JSON.parse(line)).find((row) => row.event === 'server_listening');
+      const listening = await eventually(() => lines.map((line) => JSON.parse(line) as Record<string, unknown>)
+        .find((row) => row.event === 'server_listening') ?? false);
       expect(listening).toMatchObject({ event: 'server_listening', host: '127.0.0.1', port, log_level: 'info' });
       expect(lines.join('')).not.toContain('obts server listening on');
+      expect(stderr).toBe('');
     } finally { process.emit('SIGTERM'); }
     expect(await run).toBe(0);
     expect(stderr).toBe('');
