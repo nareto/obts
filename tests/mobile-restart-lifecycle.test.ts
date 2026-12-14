@@ -279,6 +279,28 @@ describe('mobile restart test lifecycle', () => {
     expect(remove).toHaveBeenCalledOnce();
   });
 
+  it('drains the device-status send the plugin started before it unloads', async () => {
+    const root = await mkdtemp(join(process.cwd(), 'tmp/mobile-status-drain-')); roots.push(root);
+    const entered = gate();
+    const release = gate();
+    const h = await mobileHarness(root, 'http://127.0.0.1:1', { request: async (request, send) => {
+      if (!new URL(request.url).pathname.endsWith('/sync/device-status')) return await send();
+      entered.release();
+      await release.promise;
+      return { status: 200, headers: {}, arrayBuffer: new ArrayBuffer(0), text: '{}' };
+    } });
+    await h.core.writeState({ ...await h.core.readState(), vault_id: 'vlt_status_drain', device_id: 'dev_status_drain' });
+    await h.core.fsp.writeFile('.obts/auth/device-token.json', JSON.stringify({ device_token: 'synthetic' }));
+    void h.core.reportDeviceStatus();
+    await entered.promise;
+    // Unloading now would leave the send reading a vault the fixture is about to remove.
+    const disposing = h.dispose();
+    expect(h.plugin.unloaded).toBe(false);
+    release.release();
+    await disposing;
+    expect(h.plugin.unloaded).toBe(true);
+  });
+
   it('drains actual active packaged-harness work, not synchronous dispose', async () => {
     const owner = scope();
     const root = await mkdtemp(join(process.cwd(), 'tmp/mobile-harness-drain-')); roots.push(root);

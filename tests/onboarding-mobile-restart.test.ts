@@ -472,6 +472,25 @@ describe('packaged mobile onboarding recovery', () => {
     expect(h.plugin.isSyncInProgress()).toBe(false);
   }));
 
+  it('completes setup clicked while the plugin holds the sync lease', owned(async ({ prepared }) => {
+    const { h } = await prepared();
+    const modal = await h.open();
+    // The race the flake was: the plugin's own attempt already holds the lease when
+    // the setup button is clicked. The gate holds it open until the click has had
+    // its chance to be refused.
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    h.core.pollRemoteEventsAndApply = async () => { await gate; return { applied: false }; };
+    const attempt = h.plugin.runRemotePoll('interval');
+    await waitUntil(() => h.plugin.isSyncInProgress());
+    const setup = click(modal, 'Replace local contents');
+    release();
+    await attempt;
+    await setup;
+    await waitUntil(() => !modal.onboardingRunning);
+    expect(modal.contentEl.allText).toContain('Sync is ready');
+  }));
+
   it.each(['foreground-first', 'rejection-first'])('serializes manual and automatic retry: %s', owned(async ({ prepared }, order: string) => {
     const { h } = await prepared();
     let reject!: (error: Error) => void;
