@@ -1459,6 +1459,65 @@ export class GitService {
     return blobs;
   }
 
+  /**
+   * Reads the requested blobs in bulk, omitting missing, non-blob, and over-`maxBytes` objects.
+   * Callers treat an omitted object the same as an unreadable path.
+   */
+  async readBlobsByOidIfPresent(
+    vaultId: string,
+    oids: string[],
+    options: { maxBytes?: number } = {}
+  ): Promise<Map<string, Buffer>> {
+    const unique = [...new Set(oids)];
+    const blobs = new Map<string, Buffer>();
+    if (unique.length === 0) return blobs;
+    const repo = this.repoPath(vaultId);
+    let selected = unique;
+    if (options.maxBytes !== undefined) {
+      const maxBytes = options.maxBytes;
+      const { stdout } = await this.exec(repo, ['cat-file', '--batch-check'], Buffer.from(`${unique.join('\n')}\n`, 'utf8'));
+      const lines = (Buffer.isBuffer(stdout) ? stdout.toString('utf8') : stdout).split('\n');
+      const eligible: string[] = [];
+      for (const line of lines) {
+        const match = /^([0-9a-f]+) blob (\d+)$/u.exec(line);
+        if (!match?.[1] || match[2] === undefined) continue;
+        const size = Number.parseInt(match[2], 10);
+        if (Number.isSafeInteger(size) && size <= maxBytes) eligible.push(match[1]);
+      }
+      selected = eligible;
+      if (selected.length === 0) return blobs;
+    }
+    const { stdout } = await this.exec(repo, ['cat-file', '--batch'], Buffer.from(`${selected.join('\n')}\n`, 'utf8'), undefined, {
+      encoding: 'buffer',
+      maxBuffer: 1024 * 1024 * 1024
+    });
+    const data = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
+    let offset = 0;
+    while (offset < data.length) {
+      const newline = data.indexOf(0x0a, offset);
+      if (newline < 0) throw new GitCommandError('Malformed git cat-file output.', '');
+      const header = data.subarray(offset, newline).toString('utf8');
+      const match = /^([0-9a-f]+) (blob|tree|commit|tag) (\d+)$/u.exec(header);
+      if (match?.[1] && match[2] && match[3] !== undefined) {
+        const size = Number.parseInt(match[3], 10);
+        const contentStart = newline + 1;
+        const contentEnd = contentStart + size;
+        if (!Number.isSafeInteger(size) || contentEnd > data.length) {
+          throw new GitCommandError('Malformed git cat-file output.', '');
+        }
+        if (match[2] === 'blob') blobs.set(match[1], data.subarray(contentStart, contentEnd));
+        offset = contentEnd + 1;
+        continue;
+      }
+      if (header.endsWith(' missing') || header.endsWith(' ambiguous')) {
+        offset = newline + 1;
+        continue;
+      }
+      throw new GitCommandError('Malformed git cat-file output.', '');
+    }
+    return blobs;
+  }
+
   /** Builds a tree from `sourceCommit` by removing paths and staging exact entries without a worktree. */
   async createTreeFromIndexEntries(input: {
     vaultId: string;

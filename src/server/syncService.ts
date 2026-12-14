@@ -78,6 +78,10 @@ function policyConflictPaths(error: PathPolicyViolation | InstanceType<typeof Ro
 }
 const SIMILAR_RENAME_THRESHOLD = 0.72;
 const SIMILAR_RENAME_MAX_BYTES = 256 * 1024;
+/** Cooperative scheduling budget for the similarity scan; successive pairs and blobs yield to the event loop. */
+const SIMILARITY_YIELD_INTERVAL_MS = 15;
+const SIMILARITY_YIELD_PAIR_INTERVAL = 4096;
+const SIMILARITY_YIELD_BLOB_INTERVAL = 64;
 const MAX_INTERACTIVE_REVIEW_BYTES = 512 * 1024;
 /** How far the `?batch=` deep link looks back for a commit carrying an `Obts-Batch` trailer. */
 const BATCH_TRAILER_SEARCH_LIMIT = 300;
@@ -100,6 +104,13 @@ type StructuralSummary = {
   byBasePath: Map<string, StructuralAction>;
   addsByPath: Map<string, StructuralAction>;
   renameCandidatesByBasePath: Map<string, Set<string>>;
+};
+
+type SimilarityBlob = {
+  text: string;
+  tokenIds: Uint32Array;
+  tokenCounts: Uint32Array;
+  tokenCount: number;
 };
 
 type StructuralConflict = {
@@ -159,6 +170,7 @@ export type NameRepairPreviewResult = {
 
 const MAX_NAME_REPAIR_LINK_SOURCE_BYTES = 8 * 1024 * 1024;
 const MAX_REVIEW_ADVANCE_VERDICTS = 512;
+const MAX_CONFLICT_REVIEW_PATH_CACHE = 64;
 const ROOT_IGNORE_PATH = '.gitignore';
 const NAME_REPAIR_TEXT_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
 const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
@@ -272,6 +284,8 @@ export class SyncService {
   private readonly locks = new Map<string, Promise<void>>();
   private readonly unportableCounts = new Map<string, { key: string; count: number }>();
   private readonly reviewAdvanceVerdicts = new Map<string, boolean>();
+  private readonly conflictReviewPathCache = new Map<string, ConflictReviewPath[]>();
+  private readonly conflictReviewPathInFlight = new Map<string, Promise<ConflictReviewPath[]>>();
   private gitMaintenance: { schedule(vaultId: string): void } | null = null;
 
   constructor(
@@ -2849,8 +2863,8 @@ export class SyncService {
           this.blobOidMap(vaultId, base), this.blobOidMap(vaultId, main)
         ]);
         const currentSummary = await summarizeStructuralChanges({
-          baseCommit: base, targetCommit: main, changes: mainChanges, baseBlobs, targetBlobs: currentBlobs,
-          readBlob: async (commit, path) => await this.readOptionalBlob(vaultId, commit, path)
+          changes: mainChanges, baseBlobs, targetBlobs: currentBlobs,
+          readBlobsByOid: async (oids) => await this.readSimilarityBlobsByOid(vaultId, oids)
         });
         const lineage = currentSummary.renameCandidatesByBasePath.get(pair.source_path) ?? new Set<string>();
         const samePairLineage = lineage.size === 1 && lineage.has(pair.destination_path) &&
@@ -3091,6 +3105,24 @@ export class SyncService {
   }
 
   private async conflictReviewPaths(conflict: DeepReadonly<ConflictRecord>): Promise<ConflictReviewPath[]> {
+    const key = conflictReviewPathsCacheKey(conflict);
+    const cached = this.conflictReviewPathCache.get(key);
+    if (cached !== undefined) return cloneConflictReviewPaths(cached);
+    const pending = this.conflictReviewPathInFlight.get(key);
+    if (pending !== undefined) return cloneConflictReviewPaths(await pending);
+    const running = this.computeConflictReviewPaths(conflict);
+    this.conflictReviewPathInFlight.set(key, running);
+    try {
+      const computed = await running;
+      if (this.conflictReviewPathCache.size >= MAX_CONFLICT_REVIEW_PATH_CACHE) this.conflictReviewPathCache.clear();
+      this.conflictReviewPathCache.set(key, computed);
+      return cloneConflictReviewPaths(computed);
+    } finally {
+      if (this.conflictReviewPathInFlight.get(key) === running) this.conflictReviewPathInFlight.delete(key);
+    }
+  }
+
+  private async computeConflictReviewPaths(conflict: DeepReadonly<ConflictRecord>): Promise<ConflictReviewPath[]> {
     if (
       !(await this.git.commitExists(conflict.vault_id, conflict.base_commit)) ||
       !(await this.git.commitExists(conflict.vault_id, conflict.current_main)) ||
@@ -3107,23 +3139,19 @@ export class SyncService {
       this.git.changedPaths(conflict.vault_id, conflict.base_commit, conflict.current_main),
       this.git.changedPaths(conflict.vault_id, conflict.base_commit, conflict.device_commit)
     ]);
-    const readBlob = async (commit: string, path: string): Promise<Buffer | null> =>
-      await this.readOptionalBlob(conflict.vault_id, commit, path);
+    const readBlobsByOid = async (oids: string[]): Promise<Map<string, Buffer>> =>
+      await this.readSimilarityBlobsByOid(conflict.vault_id, oids);
     const mainSummary = await summarizeStructuralChanges({
-      baseCommit: conflict.base_commit,
-      targetCommit: conflict.current_main,
       changes: mainChanges,
       baseBlobs,
       targetBlobs: currentBlobs,
-      readBlob
+      readBlobsByOid
     });
     const deviceSummary = await summarizeStructuralChanges({
-      baseCommit: conflict.base_commit,
-      targetCommit: conflict.device_commit,
       changes: deviceChanges,
       baseBlobs,
       targetBlobs: deviceBlobs,
-      readBlob
+      readBlobsByOid
     });
     applyExplicitRenamePairsToSummary(deviceSummary, conflict.rename_pairs ?? [], baseBlobs, deviceBlobs);
     return buildConflictReviewPaths({
@@ -3153,23 +3181,19 @@ export class SyncService {
       this.blobOidMap(vaultId, deviceCommit),
       this.blobOidMap(vaultId, deviceBase)
     ]);
-    const readBlob = async (commit: string, path: string): Promise<Buffer | null> =>
-      await this.readOptionalBlob(vaultId, commit, path);
+    const readBlobsByOid = async (oids: string[]): Promise<Map<string, Buffer>> =>
+      await this.readSimilarityBlobsByOid(vaultId, oids);
     const mainSummary = await summarizeStructuralChanges({
-      baseCommit: base,
-      targetCommit: currentMain,
       changes: mainChanges,
       baseBlobs,
       targetBlobs: currentBlobs,
-      readBlob
+      readBlobsByOid
     });
     const deviceSummary = await summarizeStructuralChanges({
-      baseCommit: deviceBase,
-      targetCommit: deviceCommit,
       changes: deviceChanges,
       baseBlobs: deviceBaseBlobs,
       targetBlobs: deviceBlobs,
-      readBlob
+      readBlobsByOid
     });
     // Pair renames (including inferred delete+add pairs) before stripping identity
     // bytes. Their identical sources remain only as divergent-destination lineage.
@@ -3183,12 +3207,10 @@ export class SyncService {
     // governs conservative classification above, but cannot redirect a resurrected
     // K->D addition through an already inherited rename.
     const authorizationSummary = deviceBase === base ? mainSummary : await summarizeStructuralChanges({
-      baseCommit: deviceBase,
-      targetCommit: currentMain,
       changes: await this.git.changedPaths(vaultId, deviceBase, currentMain),
       baseBlobs: deviceBaseBlobs,
       targetBlobs: currentBlobs,
-      readBlob
+      readBlobsByOid
     });
     const changedExistingSources = new Set(deviceSummary.actions
       .filter((action) => action.kind === 'edit' || action.kind === 'delete' || action.kind === 'rename')
@@ -3348,6 +3370,15 @@ export class SyncService {
       return await this.git.readBlobAtPath(vaultId, commit, path);
     } catch {
       return null;
+    }
+  }
+
+  /** Similarity scores unreadable or oversized blobs as 0, matching a missing blob. */
+  private async readSimilarityBlobsByOid(vaultId: string, oids: string[]): Promise<Map<string, Buffer>> {
+    try {
+      return await this.git.readBlobsByOidIfPresent(vaultId, oids, { maxBytes: SIMILAR_RENAME_MAX_BYTES });
+    } catch {
+      return new Map();
     }
   }
 
@@ -4321,12 +4352,10 @@ function requireOperation<R extends DeepReadonly<SyncOperationRow>>(db: { sync_o
 }
 
 async function summarizeStructuralChanges(input: {
-  baseCommit: string;
-  targetCommit: string;
   changes: GitDiffEntry[];
   baseBlobs: Map<string, string>;
   targetBlobs: Map<string, string>;
-  readBlob: (commit: string, path: string) => Promise<Buffer | null>;
+  readBlobsByOid: (oids: string[]) => Promise<Map<string, Buffer>>;
 }): Promise<StructuralSummary> {
   const explicitRenames: RenamePair[] = [];
   const deletePaths = new Set<string>();
@@ -4364,11 +4393,11 @@ async function summarizeStructuralChanges(input: {
     addPaths.delete(pair.targetPath);
   }
   const similarRenames = await inferSimilarRenamePairs({
-    baseCommit: input.baseCommit,
-    targetCommit: input.targetCommit,
     deletePaths,
     addPaths,
-    readBlob: input.readBlob,
+    baseBlobs: input.baseBlobs,
+    targetBlobs: input.targetBlobs,
+    readBlobsByOid: input.readBlobsByOid,
     renameCandidatesByBasePath
   });
   for (const pair of similarRenames) {
@@ -4458,48 +4487,96 @@ function inferExactRenamePairs(
 }
 
 async function inferSimilarRenamePairs(input: {
-  baseCommit: string;
-  targetCommit: string;
   deletePaths: Set<string>;
   addPaths: Set<string>;
-  readBlob: (commit: string, path: string) => Promise<Buffer | null>;
+  baseBlobs: Map<string, string>;
+  targetBlobs: Map<string, string>;
+  readBlobsByOid: (oids: string[]) => Promise<Map<string, Buffer>>;
   renameCandidatesByBasePath: Map<string, Set<string>>;
 }): Promise<RenamePair[]> {
   const candidatesByBase = new Map<string, Array<{ targetPath: string; score: number }>>();
   const candidatesByTarget = new Map<string, string[]>();
-  const baseBlobCache = new Map<string, Buffer | null>();
-  const targetBlobCache = new Map<string, Buffer | null>();
-  const readBase = async (path: string): Promise<Buffer | null> => {
-    if (!baseBlobCache.has(path)) {
-      baseBlobCache.set(path, await input.readBlob(input.baseCommit, path));
-    }
-    return baseBlobCache.get(path) ?? null;
-  };
-  const readTarget = async (path: string): Promise<Buffer | null> => {
-    if (!targetBlobCache.has(path)) {
-      targetBlobCache.set(path, await input.readBlob(input.targetCommit, path));
-    }
-    return targetBlobCache.get(path) ?? null;
-  };
-
+  const addExtensions = new Set<string>();
+  for (const targetPath of input.addPaths) addExtensions.add(similarityExtension(targetPath));
+  const deleteExtensions = new Set<string>();
+  for (const basePath of input.deletePaths) deleteExtensions.add(similarityExtension(basePath));
+  const baseOids = new Map<string, string>();
+  const targetOids = new Map<string, string>();
+  const neededOids = new Set<string>();
   for (const basePath of input.deletePaths) {
-    for (const targetPath of input.addPaths) {
-      if (!sameRenameExtension(basePath, targetPath)) {
+    if (!addExtensions.has(similarityExtension(basePath))) continue;
+    const oid = input.baseBlobs.get(basePath);
+    if (oid === undefined) continue;
+    baseOids.set(basePath, oid);
+    neededOids.add(oid);
+  }
+  for (const targetPath of input.addPaths) {
+    if (!deleteExtensions.has(similarityExtension(targetPath))) continue;
+    const oid = input.targetBlobs.get(targetPath);
+    if (oid === undefined) continue;
+    targetOids.set(targetPath, oid);
+    neededOids.add(oid);
+  }
+
+  let lastYieldAt = performance.now();
+  const similaritiesByOid = new Map<string, SimilarityBlob | null>();
+  if (neededOids.size > 0) {
+    const blobsByOid = await input.readBlobsByOid([...neededOids]);
+    const tokenIds = new Map<string, number>();
+    let tokenizedSinceYield = 0;
+    for (const oid of neededOids) {
+      const blob = blobsByOid.get(oid);
+      similaritiesByOid.set(oid, blob === undefined ? null : tokenizeSimilarityBlob(blob, tokenIds));
+      tokenizedSinceYield += 1;
+      if (tokenizedSinceYield >= SIMILARITY_YIELD_BLOB_INTERVAL || performance.now() - lastYieldAt >= SIMILARITY_YIELD_INTERVAL_MS) {
+        await yieldToEventLoop();
+        tokenizedSinceYield = 0;
+        lastYieldAt = performance.now();
+      }
+    }
+    blobsByOid.clear();
+  }
+
+  const baseSimilarity = new Map<string, SimilarityBlob | null>();
+  for (const basePath of input.deletePaths) {
+    const oid = baseOids.get(basePath);
+    baseSimilarity.set(basePath, oid === undefined ? null : similaritiesByOid.get(oid) ?? null);
+  }
+  const targets = [...input.addPaths].map((targetPath) => {
+    const oid = targetOids.get(targetPath);
+    return {
+      path: targetPath,
+      extension: similarityExtension(targetPath),
+      similarity: oid === undefined ? null : similaritiesByOid.get(oid) ?? null
+    };
+  });
+
+  let pairsSinceYield = 0;
+  for (const basePath of input.deletePaths) {
+    const base = baseSimilarity.get(basePath) ?? null;
+    const baseExtension = similarityExtension(basePath);
+    for (const target of targets) {
+      pairsSinceYield += 1;
+      if (pairsSinceYield >= SIMILARITY_YIELD_PAIR_INTERVAL ||
+          ((pairsSinceYield & 15) === 0 && performance.now() - lastYieldAt >= SIMILARITY_YIELD_INTERVAL_MS)) {
+        await yieldToEventLoop();
+        pairsSinceYield = 0;
+        lastYieldAt = performance.now();
+      }
+      if (baseExtension !== target.extension) {
         continue;
       }
-      const baseBlob = await readBase(basePath);
-      const targetBlob = await readTarget(targetPath);
-      const score = baseBlob && targetBlob ? contentSimilarity(baseBlob, targetBlob) : 0;
+      const score = base && target.similarity ? similarityScore(base, target.similarity) : 0;
       if (score < SIMILAR_RENAME_THRESHOLD) {
         continue;
       }
-      recordRenameCandidate(input.renameCandidatesByBasePath, basePath, targetPath);
+      recordRenameCandidate(input.renameCandidatesByBasePath, basePath, target.path);
       const baseCandidates = candidatesByBase.get(basePath) ?? [];
-      baseCandidates.push({ targetPath, score });
+      baseCandidates.push({ targetPath: target.path, score });
       candidatesByBase.set(basePath, baseCandidates);
-      const targetCandidates = candidatesByTarget.get(targetPath) ?? [];
+      const targetCandidates = candidatesByTarget.get(target.path) ?? [];
       targetCandidates.push(basePath);
-      candidatesByTarget.set(targetPath, targetCandidates);
+      candidatesByTarget.set(target.path, targetCandidates);
     }
   }
 
@@ -4658,37 +4735,86 @@ function groupPathsByOid(paths: Set<string>, oidByPath: Map<string, string>): Ma
   return groups;
 }
 
-function sameRenameExtension(left: string, right: string): boolean {
-  return posix.extname(left).toLocaleLowerCase() === posix.extname(right).toLocaleLowerCase();
+function similarityExtension(path: string): string {
+  return posix.extname(path).toLocaleLowerCase();
 }
 
-function contentSimilarity(left: Buffer, right: Buffer): number {
-  const leftText = similarityText(left);
-  const rightText = similarityText(right);
-  if (leftText === null || rightText === null) {
-    return 0;
+async function yieldToEventLoop(): Promise<void> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+function tokenizeSimilarityBlob(blob: Buffer, tokenIds: Map<string, number>): SimilarityBlob | null {
+  const text = similarityText(blob);
+  if (text === null) {
+    return null;
   }
-  if (leftText === rightText) {
+  const tokens = similarityTokens(text);
+  if (tokens.length === 0) {
+    return { text, tokenIds: new Uint32Array(0), tokenCounts: new Uint32Array(0), tokenCount: 0 };
+  }
+  const countsById = new Map<number, number>();
+  for (const token of tokens) {
+    let id = tokenIds.get(token);
+    if (id === undefined) {
+      id = tokenIds.size;
+      tokenIds.set(token, id);
+    }
+    countsById.set(id, (countsById.get(id) ?? 0) + 1);
+  }
+  const sortedIds = [...countsById.keys()].sort((left, right) => left - right);
+  const ids = new Uint32Array(sortedIds.length);
+  const counts = new Uint32Array(sortedIds.length);
+  for (let index = 0; index < sortedIds.length; index += 1) {
+    const id = sortedIds[index]!;
+    ids[index] = id;
+    counts[index] = countsById.get(id)!;
+  }
+  return { text, tokenIds: ids, tokenCounts: counts, tokenCount: tokens.length };
+}
+
+/**
+ * Multiset Dice similarity of two already tokenized blobs. The score and threshold comparison match the
+ * original pair-wise implementation; pairs that cannot reach the threshold stop before a full merge.
+ */
+function similarityScore(left: SimilarityBlob, right: SimilarityBlob): number {
+  if (left.text === right.text) {
     return 1;
   }
-  const leftTokens = similarityTokens(leftText);
-  const rightTokens = similarityTokens(rightText);
-  if (leftTokens.length === 0 || rightTokens.length === 0) {
+  if (left.tokenCount === 0 || right.tokenCount === 0) {
     return 0;
   }
-  const counts = new Map<string, number>();
-  for (const token of leftTokens) {
-    counts.set(token, (counts.get(token) ?? 0) + 1);
+  const total = left.tokenCount + right.tokenCount;
+  if ((2 * Math.min(left.tokenCount, right.tokenCount)) / total < SIMILAR_RENAME_THRESHOLD) {
+    return 0;
   }
   let intersection = 0;
-  for (const token of rightTokens) {
-    const count = counts.get(token) ?? 0;
-    if (count > 0) {
-      intersection += 1;
-      counts.set(token, count - 1);
+  let remainingLeft = left.tokenCount;
+  let remainingRight = right.tokenCount;
+  let leftIndex = 0;
+  let rightIndex = 0;
+  while (leftIndex < left.tokenIds.length && rightIndex < right.tokenIds.length) {
+    const leftId = left.tokenIds[leftIndex]!;
+    const rightId = right.tokenIds[rightIndex]!;
+    if (leftId === rightId) {
+      const leftRun = left.tokenCounts[leftIndex]!;
+      const rightRun = right.tokenCounts[rightIndex]!;
+      intersection += leftRun < rightRun ? leftRun : rightRun;
+      remainingLeft -= leftRun;
+      remainingRight -= rightRun;
+      leftIndex += 1;
+      rightIndex += 1;
+    } else if (leftId < rightId) {
+      remainingLeft -= left.tokenCounts[leftIndex]!;
+      leftIndex += 1;
+    } else {
+      remainingRight -= right.tokenCounts[rightIndex]!;
+      rightIndex += 1;
+    }
+    if ((2 * (intersection + Math.min(remainingLeft, remainingRight))) / total < SIMILAR_RENAME_THRESHOLD) {
+      return 0;
     }
   }
-  return (2 * intersection) / (leftTokens.length + rightTokens.length);
+  return (2 * intersection) / total;
 }
 
 function similarityText(blob: Buffer): string | null {
@@ -4747,6 +4873,23 @@ function applyExplicitRenamePairsToSummary(
   summary.byBasePath = new Map(summary.actions.filter((action) => action.basePath !== null).map((action) => [action.basePath!, action]));
   summary.addsByPath = new Map(summary.actions.filter((action) => action.kind === 'add' && action.targetPath !== null)
     .map((action) => [action.targetPath!, action]));
+}
+
+function conflictReviewPathsCacheKey(conflict: DeepReadonly<ConflictRecord>): string {
+  return JSON.stringify([
+    conflict.vault_id,
+    conflict.conflict_id,
+    conflict.base_commit,
+    conflict.current_main,
+    conflict.device_commit,
+    conflict.affected_paths,
+    conflict.rename_pairs ?? [],
+    typeof conflict.validator_results.reason === 'string' ? conflict.validator_results.reason : 'overlapping_paths'
+  ]);
+}
+
+function cloneConflictReviewPaths(paths: readonly ConflictReviewPath[]): ConflictReviewPath[] {
+  return paths.map((group) => ({ ...group, affected_paths: [...group.affected_paths] }));
 }
 
 function buildConflictReviewPaths(input: {

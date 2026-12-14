@@ -4137,29 +4137,25 @@ describe('Phase 1 sync without conflict resolution', () => {
   });
 
   it('detects delete+add rename candidates when Git does not emit rename records', async () => {
-    const readBlob = async (): Promise<Buffer | null> => null;
+    const readNoBlobs = async (): Promise<Map<string, Buffer>> => new Map();
     const baseBlobs = new Map([['Old.md', 'blob-old']]);
     const left = await __syncServiceTestInternals.summarizeStructuralChanges({
-      baseCommit: 'base',
-      targetCommit: 'left',
       changes: [
         { status: 'D', path: 'Old.md' },
         { status: 'A', path: 'Title A.md' }
       ],
       baseBlobs,
       targetBlobs: new Map([['Title A.md', 'blob-old']]),
-      readBlob
+      readBlobsByOid: readNoBlobs
     });
     const right = await __syncServiceTestInternals.summarizeStructuralChanges({
-      baseCommit: 'base',
-      targetCommit: 'right',
       changes: [
         { status: 'D', path: 'Old.md' },
         { status: 'A', path: 'Title B.md' }
       ],
       baseBlobs,
       targetBlobs: new Map([['Title B.md', 'blob-old']]),
-      readBlob
+      readBlobsByOid: readNoBlobs
     });
 
     expect(__syncServiceTestInternals.structuralMergeConflict(left, right)).toEqual({
@@ -4168,33 +4164,32 @@ describe('Phase 1 sync without conflict resolution', () => {
     });
 
     const similarBlobs = new Map([
-      ['base:Old.md', Buffer.from('alpha beta gamma delta epsilon zeta eta theta iota kappa\n')],
-      ['left:Title A.md', Buffer.from('alpha beta gamma delta epsilon zeta eta theta iota kappa left\n')],
-      ['right:Title B.md', Buffer.from('alpha beta gamma delta epsilon zeta eta theta iota kappa right\n')]
+      ['blob-old', Buffer.from('alpha beta gamma delta epsilon zeta eta theta iota kappa\n')],
+      ['blob-left', Buffer.from('alpha beta gamma delta epsilon zeta eta theta iota kappa left\n')],
+      ['blob-right', Buffer.from('alpha beta gamma delta epsilon zeta eta theta iota kappa right\n')]
     ]);
-    const readSimilarBlob = async (commit: string, path: string): Promise<Buffer | null> =>
-      similarBlobs.get(`${commit}:${path}`) ?? null;
+    const readSimilarBlobs = async (oids: string[]): Promise<Map<string, Buffer>> =>
+      new Map(oids.flatMap((oid) => {
+        const blob = similarBlobs.get(oid);
+        return blob === undefined ? [] : [[oid, blob] as [string, Buffer]];
+      }));
     const similarLeft = await __syncServiceTestInternals.summarizeStructuralChanges({
-      baseCommit: 'base',
-      targetCommit: 'left',
       changes: [
         { status: 'D', path: 'Old.md' },
         { status: 'A', path: 'Title A.md' }
       ],
       baseBlobs,
       targetBlobs: new Map([['Title A.md', 'blob-left']]),
-      readBlob: readSimilarBlob
+      readBlobsByOid: readSimilarBlobs
     });
     const similarRight = await __syncServiceTestInternals.summarizeStructuralChanges({
-      baseCommit: 'base',
-      targetCommit: 'right',
       changes: [
         { status: 'D', path: 'Old.md' },
         { status: 'A', path: 'Title B.md' }
       ],
       baseBlobs,
       targetBlobs: new Map([['Title B.md', 'blob-right']]),
-      readBlob: readSimilarBlob
+      readBlobsByOid: readSimilarBlobs
     });
     expect(__syncServiceTestInternals.structuralMergeConflict(similarLeft, similarRight)).toEqual({
       reason: 'rename_rename_conflict',
