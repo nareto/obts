@@ -696,8 +696,8 @@ describe('Phase 2 dashboard conflict resolution', () => {
     expect(await isDirectory(join(receiverDir, 'Scratch'))).toBe(true);
 
     await rm(join(receiverDir, 'Scratch'), { recursive: true, force: true });
-    await new Promise((resolve) => setTimeout(resolve, 20));
     await mkdir(join(receiverDir, 'Scratch'));
+    await recordRecreatedDirectory(receiverDir, 'Scratch');
     await rm(join(sourceDir, 'Scratch'), { recursive: true, force: true });
     expect((await source.syncOnce()).status).toBe('Synced');
 
@@ -743,8 +743,8 @@ describe('Phase 2 dashboard conflict resolution', () => {
     const receiver = await pairPlugin(admin, receiverDir, 'directory-device-receiver');
 
     await rm(join(receiverDir, 'Scratch'), { recursive: true, force: true });
-    await new Promise((resolve) => setTimeout(resolve, 20));
     await mkdir(join(receiverDir, 'Scratch'));
+    await recordRecreatedDirectory(receiverDir, 'Scratch');
     await rm(join(sourceDir, 'Scratch'), { recursive: true, force: true });
     expect((await source.syncOnce()).status).toBe('Synced');
 
@@ -3560,6 +3560,20 @@ async function isDirectory(path: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+// A directory's identity is its creation time, which a clock coarser than the recreation
+// reports unchanged for the recreated directory. Recording the identity the plugin already
+// holds one millisecond earlier makes the recreation provable on any clock.
+async function recordRecreatedDirectory(vaultDir: string, dirPath: string): Promise<void> {
+  const statePath = join(vaultDir, '.obts', 'directory-state.json');
+  const state = JSON.parse(await readFile(statePath, 'utf8')) as {
+    observed_directory_ctimes: Record<string, number | null>;
+  };
+  const recorded = state.observed_directory_ctimes[dirPath];
+  expect(typeof recorded).toBe('number');
+  state.observed_directory_ctimes[dirPath] = recorded! - 1;
+  await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`);
 }
 
 async function forceConflictDeviceFile(

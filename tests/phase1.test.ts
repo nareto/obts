@@ -1319,11 +1319,15 @@ describe('Phase 1 sync without conflict resolution', () => {
     const internals = (plugin as unknown as { client: Record<string, any> }).client;
     const statePath = join(deviceDir, '.obts', 'directory-state.json');
     const originalCtime = (await stat(join(deviceDir, 'Recreated'))).birthtimeMs;
+    // A directory's identity is its creation time. Recording it a millisecond earlier than
+    // any directory this test creates makes the recreation provable on a clock whose
+    // granularity is coarser than the recreation itself.
+    const observedCtime = originalCtime - 1;
     await writeFile(statePath, `${JSON.stringify({
       version: 2,
       next_generation: 4,
       observed_dirs: ['Recreated'],
-      observed_directory_ctimes: { Recreated: originalCtime },
+      observed_directory_ctimes: { Recreated: observedCtime },
       explicit_empty_dirs: ['Recreated'],
       pending_intents: [
         { op: 'create', path: 'Sent', intent_id: 'dir_sent', generation: 1, provenance: 'local_v2' },
@@ -1342,7 +1346,6 @@ describe('Phase 1 sync without conflict resolution', () => {
       })
     ]));
     await rm(join(deviceDir, 'Recreated'), { recursive: true, force: true });
-    await new Promise((resolve) => setTimeout(resolve, 20));
     await mkdirp(join(deviceDir, 'Recreated'));
     await internals.clearAcknowledgedDirectoryIntents([
       { op: 'create', path: 'Sent', intent_id: 'dir_sent', generation: 1, provenance: 'local_v2' }
@@ -1709,8 +1712,26 @@ describe('Phase 1 sync without conflict resolution', () => {
     receiverInternal.writeTargetFilesFromJournal = async (...args: unknown[]) => {
       await originalWriteTargetFiles(...args);
       await rm(join(receiverDir, 'Recreated Tree'), { recursive: true, force: true });
-      await new Promise((resolve) => setTimeout(resolve, 10));
       await mkdirp(join(receiverDir, 'Recreated Tree'));
+    };
+    // The apply captured the root's identity (its creation time) before this run, and the
+    // recreated root can carry the same one on a clock whose granularity is coarser than the
+    // recreation. Report the identity as moved while the tombstone is pruned, so the root is
+    // recognised as recreated on any clock; every other read is the real one.
+    const originalDirectoryCreationTime = receiverInternal.adapterDirectoryCreationTime.bind(receiverInternal);
+    const originalApplyDirectoryChanges = receiverInternal.applyDirectoryChanges.bind(receiverInternal);
+    let identityMoved = false;
+    receiverInternal.adapterDirectoryCreationTime = async (dirPath: string, raw?: unknown) => {
+      const creationTime = await originalDirectoryCreationTime(dirPath, raw);
+      return identityMoved && dirPath === 'Recreated Tree' && creationTime !== null ? creationTime + 1 : creationTime;
+    };
+    receiverInternal.applyDirectoryChanges = async (...args: unknown[]) => {
+      identityMoved = true;
+      try {
+        return await originalApplyDirectoryChanges(...args);
+      } finally {
+        identityMoved = false;
+      }
     };
 
     const receiverResult = await receiver.syncOnce();
