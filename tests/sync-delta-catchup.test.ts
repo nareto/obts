@@ -3,6 +3,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ObtsPluginClient } from '../src/client/core.js';
+import { eventually } from './helpers/eventually.js';
 import {
   advancePastStaleHorizons,
   createSyncCostFixture,
@@ -111,7 +112,7 @@ describe('foreground catch-up before the scheduled inventory', () => {
     expect(scope[0]?.result).toMatchObject({ paths: expect.arrayContaining([expect.stringContaining('note-00030.md')]) });
     // The inventory stays scheduled: it runs as soon as this attempt ends.
     expect(await core.backgroundScanDecision()).toMatchObject({ required: true, mode: 'incremental' });
-    await vi.waitFor(() => expect(attempts).not.toHaveLength(0));
+    await eventually(() => attempts.length > 0);
     expect(attempts.at(-1)).toMatchObject({ outcome: 'completed', scan_mode: 'none', apply_mode: 'delta' });
     // Measured here: 218 vault-area calls and 1373 total for five changed
     // files. The numbers are identical on a vault four times this size, so they
