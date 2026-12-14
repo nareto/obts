@@ -490,7 +490,7 @@ describe('opt-in error diagnostics backend', () => {
   it('migrates schema 3 metadata while deleting legacy arbitrary error details', async () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-diagnostics-migration-'));
     roots.push(root);
-    const initial = await createObtsServer({ dataDir: root });
+    const initial = await createObtsServer({ dataDir: root }, { readiness: { autoStart: false } });
     servers.push(initial);
     await initial.app.close();
     servers.splice(servers.indexOf(initial), 1);
@@ -508,7 +508,7 @@ describe('opt-in error diagnostics backend', () => {
     delete legacy.diagnostic_events;
     await writeFile(metadataPath, `${JSON.stringify(legacy, null, 2)}\n`);
 
-    const migrated = await createObtsServer({ dataDir: root });
+    const migrated = await createObtsServer({ dataDir: root }, { readiness: { autoStart: false } });
     servers.push(migrated);
     const serialized = JSON.stringify(await migrated.store.snapshot());
     expect((await migrated.store.snapshot()).schema_version).toBe(8);
@@ -524,7 +524,7 @@ describe('opt-in error diagnostics backend', () => {
       publicBaseUrl: 'http://127.0.0.1:0',
       sessionSecret: 'diagnostic-test-session-secret',
       diagnosticIngestEnabled: enabled
-    });
+    }, { readiness: { autoStart: false } });
     servers.push(server);
     const baseUrl = await server.app.listen({ host: '127.0.0.1', port: 0 });
     const setup = await fetch(`${baseUrl}/api/v1/setup`, {

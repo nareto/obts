@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createObtsServer, type ObtsServer } from '../src/server/app.js';
 import { OperationalLog } from '../src/server/operationalLog.js';
@@ -68,6 +68,7 @@ describe('schema 4 sync timing diagnostics', () => {
   const servers: ObtsServer[] = [];
 
   afterEach(async () => {
+    vi.useRealTimers();
     await Promise.all(servers.splice(0).map(async (server) => await server.app.close()));
     await Promise.all(roots.splice(0).map(async (root) => await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })));
   });
@@ -107,7 +108,7 @@ describe('schema 4 sync timing diagnostics', () => {
         sessionSecret: 'sync-timing-fixture-secret-value',
         diagnosticIngestEnabled: true
       },
-      { operationalLog: new OperationalLog('info', (line) => lines.push(line)) }
+      { readiness: { autoStart: false }, operationalLog: new OperationalLog('info', (line) => lines.push(line)) }
     );
     servers.push(server);
     const baseUrl = await server.app.listen({ port: 0, host: '127.0.0.1' });
@@ -163,12 +164,16 @@ describe('schema 4 sync timing diagnostics', () => {
   });
 
   it('keeps diagnostic storage bounded by retention and the automatic per-device budget', async () => {
+    // The budget is a clock window. Freezing the clock keeps a request loop from straddling a hour or
+    // day boundary, which would reset the window mid-case; timers stay real so the server runs normally.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-02-01T12:00:00.000Z'));
     const server = await createObtsServer({
       dataDir: await dataRoot(roots),
       publicBaseUrl: 'http://127.0.0.1:0',
       sessionSecret: 'sync-timing-retention-secret-value',
       diagnosticIngestEnabled: true
-    });
+    }, { readiness: { autoStart: false } });
     servers.push(server);
     const baseUrl = await server.app.listen({ port: 0, host: '127.0.0.1' });
     const fixture = await setupAdmin(baseUrl);

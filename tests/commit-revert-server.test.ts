@@ -143,7 +143,7 @@ async function commits(query = '') {
 beforeEach(async () => {
   await mkdir('tmp/commit-revert-server', { recursive: true });
   root = await mkdtemp(join(process.cwd(), 'tmp/commit-revert-server/run-'));
-  server = await createObtsServer({ dataDir: join(root, 'server'), publicBaseUrl: 'http://127.0.0.1:0', sessionSecret: SECRET });
+  server = await createObtsServer({ dataDir: join(root, 'server'), publicBaseUrl: 'http://127.0.0.1:0', sessionSecret: SECRET }, { readiness: { autoStart: false } });
   await listen(server);
   await request('POST', '/api/v1/setup', { username: 'owner', password: 'synthetic-test-password-1234', display_name: 'Owner' }, { authenticated: false });
   vaultId = (await post('/api/v1/vaults', { display_name: 'Synthetic vault' })).vault_id;
@@ -171,7 +171,7 @@ describe('OBTS-SYNC-REVERT-001 commit list and provenance', () => {
     const next = await commits(`?limit=2&cursor=${page.next_cursor}`);
     expect(next.commits.map((commit: { sha: string }) => commit.sha)).not.toContain(page.commits[0].sha);
     expect(next.commits.length).toBeGreaterThan(0);
-  }, 60_000);
+  });
 
   it('reports the bounded batch-trailer search state for a batch that is not in recent history', async () => {
     await seedVaultWithABatch();
@@ -181,7 +181,7 @@ describe('OBTS-SYNC-REVERT-001 commit list and provenance', () => {
     expect(missing.batch.scanned).toBeGreaterThan(0);
     const invalid = await request('GET', `/api/v1/vaults/${vaultId}/history/commits?batch=${encodeURIComponent('!!')}`);
     expect(invalid.status).toBe(400);
-  }, 60_000);
+  });
 
   it('returns one commit with its changes and directory outcomes, and refuses a commit outside canonical history', async () => {
     await seedVaultWithABatch();
@@ -205,7 +205,7 @@ describe('OBTS-SYNC-REVERT-001 commit list and provenance', () => {
     expect(unknown.status).toBe(404);
     const malformed = await request('GET', `/api/v1/vaults/${vaultId}/history/commits/not-a-sha`);
     expect(malformed.status).toBe(400);
-  }, 60_000);
+  });
 });
 
 describe('OBTS-SYNC-REVERT-001 revert review and apply', () => {
@@ -217,7 +217,7 @@ describe('OBTS-SYNC-REVERT-001 revert review and apply', () => {
     const sha = page.commits[0].sha;
     const noCsrf = await request('POST', `/api/v1/vaults/${vaultId}/history/commits/${sha}/revert/preview`, { expected_main: page.current_main, resolution_kind: 'use_device' }, { csrf: false });
     expect(noCsrf.status).toBe(403);
-  }, 60_000);
+  });
 
   it('reviews the commit against current main and reverts it in one forward commit', async () => {
     await seedVaultWithABatch();
@@ -283,7 +283,7 @@ describe('OBTS-SYNC-REVERT-001 revert review and apply', () => {
     expect(revertedPage.commits[0]).toMatchObject({ sha: applied.revert_commit, origin: { kind: 'revert' } });
     const revertedDetail = await request('GET', `/api/v1/vaults/${vaultId}/history/commits/${applied.revert_commit}`);
     expect(revertedDetail.json.origin).toMatchObject({ kind: 'revert', label: 'Commit revert' });
-  }, 90_000);
+  });
 
   it('answers a duplicate apply idempotently and refuses to revert the same commit twice', async () => {
     await seedVaultWithABatch();
@@ -306,7 +306,7 @@ describe('OBTS-SYNC-REVERT-001 revert review and apply', () => {
     });
     expect(again.status).toBe(409);
     expect(again.json.error.code).toBe('revert_not_needed');
-  }, 90_000);
+  });
 
   it('reverts a revert as an ordinary revert', async () => {
     await seedVaultWithABatch();
@@ -331,7 +331,7 @@ describe('OBTS-SYNC-REVERT-001 revert review and apply', () => {
     });
     expect(back.main).not.toBe(applied.revert_commit);
     expect(await server.git.treeHash(vaultId, back.main)).toBe(await server.git.treeHash(vaultId, target.sha));
-  }, 90_000);
+  });
 
   it('rejects a review whose main advanced over the reverted paths and accepts one that did not', async () => {
     const { client, deviceRoot } = await seedVaultWithABatch();
@@ -364,7 +364,7 @@ describe('OBTS-SYNC-REVERT-001 revert review and apply', () => {
     expect(await server.git.getRef(vaultId, 'refs/heads/main')).toBe(applied.revert_commit);
     const remaining = await server.git.readBlobAtPath(vaultId, applied.revert_commit, 'Unrelated.md');
     expect(remaining.toString('utf8')).toBe('unrelated note\n');
-  }, 120_000);
+  });
 
   it('rejects a stale preview tree and a stale review fingerprint', async () => {
     await seedVaultWithABatch();
@@ -386,7 +386,7 @@ describe('OBTS-SYNC-REVERT-001 revert review and apply', () => {
     expect(wrongFingerprint.status).toBe(409);
     expect(wrongFingerprint.json.error.code).toBe('stale_revert_preview');
     expect((await server.store.snapshot()).sync_operations.filter((operation) => operation.operation_type === 'commit_revert')).toEqual([]);
-  }, 90_000);
+  });
 
   it('decides both endpoints of a rename together and refuses split units and whole-file-keeping choices', async () => {
     await seedVaultWithABatch();
@@ -419,7 +419,7 @@ describe('OBTS-SYNC-REVERT-001 revert review and apply', () => {
       expect.objectContaining({ path: 'Notes/Reading.md', operation: 'added', content: 'reading list\n' }),
       expect.objectContaining({ path: 'Notes/Shelf.md', operation: 'deleted' })
     ]));
-  }, 90_000);
+  });
 
   it('reverts the commit that first imported the vault content, and refuses an empty commit', async () => {
     const deviceRoot = join(root, 'origin');
@@ -468,7 +468,7 @@ describe('OBTS-SYNC-REVERT-001 revert review and apply', () => {
       review_fingerprint: preview.review_fingerprint, resolution_kind: 'use_device'
     });
     expect((await server.git.listTreePaths(vaultId, applied.revert_commit))).toEqual([]);
-  }, 120_000);
+  });
 
   it('keeps sensitive plugin bodies out of the package, the preview and the reveal gate', async () => {
     const { client, deviceRoot } = await seedVaultWithABatch();
@@ -547,7 +547,7 @@ describe('OBTS-SYNC-REVERT-001 revert review and apply', () => {
 
     const audit = (await server.store.snapshot()).audit_log.filter((row) => row.action === 'revert_plugin_content_revealed');
     expect(audit).toHaveLength(1);
-  }, 120_000);
+  });
 
   it('reverts a binary file as a whole file and restores its exact bytes', async () => {
     const { client, deviceRoot } = await seedVaultWithABatch();
@@ -582,7 +582,7 @@ describe('OBTS-SYNC-REVERT-001 revert review and apply', () => {
       resolution_kind: 'use_device'
     });
     expect(await server.git.readBlobAtPath(vaultId, applied.revert_commit, 'Assets/Diagram.png')).toEqual(original);
-  }, 120_000);
+  });
 
   it('refuses a revert that changes the root ignore policy when a paired device cannot attest it', async () => {
     await seedVaultWithABatch();
@@ -614,7 +614,7 @@ describe('OBTS-SYNC-REVERT-001 revert review and apply', () => {
     expect(apply.json.error.code).toBe('root_ignore_capability_required');
     expect((await server.store.snapshot()).sync_operations.filter((operation) => operation.operation_type === 'commit_revert')).toEqual([]);
     expect((await server.store.snapshot()).vaults.find((vault) => vault.vault_id === vaultId)?.status).toBe('active');
-  }, 120_000);
+  });
 
   it('refuses a revert whose result would contain a path the resulting root policy excludes', async () => {
     const { client, deviceRoot } = await seedVaultWithABatch();
@@ -682,7 +682,7 @@ describe('OBTS-SYNC-REVERT-001 revert review and apply', () => {
     await server.app.close();
     servers.splice(servers.indexOf(server), 1);
 
-    const restarted = await createObtsServer({ dataDir: join(root, 'server'), publicBaseUrl: 'http://127.0.0.1:0', sessionSecret: SECRET });
+    const restarted = await createObtsServer({ dataDir: join(root, 'server'), publicBaseUrl: 'http://127.0.0.1:0', sessionSecret: SECRET }, { readiness: { autoStart: false } });
     server = restarted;
     await listen(restarted);
     const db = await restarted.store.snapshot();
@@ -690,5 +690,5 @@ describe('OBTS-SYNC-REVERT-001 revert review and apply', () => {
     expect(db.events.filter((event) => event.event_type === 'commit_reverted')).toHaveLength(1);
     expect(await restarted.git.treeHash(vaultId, preparedMain))
       .toBe(await restarted.git.treeHash(vaultId, target.first_parent as string));
-  }, 120_000);
+  });
 });

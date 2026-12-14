@@ -16,7 +16,6 @@ const deferred = () => {
   return { promise, resolve };
 };
 
-const sleep = async (milliseconds: number) => await new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 afterEach(async () => {
   await Promise.all(servers.splice(0).map(async (server) => await server.app.close()));
@@ -245,14 +244,13 @@ describe('second hardening pass', () => {
     expect(deletion.statusCode).toBe(202);
     releaseComplete.resolve();
     expect((await replay).statusCode).toBe(409);
-    await sleep(5);
   });
 });
 
 async function setupServerAndVault(): Promise<{ server: ObtsServer; cookie: string; csrf: string; vaultId: string }> {
   const root = await mkdtemp(join(tmpdir(), 'obts-second-hardening-'));
   roots.push(root);
-  const server = await createObtsServer({ dataDir: join(root, 'data'), sessionSecret: 'second-hardening-session-secret' });
+  const server = await createObtsServer({ dataDir: join(root, 'data'), sessionSecret: 'second-hardening-session-secret' }, { readiness: { autoStart: false } });
   servers.push(server);
   const setup = await server.app.inject({
     method: 'POST',
