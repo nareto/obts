@@ -54,7 +54,7 @@ import {
   ValidationError
 } from '../shared/validators.js';
 import { AuthError, AuthService, ownedVaultOrThrow } from './authService.js';
-import { ChunkTransferService } from './chunkTransferService.js';
+import { ChunkTransferService, type ChunkTransferOptions } from './chunkTransferService.js';
 import { ConnectionService } from './connectionService.js';
 import { createServerConfig, ensureServerDirectories, type ServerConfig } from './config.js';
 import { DashboardEventHub, type DashboardEventOptions } from './dashboardEvents.js';
@@ -87,7 +87,7 @@ import {
   type ReadinessSource,
   type ReadinessSummary
 } from './readinessSampler.js';
-import { type Admission, VaultLifecycleCoordinator } from './vaultLifecycleCoordinator.js';
+import { type Admission, VaultLifecycleCoordinator, type VaultLifecycleOptions } from './vaultLifecycleCoordinator.js';
 import { OperationalLog, type OperationalFields, RequestLogContext, pushLogFields, safeErrorFields, safeReportedPluginVersion, silentOperationalLog } from './operationalLog.js';
 import {
   commitPreparedNameRepair,
@@ -142,6 +142,10 @@ export type CreateObtsServerOptions = {
   deviceRemoval?: DeviceRemovalOptions;
   /** Automatic pack consolidation thresholds (OBTS-PER-MAINT-001). Defaults are production values. */
   gitMaintenance?: GitMaintenanceOptions;
+  /** Transfer processing retry backoff. Defaults are production values. */
+  transfers?: ChunkTransferOptions;
+  /** Vault deletion retry delay. Defaults are production values. */
+  vaultLifecycle?: VaultLifecycleOptions;
 };
 
 export async function createObtsServer(
@@ -155,7 +159,7 @@ export async function createObtsServer(
   const store = new MetadataStore(config.dataDir, options.metadataPersistence);
   await log.startup('metadata_initialized', async () => await store.initialize());
   const git = new GitService(config);
-  const lifecycle = new VaultLifecycleCoordinator(store, git, config, log);
+  const lifecycle = new VaultLifecycleCoordinator(store, git, config, log, options.vaultLifecycle);
   lifecycle.restoreDurableBarriers(await store.snapshot());
   await log.startup('deletions_reconciled', async () => await lifecycle.reconcileDeletingVaultRows());
   lifecycle.restoreDurableBarriers(await store.snapshot());
@@ -184,7 +188,7 @@ export async function createObtsServer(
       }
     }
   });
-  const chunkTransfers = new ChunkTransferService(config, git, sync, lifecycle, {}, log);
+  const chunkTransfers = new ChunkTransferService(config, git, sync, lifecycle, {}, log, options.transfers);
   lifecycle.attachTransferLifecycle(chunkTransfers);
   await log.startup('transfers_initialized', async () => await chunkTransfers.initialize(async (session) =>
     // A projection read: the resolver receives detached rows owned by this caller instead of the

@@ -41,6 +41,9 @@ const COMMIT_PATTERN = /^[0-9a-f]{40}$/u;
 const IDENTIFIER_PATTERN = /^[A-Za-z0-9_:-]{1,256}$/u;
 const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
 const MAX_PROCESSING_ATTEMPTS = 64;
+/** First retry of a failed processing attempt; each further attempt doubles it up to the cap. */
+const RETRY_BASE_MS = 1_000;
+const RETRY_MAX_MS = 60_000;
 const MAX_RESULT_CODE_LENGTH = 128;
 const MAX_RESULT_MESSAGE_LENGTH = 2048;
 const MAX_DEVICE_REF_LENGTH = 512;
@@ -52,6 +55,14 @@ const SCAN_OPERATIONAL = 'operational';
 const SCAN_VERDICT = 'verdict';
 
 export type PersistedDeviceResolver = (session: PushSession) => Promise<AuthenticatedDevice | null>;
+
+export type ChunkTransferOptions = {
+  /**
+   * Backoff before a failed processing attempt is retried. Production keeps a second and doubles it per
+   * attempt; a test that exercises the retry path lowers it so the wait is the code's, not the clock's.
+   */
+  retryBaseMs?: number;
+};
 
 type ChunkReceipt = { index: number; bytes: number; sha256: string };
 
@@ -102,7 +113,8 @@ export class ChunkTransferService {
     private readonly sync: SyncService,
     private readonly lifecycle?: VaultLifecycleCoordinator,
     private readonly persistence: Partial<DurableFilePersistence> = {},
-    private readonly log: OperationalLog = silentOperationalLog
+    private readonly log: OperationalLog = silentOperationalLog,
+    private readonly options: ChunkTransferOptions = {}
   ) {}
 
   isReady(): boolean {
@@ -867,7 +879,7 @@ export class ChunkTransferService {
           const latest = await this.requireSession(auth, transferId);
           if (latest.status !== 'processing') return;
           const attempts = (latest.processing_attempts ?? 0) + 1;
-          const retryMs = Math.min(60_000, 1_000 * (2 ** Math.min(attempts - 1, 6)));
+          const retryMs = Math.min(RETRY_MAX_MS, (this.options.retryBaseMs ?? RETRY_BASE_MS) * (2 ** Math.min(attempts - 1, 6)));
           latest.result = null;
           latest.processing_attempts = attempts;
           latest.processing_error_code = error instanceof GitCommandError ? 'server_git_error' : 'server_processing_error';

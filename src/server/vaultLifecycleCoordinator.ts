@@ -30,6 +30,7 @@ import {
 } from './deletionRoot.js';
 
 const RECEIPT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+/** Pause before the deletion worker retries a step that failed. */
 const RETRY_DELAY_MS = 1_000;
 const VAULT_ID_PATTERN = /^[A-Za-z0-9_]+$/u;
 const STORAGE_ERROR_CODES = new Set(['EACCES', 'EBUSY', 'EIO', 'EISDIR', 'EMFILE', 'ENFILE', 'ENOSPC', 'ENOTDIR', 'EROFS']);
@@ -57,6 +58,14 @@ type Barrier = {
 
 export type Admission = { release(): void };
 
+export type VaultLifecycleOptions = {
+  /**
+   * Pause before the deletion worker retries a failed step. Production keeps a second; a test that drives
+   * a retry lowers it so the wait is the code's, not the clock's.
+   */
+  retryDelayMs?: number;
+};
+
 /**
  * Device-scoped barrier used by permanent device removal. `closing` rejects new leases; `active` counts
  * admitted and detached device work (request handlers and background transfer processors) that must
@@ -71,13 +80,17 @@ export class VaultLifecycleCoordinator {
   private stopping = false;
   private receiptExpiryTimer: NodeJS.Timeout | null = null;
   private invalidReceiptTimestamp = false;
+  private readonly retryDelayMs: number;
 
   constructor(
     private readonly store: MetadataStore,
     private readonly git: GitService,
     private readonly config: ServerConfig,
-    private readonly log: OperationalLog = silentOperationalLog
-  ) {}
+    private readonly log: OperationalLog = silentOperationalLog,
+    options: VaultLifecycleOptions = {}
+  ) {
+    this.retryDelayMs = options.retryDelayMs ?? RETRY_DELAY_MS;
+  }
 
   attachTransferLifecycle(transfer: TransferLifecycle): void {
     this.transferLifecycle = transfer;
@@ -539,7 +552,7 @@ export class VaultLifecycleCoordinator {
         this.log.backgroundFailure('pending_deletion', error);
         barrier.closing = true;
         barrier.closed = false;
-        await this.sleep(RETRY_DELAY_MS);
+        await this.sleep(this.retryDelayMs);
         continue;
       }
       const job = db.deletion_jobs.find((candidate) => candidate.vault_id === vaultId);
@@ -553,7 +566,7 @@ export class VaultLifecycleCoordinator {
             this.log.backgroundFailure('pending_deletion', error);
             barrier.closing = true;
             barrier.closed = false;
-            await this.sleep(RETRY_DELAY_MS);
+            await this.sleep(this.retryDelayMs);
             continue;
           }
         }
@@ -589,7 +602,7 @@ export class VaultLifecycleCoordinator {
         this.log.backgroundFailure('pending_deletion', error);
         const code: DeletionErrorCode = error instanceof DeletionFailure ? error.code : 'storage_unavailable';
         await this.recordRetry(vaultId, code).catch((error) => this.log.backgroundFailure('deletion_retry_record', error));
-        await this.sleep(RETRY_DELAY_MS);
+        await this.sleep(this.retryDelayMs);
       }
     }
   }
@@ -765,7 +778,7 @@ export class VaultLifecycleCoordinator {
     await this.store.mutateDurably((db) => {
       const job = db.deletion_jobs.find((candidate) => candidate.vault_id === vaultId);
       if (!job) return;
-      job.retry_at = new Date(Date.now() + RETRY_DELAY_MS).toISOString();
+      job.retry_at = new Date(Date.now() + this.retryDelayMs).toISOString();
       job.error_code = code;
     });
   }
