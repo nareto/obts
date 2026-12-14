@@ -1016,7 +1016,7 @@ describe('Phase 1 sync without conflict resolution', () => {
       const phone = await pairPlugin(admin, phoneDir, 'phone');
 
       // This tests ordinary tombstones, not an old editor save in the apply horizon.
-      await new Promise((resolve) => setTimeout(resolve, 3100));
+      await expireAuthoringHorizons(desktop, desktopDir);
       expect((await desktop.syncOnce()).status).toBe('Synced');
       await rm(join(desktopDir, 'Delete Me'), { recursive: true, force: true });
       await rm(join(desktopDir, 'Keep Shell', 'note.md'));
@@ -1082,7 +1082,7 @@ describe('Phase 1 sync without conflict resolution', () => {
     expect(await isDirectory(join(receiverDir, 'mainvault', 'Nested', 'Empty Leaf'))).toBe(true);
 
     // Exercise ordinary directory moves after the conservative apply horizon.
-    await new Promise((resolve) => setTimeout(resolve, 3100));
+    await expireAuthoringHorizons(source, sourceDir);
     expect((await source.syncOnce()).status).toBe('Synced');
     await mkdirp(join(sourceDir, '.trash'));
     await rename(join(sourceDir, 'mainvault'), join(sourceDir, '.trash', 'mainvault'));
@@ -1190,7 +1190,7 @@ describe('Phase 1 sync without conflict resolution', () => {
     expect(await isDirectory(join(receiverDir, 'mainvault', 'Nested'))).toBe(true);
 
     // Exercise ordinary directory moves after the conservative apply horizon.
-    await new Promise((resolve) => setTimeout(resolve, 3100));
+    await expireAuthoringHorizons(source, sourceDir);
     expect((await source.syncOnce()).status).toBe('Synced');
     await mkdirp(join(sourceDir, '.trash'));
     await rename(join(sourceDir, 'mainvault'), join(sourceDir, '.trash', 'mainvault'));
@@ -8465,6 +8465,21 @@ const SCAN_PROOF_AGE_MS = 10_000;
 async function ageFilesBeyondScanProof(vaultDir: string, filePaths: string[]): Promise<void> {
   const when = new Date(Date.now() - SCAN_PROOF_AGE_MS);
   for (const filePath of filePaths) await utimes(join(vaultDir, filePath), when, when);
+}
+
+// An apply leaves an authoring horizon behind: for three seconds a local edit under a path
+// it touched is treated as an old editor save and held instead of classified. A case that
+// exercises an ordinary edit records every horizon as already elapsed, which is the durable
+// state the next sync reads, instead of spending the three seconds of wall clock.
+async function expireAuthoringHorizons(plugin: ObtsPluginClient, vaultDir: string): Promise<void> {
+  const provenancePath = join(vaultDir, '.obts', 'stale-provenance.json');
+  const saved = JSON.parse(await readFile(provenancePath, 'utf8')) as { horizons: Array<{ expiry: number }> };
+  expect(saved.horizons.length).toBeGreaterThan(0);
+  for (const horizon of saved.horizons) horizon.expiry = 1;
+  await writeFile(provenancePath, `${JSON.stringify(saved)}\n`);
+  // No horizon is live any more, by the plugin's own reading of the record.
+  const core = (plugin as unknown as { client: { staleProvenanceSettleAt(): Promise<number | null> } }).client;
+  expect(await core.staleProvenanceSettleAt()).toBeNull();
 }
 
 async function awaitState(plugin: ObtsPluginClient) {
