@@ -1,4 +1,3 @@
-import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,26 +5,32 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
+import { spawnToCompletion } from './helpers/childProcess.js';
+
 const helper = pathToFileURL(resolve('scripts/bridge-stack-runtime.mjs')).href;
-function run(source: string) {
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `import assert from 'node:assert/strict'; import * as runtime from ${JSON.stringify(helper)}; ${source}`], { encoding: 'utf8', timeout: 20_000 });
+// No child deadline: every probe here is a short Node run and a couple of Git calls, and a loaded
+// host may only make one slower. A probe that never returns is a hang, which the suite's own guard
+// reports.
+async function run(source: string) {
+  const result = await spawnToCompletion(process.execPath, ['--input-type=module', '-e', `import assert from 'node:assert/strict'; import * as runtime from ${JSON.stringify(helper)}; ${source}`]);
+  expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);
 }
 
 describe('disposable Bridge stack runtime safety', () => {
-  it('does not inherit PostgreSQL credentials, routing or user configuration', () => {
-    run(`
+  it('does not inherit PostgreSQL credentials, routing or user configuration', async () => {
+    await run(`
       process.env.PGHOSTADDR = '192.0.2.1'; process.env.PGPASSWORD = 'not-a-credential'; process.env.PGSERVICE = 'unwanted';
       const env = runtime.postgresEnvironment('/tmp/private-fixture', '/usr/bin');
       assert.deepEqual(Object.keys(env).sort(), ['HOME','LANG','PATH','PGCONNECT_TIMEOUT','PGPASSFILE'].sort());
       assert.equal(env.HOME, '/tmp/private-fixture'); assert.equal(env.PGPASSFILE, '/tmp/private-fixture/empty.pgpass');
     `);
   });
-  it.each(['"--use-env-proxy"', '--use_env_proxy', '--use-env-proxy'])('rejects accepted proxy option spelling %s', option => {
-    run(`assert.equal(runtime.proxyRuntimeEnabled({NODE_OPTIONS:${JSON.stringify(option)}}, []),true); assert.equal(runtime.proxyRuntimeEnabled({},[${JSON.stringify(option)}]),true);`);
+  it.each(['"--use-env-proxy"', '--use_env_proxy', '--use-env-proxy'])('rejects accepted proxy option spelling %s', async option => {
+    await run(`assert.equal(runtime.proxyRuntimeEnabled({NODE_OPTIONS:${JSON.stringify(option)}}, []),true); assert.equal(runtime.proxyRuntimeEnabled({},[${JSON.stringify(option)}]),true);`);
   });
-  it('isolates Git objects and configuration inside the synthetic root', () => {
-    run(`
+  it('isolates Git objects and configuration inside the synthetic root', async () => {
+    await run(`
       const {mkdtempSync,mkdirSync,readdirSync,rmSync,existsSync} = await import('node:fs');
       const {tmpdir} = await import('node:os'); const {join} = await import('node:path'); const {spawnSync} = await import('node:child_process');
       const root = mkdtempSync(join(tmpdir(),'obts-git-isolation-')); const outside = join(root,'external'); const own = join(root,'own'); mkdirSync(outside); mkdirSync(own);
@@ -40,8 +45,8 @@ describe('disposable Bridge stack runtime safety', () => {
       } finally {rmSync(root,{recursive:true,force:true});}
     `);
   });
-  it('rechecks an empty process enumeration while its group still exists', () => {
-    run(`
+  it('rechecks an empty process enumeration while its group still exists', async () => {
+    await run(`
       const group=new runtime.OwnedProcessGroup({pid:1073741824}); let scans=0; let killed=false;
       group.members=async()=>{scans++;return scans===1||killed?[]:[{pid:1073741824,start:'1',state:'S'}];};
       const kill=process.kill;
@@ -49,36 +54,43 @@ describe('disposable Bridge stack runtime safety', () => {
       try {await group.stop(true);assert.equal(killed,true);assert.ok(scans>=2);} finally {process.kill=kill;}
     `);
   });
-  it('keeps missing memory observations distinct from measured zero anonymous memory', () => {
-    run(`
+  it('keeps missing memory observations distinct from measured zero anonymous memory', async () => {
+    await run(`
       assert.equal(runtime.parseMemory('State: Z'), null);
       assert.deepEqual(runtime.parseMemory('VmRSS: 5 kB\nRssAnon: 0 kB'), {rss:5120,anon:0});
       const missing = runtime.summarizeMemory([{phase:'small',rustRss:null,rustAnon:null,nodeRss:null,nodeAnon:null}], 'small');
       assert.equal(missing.rustValidSamples, 0); assert.equal(missing.rustRss, null); assert.equal(missing.nodeRss, null);
     `.replace("5 kB\nRssAnon", '5 kB\\nRssAnon'));
   });
-  it.each(['SIGINT', 'SIGTERM'])('stops continuation after draining work on %s', signal => {
-    run(`
+  it.each(['SIGINT', 'SIGTERM'])('stops continuation after draining work on %s', async signal => {
+    await run(`
       const control = new runtime.RunControl(); let drained = false; let continued = false;
+      // A run that is doing work keeps its process open; this stand-in does the same, so the signal
+      // below is delivered instead of the process exiting first. Its period takes no part in the case.
+      const workInFlight = setInterval(() => {}, 1000);
       try {
         control.checkpoint('setup');
-        setTimeout(() => process.kill(process.pid, ${JSON.stringify(signal)}), 10);
-        await new Promise(resolve => setTimeout(resolve, 80)); drained = true;
+        // The interruption is awaited as a state: the checkpoint after it cannot run before the
+        // handler that is supposed to stop the run has run, however loaded this host is.
+        const interrupted = new Promise(resolve => process.once(${JSON.stringify(signal)}, resolve));
+        process.kill(process.pid, ${JSON.stringify(signal)});
+        await interrupted;
+        clearInterval(workInFlight);
+        drained = true;
         control.checkpoint('next-setup-step'); continued = true;
       } catch (error) { assert.equal(error.category, 'interrupted'); }
-      finally { assert.equal(drained, true); assert.equal(continued, false); control.dispose(); }
+      finally { clearInterval(workInFlight); assert.equal(drained, true); assert.equal(continued, false); control.dispose(); }
     `);
   });
-  it('stops surviving descendants after the group leader exits', () => {
-    run(`
+  it('stops surviving descendants after the group leader exits', async () => {
+    await run(`
       const {spawn} = await import('node:child_process');
       const {once} = await import('node:events');
       const source = "const {spawn}=require('node:child_process'); spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'}); process.on('SIGUSR2',()=>process.exit(0)); setInterval(()=>{},1000);";
       const child = spawn(process.execPath, ['-e',source], {detached:true,stdio:'ignore'});
       const group = new runtime.OwnedProcessGroup(child);
       try {
-        const deadline = Date.now()+5000;
-        while ((await group.members()).length < 2 && Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,20));
+        while ((await group.members()).length < 2) await new Promise(resolve=>setTimeout(resolve,20));
         assert.equal((await group.members()).length, 2);
         const exited = once(child,'exit'); child.kill('SIGUSR2'); await exited;
         assert.equal((await group.members()).length, 1);
@@ -86,8 +98,8 @@ describe('disposable Bridge stack runtime safety', () => {
       } finally { await group.stop(true); }
     `);
   });
-  it('refuses to signal an unconfirmed process-group identity', () => {
-    run(`
+  it('refuses to signal an unconfirmed process-group identity', async () => {
+    await run(`
       const {spawn} = await import('node:child_process');
       const child = spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore'});
       const group = new runtime.OwnedProcessGroup(child); const saved = new Map(group.known);
@@ -98,11 +110,12 @@ describe('disposable Bridge stack runtime safety', () => {
       } finally { group.known = saved; await group.stop(true); }
     `);
   });
-  it('sanitizes invalid credential-bearing URLs without reaching setup', () => {
+  it('sanitizes invalid credential-bearing URLs without reaching setup', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'obts-stack-preflight-test-'));
     try {
       const canary = randomBytes(32).toString('hex');
-      const result = spawnSync(process.execPath, [resolve('scripts/check-bridge-stack.mjs')], { encoding: 'utf8', timeout: 20_000, env: { PATH: process.env.PATH, TMPDIR: directory, OBTS_SYNTHETIC_POSTGRES_URL: `postgresql://synthetic:${canary}@[::` } });
+      const result = await spawnToCompletion(process.execPath, [resolve('scripts/check-bridge-stack.mjs')], { env: { PATH: process.env.PATH, TMPDIR: directory, OBTS_SYNTHETIC_POSTGRES_URL: `postgresql://synthetic:${canary}@[::` } });
+      expect(result.error).toBeUndefined();
       expect(`${result.stdout}${result.stderr}`.includes(canary)).toBe(false);
       expect(result.status).toBe(1);
       expect(result.stderr.length).toBe(0);
