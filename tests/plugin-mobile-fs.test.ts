@@ -113,23 +113,30 @@ describe('mobile DataAdapter filesystem', () => {
     await fs.promises.writeFile('/.obts/state.json.tmp-a-1', 'new');
 
     // Hold the destination aside, as a slow native rename would, and read it
-    // from a concurrent task meanwhile.
+    // from a concurrent task meanwhile: the gap stays open until the readers are issued, so when they
+    // run is the fixture's decision rather than the host's.
     const rename = adapter.rename.bind(adapter);
-    let reads: Promise<unknown[]> | null = null;
+    let enterGap!: () => void;
+    const inGap = new Promise<void>((resolve) => { enterGap = resolve; });
+    let releaseGap!: () => void;
+    const gapReleased = new Promise<void>((resolve) => { releaseGap = resolve; });
     adapter.rename = async (from: string, to: string) => {
       await rename(from, to);
       if (from === '.obts/state.json' && to.includes('.obts-replace-backup')) {
         expect(await adapter.exists('.obts/state.json')).toBe(false);
-        reads = Promise.all([
-          fs.promises.readFile('/.obts/state.json', 'utf8'),
-          fs.promises.stat('/.obts/state.json').then((stats: { size: number }) => stats.size),
-          fs.promises.lstat('/.obts/state.json').then((stats: { size: number }) => stats.size)
-        ]);
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        enterGap();
+        await gapReleased;
       }
     };
-    await fs.promises.rename('/.obts/state.json.tmp-a-1', '/.obts/state.json');
-    expect(reads).not.toBeNull();
+    const work = fs.promises.rename('/.obts/state.json.tmp-a-1', '/.obts/state.json');
+    await inGap;
+    const reads = Promise.all([
+      fs.promises.readFile('/.obts/state.json', 'utf8'),
+      fs.promises.stat('/.obts/state.json').then((stats: { size: number }) => stats.size),
+      fs.promises.lstat('/.obts/state.json').then((stats: { size: number }) => stats.size)
+    ]);
+    releaseGap();
+    await work;
     expect(await reads).toEqual(['new', 3, 3]);
   });
 

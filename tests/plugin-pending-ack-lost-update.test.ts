@@ -214,12 +214,15 @@ describe('pending acknowledgement over a lagging local_main', () => {
     let armed = false;
     let openGap!: () => void;
     const gapOpened = new Promise<void>((resolve) => { openGap = resolve; });
+    let hintLanded!: () => void;
+    const hintPublished = new Promise<void>((resolve) => { hintLanded = resolve; });
     raw.rename = async (from: string, to: string) => {
       await rename(from, to);
       if (armed && from === '.obts/state.json' && to.includes('.obts-replace-backup')) {
         armed = false;
         openGap();
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        // The gap stays open until the hint has published, so the hint always lands inside it.
+        await hintPublished;
       }
     };
     // The user keeps typing: a watcher hint reads the state before the
@@ -241,7 +244,11 @@ describe('pending acknowledgement over a lagging local_main', () => {
       core.updateQueue = async (mutator: unknown) => {
         core.updateQueue = updateQueue;
         await gapOpened;
-        return await updateQueue(mutator);
+        try {
+          return await updateQueue(mutator);
+        } finally {
+          hintLanded();
+        }
       };
       armed = true;
       hint = value.plugin.recordLocalChangeHint(['a.md']);
