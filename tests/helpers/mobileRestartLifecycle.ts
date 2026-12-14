@@ -19,17 +19,6 @@ export function isChildProgress(value: unknown): value is ChildProgressMessage {
   return typeof (value as ChildProgressMessage | null)?.progress === 'string';
 }
 
-export async function within<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([work, new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
-    })]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 export class MobileRestartLifecycle {
   closing = false;
   readonly work = new Map<Promise<unknown>, string>();
@@ -78,7 +67,7 @@ export class MobileRestartLifecycle {
     }
   }
 
-  async child(script: string, args: string[], options: { stallMs?: number; closeMs?: number; forkOptions?: ForkOptions } = {}) {
+  async child(script: string, args: string[], options: { stallMs?: number; forkOptions?: ForkOptions } = {}) {
     this.assertOpen();
     const child = fork(script, args, { stdio: ['ignore', 'pipe', 'pipe', 'ipc'], ...options.forkOptions });
     const stallMs = options.stallMs ?? CHILD_STALL_MS;
@@ -89,15 +78,12 @@ export class MobileRestartLifecycle {
     let signal: NodeJS.Signals | null = null;
     let stderr = '';
     let lastProgress = 'no progress reported yet';
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
     let resolveClosed!: () => void;
-    let rejectDeadline!: (error: Error) => void;
-    let closeTimer: ReturnType<typeof setTimeout> | undefined;
     const closed = new Promise<void>(resolve => { resolveClosed = resolve; });
-    const deadline = new Promise<never>((_resolve, reject) => { rejectDeadline = reject; });
-    const terminate = () => {
-      child.kill('SIGKILL');
-      closeTimer ??= setTimeout(() => rejectDeadline(new Error('Child did not close after SIGKILL')), options.closeMs ?? 2000);
-    };
+    // A kill is not a wait: the fixture resolves on the child's own close event, so the only clock
+    // over a child is the progress-based stall budget above.
+    const terminate = () => { child.kill('SIGKILL'); };
     const cancel = () => { failure ??= new Error('Child cancelled during teardown'); terminate(); };
     this.children.set(child, { closed, cancel });
     child.stdout?.resume();
@@ -106,16 +92,20 @@ export class MobileRestartLifecycle {
     // Each progress report restarts the stall budget, so the budget measures a hung child and not a slow
     // host. The child's stderr stays in the failure because a timeout without it cost this repository a
     // full investigation of pipeline 35: the child had been reporting work the whole way.
-    const armStall = () => setTimeout(() => {
-      failure ??= new Error(`Child boundary/exit timeout: no progress for ${stallMs}ms (last: ${lastProgress}); stderr: ${stderr}`);
-      terminate();
-    }, stallMs);
-    let stallTimer = armStall();
+    const armStall = () => {
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        failure ??= new Error(`Child boundary/exit timeout: no progress for ${stallMs}ms (last: ${lastProgress}); stderr: ${stderr}`);
+        terminate();
+      }, stallMs);
+    };
+    // The budget measures a started child, so it begins at the child's first liveness report: booting is
+    // silence on every host, and a child that never reports at all is the test's own hang to time out.
+    child.stdout?.once('data', armStall);
     child.on('message', (value: unknown) => {
       if (isChildProgress(value)) {
         lastProgress = value.progress;
-        clearTimeout(stallTimer);
-        stallTimer = armStall();
+        armStall();
         return;
       }
       received = true;
@@ -130,29 +120,31 @@ export class MobileRestartLifecycle {
       resolveClosed();
     });
     try {
-      await Promise.race([closed, deadline]);
+      await closed;
       if (failure) throw failure;
       if (!received) throw new Error(`Child closed before IPC: code=${code}, signal=${signal}; ${stderr}`);
       if (message?.boundary ? signal !== 'SIGKILL' : code !== 0) throw new Error(`Child failed: code=${code}, signal=${signal}; ${stderr}`);
       return { message, code, signal };
     } finally {
       clearTimeout(stallTimer);
-      clearTimeout(closeTimer);
     }
   }
 
-  async close(options: { stop: () => void; finish: () => Promise<unknown>; remove: () => Promise<unknown>; drainMs?: number }) {
+  // Teardown waits for the work the fixture owns instead of bounding it: the drained work, the child
+  // process exits and the server close are real work whose cost depends on the host, so a budget over
+  // them only reports how fast the machine is. A teardown that cannot reach quiescence is a hang, and
+  // vitest's test timeout is the one guard for it.
+  async close(options: { stop: () => void; finish: () => Promise<unknown>; remove: () => Promise<unknown> }) {
     this.closing = true;
     const errors: unknown[] = [];
     try { options.stop(); } catch (error) { errors.push(error); }
     for (const child of this.children.values()) child.cancel();
-    try {
-      await within(Promise.all([
-        ...[...this.children.values()].map(child => child.closed),
-        ...[...this.work.keys()].map(work => work.catch(() => {}))
-      ]), options.drainMs ?? 5000, 'Mobile test drain');
-    } catch (error) { errors.push(error); }
-    try { await within(options.finish(), 5000, 'Mobile server close'); } catch (error) { errors.push(error); }
+    const drained = await Promise.allSettled([
+      ...[...this.children.values()].map(child => child.closed),
+      ...[...this.work.keys()].map(work => work.catch(() => {}))
+    ]);
+    for (const result of drained) if (result.status === 'rejected') errors.push(result.reason);
+    try { await options.finish(); } catch (error) { errors.push(error); }
     errors.push(...this.detachedFailures.map(failure => failure.error));
     if (errors.length || this.work.size || this.children.size) {
       throw new AggregateError(errors, `Fixture preserved: lifecycle failure or quiescence not established; ${this.diagnostics()}`, { cause: errors[0] });

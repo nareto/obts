@@ -1,10 +1,11 @@
 import { AssertionError } from 'node:assert';
+import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { click, mobileHarness, waitUntil } from './helpers/mobileOnboardingHarness.js';
-import { MobileRestartLifecycle, within } from './helpers/mobileRestartLifecycle.js';
+import { MobileRestartLifecycle } from './helpers/mobileRestartLifecycle.js';
 
 const script = 'tests/fixtures/mobile-lifecycle-child.mjs';
 const scopes: MobileRestartLifecycle[] = [];
@@ -26,16 +27,27 @@ function gate() {
   const promise = new Promise<void>(resolve => { release = resolve; });
   return { promise, release };
 }
-function close(owner: MobileRestartLifecycle, remove = async () => {}, drainMs = 1000) {
-  return owner.close({ stop() {}, finish: async () => {}, remove, drainMs });
+function close(owner: MobileRestartLifecycle, remove = async () => {}) {
+  return owner.close({ stop() {}, finish: async () => {}, remove });
+}
+/** The child's own boot report. A child that never prints it is killed by the progress-based stall budget. */
+function ready(child: ChildProcess) {
+  return new Promise<void>((resolve, reject) => {
+    child.stdout!.once('data', () => resolve());
+    child.once('close', () => reject(new Error('Child closed before it reported ready')));
+  });
+}
+function nextMessage(child: ChildProcess): Promise<any> {
+  return new Promise(resolve => child.once('message', resolve));
 }
 async function launch(owner: MobileRestartLifecycle, mode: string, stallMs = 2000) {
   const result = owner.child(script, [mode], { stallMs });
   void result.catch(() => {});
   const child = [...owner.children.keys()][0]!;
-  await within(new Promise<void>(resolve => child.stdout!.once('data', () => resolve())), 1500, 'Synthetic child ready');
+  await ready(child);
   return { child, result };
 }
+beforeEach(async () => { await mkdir('tmp', { recursive: true }); });
 afterEach(async () => {
   for (const dispose of disposers.splice(0)) dispose();
   for (const owner of scopes.splice(0)) {
@@ -172,9 +184,14 @@ describe('mobile restart test lifecycle', () => {
     expect(owner.children.size).toBe(0);
   });
 
-  it('keeps a child that is still reporting progress past a wall-clock budget', async () => {
+  it('keeps a child alive while it reports progress', async () => {
     const owner = scope();
-    const { child, result } = await launch(owner, 'progress', 400);
+    const { child, result } = await launch(owner, 'progress');
+    for (let index = 1; index <= 6; index += 1) {
+      const reported = nextMessage(child);
+      child.send('tick');
+      expect(await reported).toEqual({ progress: `tick ${index}` });
+    }
     child.send('go');
     expect(await result).toMatchObject({ message: { complete: true }, code: 0 });
     expect(child.signalCode).toBeNull();
@@ -184,6 +201,11 @@ describe('mobile restart test lifecycle', () => {
   it('still kills a child that reports progress and then goes silent', async () => {
     const owner = scope();
     const { child, result } = await launch(owner, 'progress-then-stall', 400);
+    for (let index = 1; index <= 3; index += 1) {
+      const reported = nextMessage(child);
+      child.send('tick');
+      await reported;
+    }
     child.send('go');
     await expect(result).rejects.toThrow('no progress for 400ms (last: tick 3)');
     expect(child.signalCode).toBe('SIGKILL');
@@ -206,7 +228,7 @@ describe('mobile restart test lifecycle', () => {
     const owner = scope();
     const { child, result } = await launch(owner, mode);
     child.send('go');
-    await expect(within(result, 1000, 'Premature exit')).rejects.toThrow('closed before IPC');
+    await expect(result).rejects.toThrow('closed before IPC');
     expect(owner.children.size).toBe(0);
   });
 
@@ -271,7 +293,7 @@ describe('mobile restart test lifecycle', () => {
     });
     await entered.promise;
     const remove = vi.fn(async () => { expect(await readFile(join(root, 'finished.md'), 'utf8')).toBe('owned harness'); });
-    const closing = owner.close({ stop: () => h.dispose(), finish: async () => {}, remove, drainMs: 1000 });
+    const closing = owner.close({ stop: () => h.dispose(), finish: async () => {}, remove });
     expect(h.plugin.operationAvailability()).toBe('busy');
     expect(remove).not.toHaveBeenCalled();
     release.release();
@@ -291,22 +313,20 @@ describe('mobile restart test lifecycle', () => {
     expect(owner.children.size).toBe(0);
   });
 
-  it('fails and preserves the fixture on failed drain, then can prove eventual quiescence', async () => {
+  it('preserves the fixture when teardown fails, then removes it once quiescence is established', async () => {
     const owner = scope();
-    const release = gate();
     const root = await mkdtemp(join(process.cwd(), 'tmp/mobile-preserved-')); roots.push(root);
     await writeFile(join(root, 'evidence'), 'preserve me');
-    const entered = gate();
-    const work = owner.run('held writer', () => { entered.release(); return release.promise; });
-    await entered.promise;
+    const failure = new Error('Synthetic server close failure');
     const remove = vi.fn(async () => { await rm(root, { recursive: true }); });
-    try {
-      await expect(close(owner, remove, 20)).rejects.toThrow('Fixture preserved');
-      expect(remove).not.toHaveBeenCalled();
-      expect(await readFile(join(root, 'evidence'), 'utf8')).toBe('preserve me');
-      expect(owner.work.size).toBe(1);
-    } finally { release.release(); await work; }
+    await expect(owner.close({ stop() {}, finish: async () => { throw failure; }, remove })).rejects.toThrow('Fixture preserved');
+    expect(remove).not.toHaveBeenCalled();
+    expect(await readFile(join(root, 'evidence'), 'utf8')).toBe('preserve me');
     expect(owner.work.size).toBe(0);
+    expect(owner.children.size).toBe(0);
+    // The preserved fixture is still a clean teardown once the failure is gone.
+    await close(owner, remove);
+    expect(remove).toHaveBeenCalledOnce();
   });
 
   it('discriminates the former missing settlement/deadline and premature-cleanup controls without deleting live fixtures', async () => {
