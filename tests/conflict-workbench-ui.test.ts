@@ -21,15 +21,50 @@ describe('conflict workbench UI contract', () => {
     expect(component).not.toContain('class="rail right resolution-rail"');
     expect(component).not.toContain('<b>{index + 1}</b>');
 
-    expect(app).toContain('showList={conflictListOpen || !review}');
-    expect(queue).toContain('class="conflict-queue-toolbar"');
+    // The Conflicts page is just the list; a conflict route shows only the review with a way back.
+    expect(app).not.toContain('conflictListOpen');
+    expect(app).not.toContain('Browse queue');
+    expect(app).not.toContain('Current review');
+    expect(app).not.toContain('Review queue');
+    expect(app).toContain('class="conflict-review-nav"');
+    expect(app).toContain('← All conflicts');
+    expect(app).toContain('conflict-back-link');
+    expect(app).toContain('conflictNotFound');
+    expect(app).toContain('openingConflictId={reviewLoading?.conflictId');
+    expect(queue).not.toContain('conflict-queue-toolbar');
+    expect(queue).not.toContain('<select');
     expect(queue).toContain('class="conflict-queue-cards"');
-    expect(queue).toContain('Review conflict');
+    expect(queue).toContain('Show resolved');
+    expect(queue).toContain('Hide resolved');
+    expect(queue).toContain('aria-expanded');
+    expect(queue).toContain('No open conflicts.');
+    expect(queue).toContain('Opening…');
+    expect(queue).toContain('aria-busy="true"');
+    expect(queue).toContain("conflict.stale ? 'Refresh' : 'Review'");
+    expect(queue).toContain('>View</button>');
+
+    // Opening a review shows progress immediately, dedupes requests, and fails inline with retry.
+    expect(app).toContain('reviewRequests');
+    expect(app).toContain('reviewLoading');
+    expect(app).toContain('Loading review…');
+    expect(app).toContain('Still loading… {reviewLoadingSeconds} s. Large changes can take a while to analyse.');
+    expect(app).toContain('role="alert"');
+    expect(app).toContain('role="status"');
+    expect(app).toContain('aria-live="polite"');
+    expect(app).toContain('Try again');
+    expect(app).toContain('conflict-error');
+    expect(app).toContain('conflict-loading');
+
     expect(styles).toContain('grid-template-columns: 240px minmax(0, 1fr)');
     expect(styles).toContain('@container (max-width: 1150px)');
     expect(styles).toContain('.directory-conflict-panel');
     expect(styles).toContain('.conflict-review-body');
     expect(styles).toContain('grid-template-columns: 280px minmax(0, 1fr)');
+    expect(styles).not.toContain('.conflict-queue-toolbar');
+    expect(styles).toContain('@media (min-width: 701px)');
+    expect(styles).toContain('.spinner');
+    expect(styles).toMatch(/@media \(prefers-reduced-motion: reduce\) \{\s*\.spinner \{\s*animation: none;/u);
+    expect(styles).toContain('.conflict-feedback');
   });
 
   it('requires a reviewed server-derived result before applying a resolution', async () => {
@@ -63,6 +98,19 @@ describe('conflict workbench UI contract', () => {
     expect(client).toContain('expected_tree');
     expect(styles).toContain('.diff-source-legend');
     expect(styles).toContain('.conflict-result');
+
+    // A disabled Review result explains what is still missing.
+    expect(component).toContain('class="resolve-action-area"');
+    expect(component).toContain('class="resolution-reason"');
+    expect(component).toContain('Decide every file first');
+    expect(component).toContain('Choose Server or Device for the whole package');
+    expect(component).toContain('reviewResultReason');
+
+    // Network failures and gateway timeouts are typed and explained to the user.
+    expect(client).toContain("'network_unreachable'");
+    expect(client).toContain("Couldn't reach the server. Check your connection and try again.");
+    expect(client).toContain("'server_timeout'");
+    expect(client).toContain('The server took too long to answer. It may be busy; try again in a minute.');
   });
 
   it('reuses one workbench for conflicts and commit reverts without forking the decision model', async () => {

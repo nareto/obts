@@ -63,7 +63,7 @@ Changing route uses the existing account/vault generation and scope-clearing gua
 
 ## Conflict Workbench
 
-The conflict queue identifies path, named device, type, created time, status, and action. The review workbench provides affected-file navigation, provenance, server revision, named-device revision, rendered/source comparison, structural Base/Server/Device paths, directory outcomes, and available resolutions.
+The Conflicts route lists the vault's conflicts with path, named device, type, created time, status, and action: open conflicts first, with resolved ones collapsed behind an explicit toggle and an empty state when nothing is open. A conflict route shows only its review — affected-file navigation, provenance, server revision, named-device revision, rendered/source comparison, structural Base/Server/Device paths, directory outcomes, and available resolutions — with a visible link back to the list, and a successful resolution returns to the list. Opening or refreshing a review shows progress immediately, keeps at most one in-flight request per conflict, and reports failures inline with a retry action and the return link.
 
 Every diff and resolution choice must identify **Server main** and **Device: <display name>** persistently and accessibly. Meaning cannot depend on red/green color, `+`/`-` familiarity, or an earlier caption. A compact source legend stays visible while the comparison scrolls: `− Server main` uses the server/red background, `+ Device: <display name>` uses the device/green background, and the legend states that colors identify versions rather than the changes the user chose to keep. Line numbers and existing coloring are preserved. Keep-both ordering and manually prefilled content provenance are explicit.
 

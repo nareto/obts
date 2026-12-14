@@ -67,6 +67,18 @@ try {
     };
   }
 
+  function resolvedConflict(fixture) {
+    return {
+      ...fixture.conflict,
+      conflict_id: 'resolved-conflict',
+      status: 'resolved',
+      status_label: 'Synced',
+      affected_paths: ['Projects/Archived plan.md'],
+      affected_path_count: 1,
+      created_at: '2026-01-02T03:04:05.000Z'
+    };
+  }
+
   /** A review over `count` ordinary files, for the large-revert confirmation and its paged file list. */
   function largeRevertFixture(fixture, count) {
     const files = Array.from({length: count}, (_, index) => {
@@ -149,6 +161,16 @@ try {
       failures++;
       console.error(`FAIL ${name}\n${error.message}`);
     } finally {await context.close();}
+  }
+
+  /** Opens a conflict from the conflicts table/cards and waits for its workbench. */
+  async function openConflict(page, { path = '', action = 'Review' } = {}) {
+    const list = page.locator('.conflict-queue-list');
+    const button = path
+      ? list.locator('tr:visible, article:visible').filter({ hasText: path }).getByRole('button', { name: action, exact: true }).first()
+      : list.getByRole('button', { name: action, exact: true }).first();
+    await button.click();
+    await expect(page.locator('.conflict-workbench')).toBeVisible();
   }
 
   await scenario('desktop rail hides mobile controls; layouts fit from 320 to 1440px',async({page,navigate,capture})=>{
@@ -447,6 +469,7 @@ try {
 
   await scenario('background refresh preserves a draft but invalidates a removed conflict',async({page,navigate,fixture})=>{
     await navigate('Conflicts');
+    await openConflict(page);
     await page.locator('.decision-more select').first().selectOption('manual');
     const draft=page.locator('.manual-file-editor textarea').first();
     await draft.fill('Unsubmitted sample draft');
@@ -462,6 +485,7 @@ try {
 
   await scenario('result review gates apply and candidate edits invalidate the reviewed result',async({page,navigate,fixture})=>{
     await navigate('Conflicts');
+    await openConflict(page);
     await expect(page.locator('.diff-source-legend')).toContainText('Server main');
     await expect(page.locator('.diff-source-legend')).toContainText('Device: Travel laptop');
     await expect(page.locator('.diff-source-legend')).toContainText('Colors identify versions');
@@ -495,6 +519,7 @@ try {
 
   await scenario('failed result review keeps the draft and never enables apply',async({page,navigate,fixture})=>{
     await navigate('Conflicts');
+    await openConflict(page);
     await page.locator('.decision-more select').first().selectOption('manual');
     const draft=page.locator('.manual-file-editor textarea').first();
     await draft.fill('Draft final content');
@@ -512,6 +537,7 @@ try {
 
   await scenario('line selections preview the assembled final text with newlines preserved',async({page,navigate})=>{
     await navigate('Conflicts');
+    await openConflict(page);
     const files=page.locator('.conflict-file');
     await page.getByRole('button',{name:'Choose line by line for Projects/Weekend plans.md',exact:true}).click();
     await files.first().locator('.file-bulk-actions').getByRole('button',{name:'Device',exact:true}).click();
@@ -534,6 +560,7 @@ try {
 
   await scenario('each file keeps its own decision and the bulk action only sets every file',async({page,navigate})=>{
     await navigate('Conflicts');
+    await openConflict(page);
     await page.getByRole('button',{name:'Keep Server main for Projects/Weekend plans.md',exact:true}).click();
     await expect(page.locator('.decision-progress')).toContainText('1 of 2 files decided');
     await page.getByRole('button',{name:'Next undecided',exact:true}).click();
@@ -563,6 +590,7 @@ try {
 
   await scenario('a binary file keeps whole-file choices without blocking line choices elsewhere',async({page,navigate})=>{
     await navigate('Conflicts');
+    await openConflict(page);
     await expect(page.getByRole('button',{name:'Choose line by line for Notes/Reading list.md',exact:true})).toBeDisabled();
     await expect(page.locator('.conflict-file').nth(1)).toContainText('Binary content keeps whole-file choices');
     await expect(page.locator('.decision-more select').nth(1).locator('option[value="insert_both_blocks"]')).toHaveJSProperty('disabled',true);
@@ -583,6 +611,8 @@ try {
 
   await scenario('a device rename of an unchanged server file renders its path operation and keeps navigation working',async({page,navigate})=>{
     await navigate('Conflicts');
+    await expect(page.locator('.conflict-queue-list')).toBeVisible();
+    await openConflict(page);
     const operations=page.locator('.path-review.path-warning');
     await expect(operations).toHaveCount(2);
     await expect(operations.first()).toContainText('Device / renamed');
@@ -593,6 +623,8 @@ try {
     await navigate('Conflicts');
     await expect(page.locator('main.conflict-layout')).toBeVisible();
     await expect(page.locator('main.overview-page')).toHaveCount(0);
+    await expect(page.locator('.conflict-queue-list')).toBeVisible();
+    await openConflict(page);
     await expect(page.locator('.path-review.path-warning')).toHaveCount(2);
   },{prepare:async({fixture})=>{
     const review=fixture.routes['/vaults/sample-vault/conflicts/sample-conflict'];
@@ -613,6 +645,7 @@ try {
     assert.equal(faviconResponse.status(),200,'favicon is served');
     assert.match(await faviconResponse.text(),/<svg/u);
     await navigate('Conflicts');
+    await openConflict(page);
     const file=page.locator('.conflict-file').first();
     await expect(file.locator('.diff-code-row')).toHaveCount(17);
     await expect(file.locator('.diff-hunk-header')).toHaveCount(3);
@@ -732,48 +765,55 @@ try {
   });
 
   await scenario('failed conflict selection never leaves another review submittable', async ({page, fixture, navigate}) => {
-    const other = {...fixture.conflict, conflict_id: 'other-conflict', affected_paths: ['Notes/Other.md']};
+    const other = {...fixture.conflict, conflict_id: 'other-conflict', affected_paths: ['Notes/Other.md'], affected_path_count: 1};
     fixture.routes['/vaults/sample-vault/conflicts'] = {conflicts: [fixture.conflict, other]};
     await page.getByRole('button', {name: 'Refresh', exact: true}).click();
     await expect(page.getByRole('button', {name: 'Refresh', exact: true})).toBeEnabled();
     await navigate('Conflicts');
     fixture.setFailure({path: '/vaults/sample-vault/conflicts/other-conflict', status: 503});
-    await page.getByRole('combobox', {name: 'Current review', exact: true}).selectOption('other-conflict');
-    await expect(page.locator('.action-error')).toContainText('temporarily unavailable');
+    await page.locator('.conflict-queue-list tr:visible, .conflict-queue-list article:visible').filter({hasText: 'Notes/Other.md'}).getByRole('button', {name: 'Review', exact: true}).first().click();
+    const error = page.locator('.conflict-error');
+    await expect(error).toContainText('temporarily unavailable');
+    await expect(error).toHaveAttribute('role', 'alert');
+    await expect(error.getByRole('button', {name: 'Try again', exact: true})).toBeVisible();
+    await expect(error.getByRole('link', {name: '← All conflicts', exact: true})).toBeVisible();
+    await expect(page.locator('.action-error')).toHaveCount(0);
     await expect(page.locator('.conflict-workbench')).toHaveCount(0);
     await expect(page.getByRole('button', {name: 'Review result', exact: true})).toHaveCount(0);
   });
 
-  await scenario('late same-target conflict response cannot overwrite a newer selection', async ({page, fixture, navigate}) => {
-    const other = {...fixture.conflict, conflict_id: 'other-conflict'};
+  await scenario('late conflict response cannot overwrite a newer selection', async ({page, fixture, navigate}) => {
+    const other = {...fixture.conflict, conflict_id: 'other-conflict', affected_paths: ['Notes/Other.md'], affected_path_count: 1};
     fixture.routes['/vaults/sample-vault/conflicts'] = {conflicts: [fixture.conflict, other]};
     await page.getByRole('button', {name: 'Refresh', exact: true}).click();
     await expect(page.getByRole('button', {name: 'Refresh', exact: true})).toBeEnabled();
-    await navigate('Conflicts');
     let release;
     let requests = 0;
     const gate = new Promise(resolve => release = resolve);
     await page.route('**/api/v1/vaults/sample-vault/conflicts/other-conflict', async route => {
-      const first = ++requests === 1;
-      if (first) await gate;
-      const files = fixture.review.files.map(file => ({...file, server_content: first ? 'Superseded B snapshot' : 'Newest B snapshot'}));
+      requests++;
+      await gate;
+      const files = fixture.review.files.map(file => ({...file, server_content: 'Superseded B snapshot'}));
       await route.fulfill({status: 200, json: {...fixture.review, conflict: other, files}});
     });
     try {
-      const select = page.getByRole('combobox', {name: 'Current review', exact: true});
+      await navigate('Conflicts');
       const pending = page.waitForRequest('**/api/v1/vaults/sample-vault/conflicts/other-conflict');
-      await select.selectOption('other-conflict');
+      await page.locator('.conflict-queue-list tr:visible, .conflict-queue-list article:visible').filter({hasText: 'Notes/Other.md'}).getByRole('button', {name: 'Review', exact: true}).first().click();
       await pending;
-      await select.selectOption('sample-conflict');
-      await expect(page.locator('.conflict-workbench')).toBeVisible();
-      await select.selectOption('other-conflict');
-      await expect(page.locator('.conflict-workbench')).toContainText('Newest B snapshot');
+      await expect(page.locator('.conflict-loading')).toContainText('Loading review…');
+      await page.getByRole('link', {name: '← All conflicts', exact: true}).click();
+      await expect(page.locator('.conflict-queue-list')).toBeVisible();
+      await openConflict(page, {path: 'Projects/Weekend plans.md'});
+      await expect(page.locator('.conflict-workbench')).toContainText('Solaris');
       const response = page.waitForResponse('**/api/v1/vaults/sample-vault/conflicts/other-conflict');
       release();
       await response;
       await page.evaluate(() => new Promise(requestAnimationFrame));
-      await expect(page.locator('.conflict-workbench')).toContainText('Newest B snapshot');
+      assert.equal(requests, 1);
+      await expect(page.locator('.conflict-workbench')).toContainText('Solaris');
       await expect(page.locator('.conflict-workbench')).not.toContainText('Superseded B snapshot');
+      assert.equal(new URL(page.url()).pathname, '/dashboard/vaults/sample-vault/conflicts/sample-conflict');
     } finally { release(); }
   });
 
@@ -786,19 +826,24 @@ try {
       await route.fulfill({status: 200, json: fixture.review});
     });
     try {
-      await page.getByRole('button', {name: 'Browse queue', exact: true}).click();
       const pending = page.waitForRequest('**/api/v1/vaults/sample-vault/conflicts/sample-conflict');
-      await page.locator('.conflict-queue-list').getByRole('button', {name: 'Review', exact: true}).click();
+      await page.locator('.conflict-queue-list').getByRole('button', {name: 'Review', exact: true}).first().click();
       await pending;
+      await expect(page.locator('.conflict-loading')).toContainText('Loading review…');
       fixture.routes['/vaults/sample-vault/conflicts'] = {conflicts: []};
+      const refreshed = page.waitForResponse(response => response.url().endsWith('/dashboard'));
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-      await expect(page.locator('.action-error')).toContainText('no longer available');
+      await refreshed;
+      await expect(page.getByRole('heading', {name: 'Conflict not found', level: 2, exact: true})).toBeVisible();
+      await expect(page.locator('.conflict-loading')).toHaveCount(0);
       const response = page.waitForResponse('**/api/v1/vaults/sample-vault/conflicts/sample-conflict');
       release();
       await response;
       await page.evaluate(() => new Promise(requestAnimationFrame));
-      await expect(page.getByRole('button', {name: 'Refresh review', exact: true})).toBeVisible();
+      await expect(page.getByRole('heading', {name: 'Conflict not found', level: 2, exact: true})).toBeVisible();
+      await expect(page.locator('.conflict-workbench')).toHaveCount(0);
       await expect(page.getByRole('button', {name: 'Review result', exact: true})).toHaveCount(0);
+      await expect(page.locator('.action-error')).toHaveCount(0);
     } finally { release(); }
   });
 
@@ -888,7 +933,15 @@ try {
 
   await scenario('conflict workbench stays readable without document overflow at narrow widths', async ({page, navigate}) => {
     await navigate('Conflicts');
-    for (const width of [1440, 768, 390, 320]) {
+    for (const width of [1440, 1024, 768, 390, 320]) {
+      await page.setViewportSize({width, height: 900});
+      const listLayout = await page.evaluate(() => ({width: innerWidth, scroll: document.documentElement.scrollWidth}));
+      assert.ok(listLayout.scroll <= listLayout.width + 1, `Conflicts list at ${width}: no document overflow`);
+      await expect(page.locator('.conflict-queue-list')).toBeVisible();
+    }
+    await page.setViewportSize({width: 1440, height: 1000});
+    await openConflict(page);
+    for (const width of [1440, 1024, 768, 390, 320]) {
       await page.setViewportSize({width, height: 900});
       const layout = await page.evaluate(() => ({width: innerWidth, scroll: document.documentElement.scrollWidth}));
       assert.ok(layout.scroll <= layout.width + 1, `Conflicts at ${width}: no document overflow`);
@@ -1466,7 +1519,7 @@ try {
       ['/dashboard/', '/dashboard/vaults/sample-vault/overview'],
       ['/dashboard/vaults/sample-vault', '/dashboard/vaults/sample-vault/overview'],
       ['/dashboard/vaults/sample-vault/devices/', '/dashboard/vaults/sample-vault/devices'],
-      ['/dashboard/vaults/sample-vault/conflicts', '/dashboard/vaults/sample-vault/conflicts/sample-conflict'],
+      ['/dashboard/vaults/sample-vault/conflicts/', '/dashboard/vaults/sample-vault/conflicts'],
       ['/dashboard/vaults/sample-vault/devices?devices=active', '/dashboard/vaults/sample-vault/devices'],
       ['/dashboard/vaults/sample-vault/overview?devices=revoked', '/dashboard/vaults/sample-vault/overview'],
       ['/dashboard/vaults/sample-vault/devices?devices=revoked', '/dashboard/vaults/sample-vault/devices?devices=revoked']
@@ -1556,8 +1609,9 @@ try {
     assert.equal(getCount(fixture, '/vaults/sample-vault/conflicts/missing-conflict'), 0);
     await expect(page.locator('.conflict-workbench')).toHaveCount(0);
     await page.getByRole('link', {name: 'View all conflicts', exact: true}).click();
-    await waitForPath(page, '/dashboard/vaults/sample-vault/conflicts/sample-conflict');
-    await expect(page.locator('.conflict-workbench')).toBeVisible();
+    await waitForPath(page, '/dashboard/vaults/sample-vault/conflicts');
+    await expect(page.locator('.conflict-queue-list')).toBeVisible();
+    await expect(page.locator('.conflict-workbench')).toHaveCount(0);
   }, {initialPath: '/dashboard/vaults/sample-vault/conflicts/missing-conflict'});
 
   await scenario('nav items are real links; modified clicks are left to the browser', async ({page, context}) => {
@@ -1732,21 +1786,51 @@ try {
     assert.equal(getCount(fixture, '/diagnostic-events'), 1, 'diagnostics are not refetched when returning to Settings');
 
     await page.locator('nav').getByRole('link', {name: /^Conflicts/u}).click();
+    await waitForPath(page, '/dashboard/vaults/sample-vault/conflicts');
+    await expect(page.locator('.conflict-queue-list')).toBeVisible();
+    assert.equal(getCount(fixture, '/vaults/sample-vault/conflicts/sample-conflict'), 0, 'opening the list requests no review');
+    assert.equal(getCount(fixture, '/vaults/sample-vault/conflicts'), 0, 'the list comes from the dashboard summary');
+    const pending = page.waitForRequest('**/api/v1/vaults/sample-vault/conflicts/sample-conflict');
+    await page.locator('.conflict-queue-list').getByRole('button', {name: 'Review', exact: true}).first().click();
+    await pending;
     await waitForPath(page, '/dashboard/vaults/sample-vault/conflicts/sample-conflict');
     await expect(page.locator('.conflict-workbench')).toBeVisible();
-    assert.equal(getCount(fixture, '/vaults/sample-vault/conflicts/sample-conflict'), 1, 'one detail request for the selected conflict');
+    assert.equal(getCount(fixture, '/vaults/sample-vault/conflicts/sample-conflict'), 1, 'one detail request for the opened conflict');
     assert.equal(getCount(fixture, '/vaults/sample-vault/conflicts'), 0);
   }, {initialPath: '/dashboard/vaults/sample-vault/overview'});
 
-  await scenario('a bare conflicts route auto-selects the first open conflict by replacing history', async ({page, fixture}) => {
-    await waitForPath(page, '/dashboard/vaults/sample-vault/conflicts/sample-conflict');
-    await expect(page.locator('.conflict-workbench')).toBeVisible();
-    assert.equal(getCount(fixture, '/vaults/sample-vault/conflicts/sample-conflict'), 1);
+  await scenario('a bare conflicts route lists open conflicts first and keeps resolved ones collapsed', async ({page, fixture}) => {
+    await waitForPath(page, '/dashboard/vaults/sample-vault/conflicts');
+    await expect(page.locator('.conflict-queue-list')).toBeVisible();
+    const rows = page.locator('.conflict-queue-table tbody tr');
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toContainText('Projects/Weekend plans.md');
+    await expect(rows.first().getByRole('button', {name: 'Review', exact: true})).toBeVisible();
+    await expect(page.locator('.conflict-queue-list')).not.toContainText('Projects/Archived plan.md');
+    assert.equal(getCount(fixture, '/vaults/sample-vault/conflicts/sample-conflict'), 0, 'the bare route opens no review');
     assert.equal(getCount(fixture, '/vaults/sample-vault/conflicts'), 0, 'no duplicate conflicts GET');
     assert.equal(getCount(fixture, '/diagnostic-events'), 0);
-    await page.goBack();
-    assert.equal(page.url(), 'about:blank', 'auto-selection replaced the bare conflicts entry');
-  }, {initialPath: '/dashboard/vaults/sample-vault/conflicts'});
+    const toggle = page.getByRole('button', {name: 'Show resolved (1)', exact: true});
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await toggle.click();
+    await expect(page.getByRole('button', {name: 'Hide resolved', exact: true})).toHaveAttribute('aria-expanded', 'true');
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(1)).toContainText('Projects/Archived plan.md');
+    await expect(rows.nth(1).getByRole('button', {name: 'View', exact: true})).toBeVisible();
+    await page.getByRole('button', {name: 'Hide resolved', exact: true}).click();
+    await expect(rows).toHaveCount(1);
+    await expect(page.getByRole('button', {name: 'Show resolved (1)', exact: true})).toHaveAttribute('aria-expanded', 'false');
+  }, {initialPath: '/dashboard/vaults/sample-vault/conflicts', prepare: async ({fixture}) => {
+    fixture.routes['/vaults/sample-vault/conflicts'] = {conflicts: [resolvedConflict(fixture), fixture.conflict]};
+  }});
+
+  await scenario('a conflicts list with only resolved conflicts shows the empty open state and the toggle', async ({page}) => {
+    await expect(page.locator('.conflict-empty-state')).toHaveText('No open conflicts.');
+    await page.getByRole('button', {name: 'Show resolved (1)', exact: true}).click();
+    await expect(page.locator('.conflict-queue-group[data-group="resolved"]')).toContainText('Projects/Archived plan.md');
+  }, {initialPath: '/dashboard/vaults/sample-vault/conflicts', prepare: async ({fixture}) => {
+    fixture.routes['/vaults/sample-vault/conflicts'] = {conflicts: [resolvedConflict(fixture)]};
+  }});
 
   await scenario('a deep link survives sign-in', async ({page, fixture}) => {
     await expect(page.getByRole('button', {name: 'Sign in', exact: true})).toBeEnabled();
@@ -1789,6 +1873,207 @@ try {
     await page.getByRole('button', {name: 'Create vault', exact: true}).click();
     await pending;
   };
+
+  await scenario('opening a review shows loading progress and reuses one in-flight request', async ({page, fixture, navigate}) => {
+    await navigate('Conflicts');
+    await expect(page.locator('.conflict-queue-list')).toBeVisible();
+    let release;
+    const gate = new Promise(resolve => release = resolve);
+    let requests = 0;
+    await page.route('**/api/v1/vaults/sample-vault/conflicts/sample-conflict', async route => {
+      requests++;
+      await gate;
+      await route.fulfill({status: 200, json: fixture.review});
+    });
+    try {
+      const pending = page.waitForRequest('**/api/v1/vaults/sample-vault/conflicts/sample-conflict');
+      await page.locator('.conflict-queue-list').getByRole('button', {name: 'Review', exact: true}).first().click();
+      await pending;
+      const loading = page.locator('.conflict-loading');
+      await expect(loading).toContainText('Loading review…');
+      await expect(loading).toHaveAttribute('role', 'status');
+      await expect(loading).toHaveAttribute('aria-live', 'polite');
+      await expect(loading.locator('.spinner')).toBeVisible();
+      await expect(loading).not.toContainText('Still loading');
+      await expect(page.getByRole('link', {name: '← All conflicts', exact: true})).toBeVisible();
+      await page.clock.runFor(3000);
+      await expect(loading).toContainText('Still loading… 3 s. Large changes can take a while to analyse.');
+      // Returning to the list keeps showing the in-flight state, and revisiting the conflict reuses the promise.
+      await page.getByRole('link', {name: '← All conflicts', exact: true}).click();
+      await expect(page.locator('.conflict-queue-list')).toBeVisible();
+      const opening = page.locator('.conflict-queue-list').getByRole('button', {name: 'Opening…', exact: true});
+      await expect(opening).toBeDisabled();
+      await expect(opening).toHaveAttribute('aria-busy', 'true');
+      await expect(page.locator('.conflict-queue-list').getByRole('button', {name: 'Review', exact: true})).toHaveCount(0);
+      await pushPath(page, '/dashboard/vaults/sample-vault/conflicts/sample-conflict');
+      await expect(page.locator('.conflict-loading')).toContainText('Still loading…');
+      assert.equal(requests, 1, 'revisiting a loading conflict sends no second request');
+      release();
+      await expect(page.locator('.conflict-workbench')).toBeVisible();
+      await expect(page.locator('.conflict-loading')).toHaveCount(0);
+      assert.equal(requests, 1);
+    } finally { release(); }
+  }, {prepare: async ({page}) => { await page.clock.install(); }});
+
+  await scenario('a failed review load reports inline and Try again recovers from a timeout and a network error', async ({page, fixture, navigate}) => {
+    let mode = 'timeout';
+    await page.route('**/api/v1/vaults/sample-vault/conflicts/sample-conflict', async route => {
+      if (mode === 'timeout') {
+        await route.fulfill({status: 504, contentType: 'text/html', body: '<html><body>Gateway time-out</body></html>'});
+        return;
+      }
+      if (mode === 'abort') {
+        await route.abort();
+        return;
+      }
+      await route.fulfill({status: 200, json: fixture.review});
+    });
+    await navigate('Conflicts');
+    await page.locator('.conflict-queue-list').getByRole('button', {name: 'Review', exact: true}).first().click();
+    const error = page.locator('.conflict-error');
+    await expect(error).toHaveAttribute('role', 'alert');
+    await expect(error).toContainText('The server took too long to answer. It may be busy; try again in a minute.');
+    await expect(error.getByRole('button', {name: 'Try again', exact: true})).toBeVisible();
+    await expect(error.getByRole('link', {name: '← All conflicts', exact: true})).toBeVisible();
+    await expect(page.locator('.action-error')).toHaveCount(0);
+    await expect(page.locator('.conflict-workbench')).toHaveCount(0);
+    await expect(page.locator('.conflict-loading')).toHaveCount(0);
+    mode = 'abort';
+    await error.getByRole('button', {name: 'Try again', exact: true}).click();
+    await expect(error).toContainText("Couldn't reach the server. Check your connection and try again.");
+    await expect(page.locator('.action-error')).toHaveCount(0);
+    mode = 'ok';
+    await error.getByRole('button', {name: 'Try again', exact: true}).click();
+    await expect(page.locator('.conflict-workbench')).toBeVisible();
+    await expect(page.locator('.conflict-error')).toHaveCount(0);
+    await expect(page.locator('.conflict-loading')).toHaveCount(0);
+    assert.equal(pathOf(page), '/dashboard/vaults/sample-vault/conflicts/sample-conflict');
+  });
+
+  await scenario('the conflicts list and review work on a phone viewport', async ({page, navigate}) => {
+    await page.setViewportSize({width: 390, height: 844});
+    await navigate('Conflicts');
+    await expect(page.locator('.conflict-queue-cards')).toBeVisible();
+    await expect(page.locator('.conflict-queue-table')).toBeHidden();
+    await expect(page.locator('.conflict-queue-card')).toHaveCount(1);
+    const card = page.locator('.conflict-queue-card').first();
+    await expect(card).toContainText('Projects/Weekend plans.md');
+    const reviewButton = card.getByRole('button', {name: 'Review', exact: true});
+    const reviewBox = await reviewButton.boundingBox();
+    assert.ok(reviewBox && reviewBox.height >= 44 && reviewBox.width >= 44, `mobile Review target is at least 44px (${reviewBox?.width}x${reviewBox?.height})`);
+    let layout = await page.evaluate(() => ({width: innerWidth, scroll: document.documentElement.scrollWidth}));
+    assert.ok(layout.scroll <= layout.width + 1, `mobile conflicts list has no horizontal overflow (${layout.scroll}/${layout.width})`);
+    const toggle = page.getByRole('button', {name: 'Show resolved (1)', exact: true});
+    const toggleBox = await toggle.boundingBox();
+    assert.ok(toggleBox && toggleBox.height >= 44, `mobile resolved toggle is at least 44px (${toggleBox?.height})`);
+    await toggle.click();
+    await expect(page.locator('.conflict-queue-card')).toHaveCount(2);
+    const resolvedCard = page.locator('.conflict-queue-card').nth(1);
+    await expect(resolvedCard).toContainText('Projects/Archived plan.md');
+    const viewButton = resolvedCard.getByRole('button', {name: 'View', exact: true});
+    const viewBox = await viewButton.boundingBox();
+    assert.ok(viewBox && viewBox.height >= 44 && viewBox.width >= 44, 'resolved View target is at least 44px');
+    await reviewButton.click();
+    await expect(page.locator('.conflict-workbench')).toBeVisible();
+    await expect(page.locator('.conflict-back-link')).toBeVisible();
+    layout = await page.evaluate(() => ({width: innerWidth, scroll: document.documentElement.scrollWidth}));
+    assert.ok(layout.scroll <= layout.width + 1, `mobile review has no horizontal overflow (${layout.scroll}/${layout.width})`);
+    const legend = page.locator('.diff-source-legend');
+    await expect(legend).toBeVisible();
+    const legendBox = await legend.boundingBox();
+    assert.ok(legendBox && legendBox.height <= 60, `legend stays one readable row (${legendBox?.height}px)`);
+    const note = page.locator('.legend-note');
+    const noteBox = await note.boundingBox();
+    assert.ok(noteBox && noteBox.height <= 32, `legend note is not squeezed into a tall column (${noteBox?.height}px)`);
+    await expect(page.locator('.conflict-resolution-toolbar')).toBeVisible();
+    await expect(page.getByRole('button', {name: 'Review result', exact: true})).toBeVisible();
+    await page.setViewportSize({width: 320, height: 800});
+    layout = await page.evaluate(() => ({width: innerWidth, scroll: document.documentElement.scrollWidth}));
+    assert.ok(layout.scroll <= layout.width + 1, `review at 320px has no horizontal overflow (${layout.scroll}/${layout.width})`);
+    await expect(page.locator('.conflict-review-header')).toBeVisible();
+    await expect(page.locator('.conflict-compare')).toBeVisible();
+    await expect(page.locator('.conflict-resolution-toolbar')).toBeVisible();
+    await page.locator('.conflict-back-link').click();
+    await expect(page.locator('.conflict-queue-cards')).toBeVisible();
+    await expect(page.locator('.conflict-queue-table')).toBeHidden();
+    layout = await page.evaluate(() => ({width: innerWidth, scroll: document.documentElement.scrollWidth}));
+    assert.ok(layout.scroll <= layout.width + 1, `mobile list at 320px has no horizontal overflow (${layout.scroll}/${layout.width})`);
+    const narrowReview = page.locator('.conflict-queue-card').first().getByRole('button', {name: 'Review', exact: true});
+    const narrowBox = await narrowReview.boundingBox();
+    assert.ok(narrowBox && narrowBox.height >= 44 && narrowBox.width >= 44, '320px Review target is at least 44px');
+  }, {prepare: async ({fixture}) => {
+    fixture.routes['/vaults/sample-vault/conflicts'] = {conflicts: [fixture.conflict, resolvedConflict(fixture)]};
+  }});
+
+  await scenario('a review link returns to the conflict list and asks before discarding a draft', async ({page, navigate}) => {
+    await navigate('Conflicts');
+    await openConflict(page);
+    const back = page.locator('.conflict-back-link');
+    await expect(back).toHaveText('← All conflicts');
+    await expect(back).toHaveAttribute('href', '/dashboard/vaults/sample-vault/conflicts');
+    await back.click();
+    await waitForPath(page, '/dashboard/vaults/sample-vault/conflicts');
+    await expect(page.locator('.conflict-queue-list')).toBeVisible();
+    await page.goBack();
+    await waitForPath(page, '/dashboard/vaults/sample-vault/conflicts/sample-conflict');
+    await expect(page.locator('.conflict-workbench')).toBeVisible();
+    await page.goForward();
+    await waitForPath(page, '/dashboard/vaults/sample-vault/conflicts');
+    await expect(page.locator('.conflict-queue-list')).toBeVisible();
+    await openConflict(page);
+    await page.getByRole('button', {name: 'Set all files to Device: Travel laptop', exact: true}).click();
+    const messages = [];
+    page.on('dialog', async dialog => { messages.push(dialog.message()); await dialog.dismiss(); });
+    await back.click();
+    await expect.poll(() => messages.length).toBe(1);
+    assert.match(messages[0], /Discard your in-progress conflict resolution\?/u);
+    await waitForPath(page, '/dashboard/vaults/sample-vault/conflicts/sample-conflict');
+    await expect(page.locator('.conflict-workbench')).toBeVisible();
+    page.removeAllListeners('dialog');
+    page.on('dialog', async dialog => { messages.push(dialog.message()); await dialog.accept(); });
+    await back.click();
+    await waitForPath(page, '/dashboard/vaults/sample-vault/conflicts');
+    await expect(page.locator('.conflict-queue-list')).toBeVisible();
+    assert.equal(messages.length, 2);
+    await expect(page.locator('.conflict-workbench')).toHaveCount(0);
+  });
+
+  await scenario('Review result states why it is disabled until the candidate is decidable', async ({page, navigate}) => {
+    await navigate('Conflicts');
+    await openConflict(page);
+    const button = page.getByRole('button', {name: 'Review result', exact: true});
+    const reason = page.locator('.resolution-reason');
+    await expect(button).toBeDisabled();
+    await expect(reason).toHaveText('Decide every file first (0 of 2 decided)');
+    await page.getByRole('button', {name: 'Keep Server main for Projects/Weekend plans.md', exact: true}).click();
+    await expect(reason).toHaveText('Decide every file first (1 of 2 decided)');
+    await page.getByRole('button', {name: /^Use Device: Travel laptop for Notes\/Reading list\.md/u}).click();
+    await expect(button).toBeEnabled();
+    await expect(reason).toHaveCount(0);
+    await page.locator('.decision-more select').nth(1).selectOption('manual');
+    await page.locator('.structure-editor input:not([type="checkbox"])').fill('Projects/Weekend plans.md');
+    await expect(button).toBeDisabled();
+    await expect(reason).toHaveText('Final path Projects/Weekend plans.md is selected more than once.');
+  }, {prepare: async ({fixture}) => {
+    const review = fixture.routes['/vaults/sample-vault/conflicts/sample-conflict'];
+    review.path_conflicts[1].device_path = 'Notes/Reading (renamed).md';
+  }});
+
+  await scenario('a whole-package directory conflict explains that Server or Device must be chosen', async ({page, navigate}) => {
+    await navigate('Conflicts');
+    await openConflict(page);
+    const button = page.getByRole('button', {name: 'Review result', exact: true});
+    const reason = page.locator('.resolution-reason');
+    await expect(button).toBeDisabled();
+    await expect(reason).toHaveText('Choose Server or Device for the whole package');
+    await page.locator('.bulk-decision').getByRole('button', {name: 'Server', exact: true}).click();
+    await expect(button).toBeEnabled();
+    await expect(reason).toHaveCount(0);
+  }, {prepare: async ({fixture}) => {
+    const review = fixture.routes['/vaults/sample-vault/conflicts/sample-conflict'];
+    review.conflict.conflict_kind = 'directory';
+    review.directory_conflicts = [{root: 'Projects', server_state: 'present', device_state: 'deleted', affected_paths: ['Projects/Weekend plans.md']}];
+  }});
 
   await scenario('overview, counts and attention exclude revoked devices', async ({page, fixture}) => {
     fixture.devices[3].blocked = true;
@@ -1999,8 +2284,9 @@ try {
     await expect(dialog.getByRole('alert')).toContainText('open conflicts');
     await dialog.getByRole('link', {name: 'Open conflicts', exact: true}).click();
     await expect(dialog).toHaveCount(0);
-    await waitForPath(page, '/dashboard/vaults/sample-vault/conflicts/sample-conflict');
+    await waitForPath(page, '/dashboard/vaults/sample-vault/conflicts');
     await expect(heading1(page)).toHaveText('Conflicts');
+    await expect(page.locator('.conflict-queue-list')).toContainText('Projects/Weekend plans.md');
   }, {initialPath: revokedUrl, prepare: withRevoked});
 
   await scenario('a 404 refreshes the list and reports an already removed device', async ({page, fixture}) => {
@@ -2274,6 +2560,7 @@ try {
     await page.route('**/api/v1/vaults/sample-vault/conflicts/sample-conflict/resolve', async route => { await gate; await route.fallback(); });
     page.on('dialog', dialog => dialog.accept());
     await navigate('Conflicts');
+    await openConflict(page);
     await page.getByRole('button', {name: 'Set all files to Device: Travel laptop', exact: true}).click();
     await page.getByRole('button', {name: 'Review result', exact: true}).click();
     const resolved = page.waitForRequest(request => request.url().endsWith('/resolve'));
@@ -2291,6 +2578,7 @@ try {
 
   await scenario('R1: a resolve completion on the same conflict still leaves the resolved conflict', async ({page, navigate}) => {
     await navigate('Conflicts');
+    await openConflict(page);
     await page.getByRole('button', {name: 'Set all files to Device: Travel laptop', exact: true}).click();
     await page.getByRole('button', {name: 'Review result', exact: true}).click();
     await page.getByRole('button', {name: 'Apply resolution', exact: true}).click();
@@ -2415,12 +2703,13 @@ try {
 
   await scenario('R5: go never pushes an entry equal to the current URL', async ({page, navigate}) => {
     await navigate('Conflicts');
-    await waitForPath(page, '/dashboard/vaults/sample-vault/conflicts/sample-conflict');
+    await waitForPath(page, '/dashboard/vaults/sample-vault/conflicts');
+    await expect(page.locator('.conflict-queue-list')).toBeVisible();
     const length = await page.evaluate(() => history.length);
     await page.locator('nav').getByRole('link', {name: /^Conflicts/u}).click();
     await page.evaluate(() => new Promise(requestAnimationFrame));
     assert.equal(await page.evaluate(() => history.length), length, 'clicking the current section adds no entry');
-    assert.equal(pathOf(page), '/dashboard/vaults/sample-vault/conflicts/sample-conflict');
+    assert.equal(pathOf(page), '/dashboard/vaults/sample-vault/conflicts');
     await page.goBack();
     await waitForPath(page, '/dashboard/vaults/sample-vault/overview');
   }, {initialPath: '/dashboard/vaults/sample-vault/overview'});
@@ -2601,6 +2890,7 @@ try {
     Object.assign(fixture.conflict, {stale: true, status_label: 'Stale review'});
     fixture.review.stale = true;
     await navigate('Conflicts');
+    await pushPath(page, '/dashboard/vaults/sample-vault/conflicts/sample-conflict');
     await expect(page.getByRole('button', {name: 'Refresh review', exact: true})).toBeVisible();
     const before = dashboardGets(fixture);
     let dashboardGetsDuringRefresh = -1;
@@ -2631,21 +2921,22 @@ try {
   await scenario('live: a dashboard snapshot requested before a conflict review load cannot discard it', async ({page, fixture, es, navigate}) => {
     await goLive(page, es, fixture);
     await navigate('Conflicts');
-    await expect(page.getByRole('button', {name: 'Review result', exact: true})).toBeVisible();
+    await expect(page.locator('.conflict-queue-list')).toBeVisible();
     const dashboardHold = fixture.holdNext('/vaults/sample-vault/dashboard');
     const reviewHold = fixture.holdNext('/vaults/sample-vault/conflicts/sample-conflict');
     try {
       await es.invalidate({account: false, vault_ids: ['sample-vault']});
       await dashboardHold.started;
-      await page.getByRole('button', {name: 'Browse queue', exact: true}).click();
       await page.locator('.conflict-queue-list').getByRole('button', {name: 'Review', exact: true}).click();
       await reviewHold.started;
+      await expect(page.locator('.conflict-loading')).toContainText('Loading review…');
       const dashboardDone = page.waitForResponse('**/api/v1/vaults/sample-vault/dashboard');
       dashboardHold.release();
       await dashboardDone;
       await page.evaluate(() => new Promise(requestAnimationFrame));
       reviewHold.release();
       await expect(page.getByRole('button', {name: 'Review result', exact: true})).toBeVisible();
+      await expect(page.locator('.conflict-loading')).toHaveCount(0);
       await expect(page.getByRole('button', {name: 'Refresh review', exact: true})).toHaveCount(0);
       await expect(page.locator('.action-error')).toHaveCount(0);
     } finally {
@@ -2806,6 +3097,7 @@ try {
 
   await scenario('live: a conflict draft survives an event-driven refresh', async ({page, fixture, navigate, es}) => {
     await navigate('Conflicts');
+    await openConflict(page);
     await page.locator('.decision-more select').first().selectOption('manual');
     const draft = page.locator('.manual-file-editor textarea').first();
     await draft.fill('Unsubmitted live draft');

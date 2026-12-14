@@ -27,6 +27,9 @@ import type {
   MetadataConflictRule
 } from './types';
 
+/** Gateway statuses that a CDN or proxy answers without a JSON error envelope when the origin timed out. */
+const SERVER_TIMEOUT_STATUSES = new Set([502, 503, 504, 520, 521, 522, 523, 524]);
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -407,19 +410,43 @@ export class DashboardApi {
     path: string,
     options: { method?: string; csrf?: boolean; body?: unknown } = {}
   ): Promise<T> {
-    const response = await fetch(`/api/v1${path}`, {
-      method: options.method ?? 'GET',
-      credentials: 'same-origin',
-      headers: {
-        ...(options.body === undefined ? {} : { 'content-type': 'application/json' }),
-        ...(options.csrf ? { 'x-obts-csrf': this.csrfToken } : {})
-      },
-      body: options.body === undefined ? undefined : JSON.stringify(options.body)
-    });
-    const data = (await response.json().catch(() => ({}))) as {
+    let response: Response;
+    try {
+      response = await fetch(`/api/v1${path}`, {
+        method: options.method ?? 'GET',
+        credentials: 'same-origin',
+        headers: {
+          ...(options.body === undefined ? {} : { 'content-type': 'application/json' }),
+          ...(options.csrf ? { 'x-obts-csrf': this.csrfToken } : {})
+        },
+        body: options.body === undefined ? undefined : JSON.stringify(options.body)
+      });
+    } catch (error) {
+      if (error instanceof TypeError) {
+        throw new ApiError(0, 'network_unreachable', "Couldn't reach the server. Check your connection and try again.");
+      }
+      throw error;
+    }
+    let data: {
       error?: { code: string; message: string; details?: unknown };
-    };
+    } = {};
+    let parsedJson = true;
+    try {
+      const body = await response.json();
+      data = body && typeof body === 'object' ? body : {};
+    } catch {
+      parsedJson = false;
+    }
     if (!response.ok) {
+      if (!parsedJson && SERVER_TIMEOUT_STATUSES.has(response.status)) {
+        throw new ApiError(
+          response.status,
+          'server_timeout',
+          'The server took too long to answer. It may be busy; try again in a minute.',
+          null,
+          parseRetryAfter(response.headers.get('retry-after'))
+        );
+      }
       const details = data.error?.details && typeof data.error.details === 'object' && !Array.isArray(data.error.details)
         ? (data.error.details as Record<string, unknown>)
         : null;

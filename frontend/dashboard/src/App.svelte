@@ -125,8 +125,23 @@
   let diagnosticsNewActivity = false;
   let conflicts: DashboardConflict[] = [];
   let selectedConflictId = '';
-  let conflictListOpen = false;
   let review: ConflictReviewPackage | null = null;
+  type ReviewRequest = {
+    key: string;
+    conflictId: string;
+    refresh: boolean;
+    startedAt: number;
+    generation: number;
+    promise: Promise<void>;
+  };
+  type ReviewLoading = { conflictId: string; refresh: boolean; startedAt: number; generation: number };
+  let reviewLoading: ReviewLoading | null = null;
+  let reviewError: { conflictId: string; refresh: boolean; message: string } | null = null;
+  /** One in-flight request per vault and conflict, so repeated clicks or visits reuse the same promise. */
+  const reviewRequests = new Map<string, ReviewRequest>();
+  const REVIEW_SLOW_AFTER_MS = 3000;
+  let reviewSlow = false;
+  let reviewSlowTimer: number | null = null;
   const connectionId = window.location.pathname.match(/^\/connect\/([^/]+)$/u)?.[1] ?? '';
   let connectionReview: ConnectionReview | null = null;
   let connectionSelection: 'new_vault' | 'existing_vault' = 'new_vault';
@@ -240,6 +255,9 @@
     void resolveCommitLink(route);
   }
   $: conflictNotFound = !!routeConflictId && !!dashboard && !review && !conflicts.some((conflict) => conflict.conflict_id === routeConflictId);
+  $: reviewLoadingSeconds = reviewLoading && reviewSlow ? Math.max(3, Math.round((nowMs - reviewLoading.startedAt) / 1000)) : 0;
+  $: conflictsListRoute = vaultRoute(vaultId, 'conflicts');
+  $: conflictsListHref = routeHref(conflictsListRoute);
   $: navHrefs = Object.fromEntries(nav.map((item) => [item, routeHref(navRoute(item, vaultId, vaults))]));
   $: firstVaultRoute = vaults[0] ? vaultRoute(vaults[0].vault_id, 'overview') : ({ kind: 'account-settings' } as Route);
   $: settingsRouteShown = vaultsLoaded && (route.kind === 'account-settings' || (route.kind === 'vault' && route.section === 'settings' && vaultId === route.vaultId));
@@ -305,20 +323,11 @@
 
   /** The only in-app navigation seam: every link, selector and flow goes through the router here. */
   function go(next: Route, options: { replace?: boolean } = {}): boolean {
-    const target = resolveBareConflicts(next);
-    if (routeHref(target) === currentLocationHref()) return false;
+    if (routeHref(next) === currentLocationHref()) return false;
     if (!options.replace && draftDirty && !window.confirm(discardMessage())) return false;
-    navigate(target, options);
+    navigate(next, options);
     if (!options.replace) focusToken += 1;
     return true;
-  }
-
-  /** A bare conflicts route resolves to the auto-selected conflict before it is pushed, so no duplicate entry is created. */
-  function resolveBareConflicts(next: Route): Route {
-    if (next.kind !== 'vault' || next.section !== 'conflicts' || next.conflictId) return next;
-    if (vaultId !== next.vaultId || !dashboard || selectedVaultDeleting) return next;
-    const first = conflicts.find((conflict) => conflict.status === 'open');
-    return first ? vaultRoute(next.vaultId, 'conflicts', { conflictId: first.conflict_id }) : next;
   }
 
   function onRoute(next: Route, source: NavigationSource) {
@@ -392,23 +401,24 @@
 
   async function syncConflictRoute(reload: boolean) {
     if (route.kind !== 'vault' || route.section !== 'conflicts' || !vaultId || route.vaultId !== vaultId || !dashboard || selectedVaultDeleting) return;
-    const conflictId = route.conflictId;
-    const requestedVaultId = vaultId;
+    const conflictId = route.conflictId ?? '';
     if (!conflictId) {
       selectedConflictId = '';
       review = null;
-      const first = conflicts.find((conflict) => conflict.status === 'open');
-      if (first) navigate(vaultRoute(requestedVaultId, 'conflicts', { conflictId: first.conflict_id }), { replace: true });
+      reviewError = null;
       return;
     }
     if (!conflicts.some((conflict) => conflict.conflict_id === conflictId)) {
       reviewRequestGeneration += 1;
+      reviewRequests.clear();
       selectedConflictId = '';
       review = null;
+      clearReviewLoading();
+      reviewError = null;
       return;
     }
     if (!reload && selectedConflictId === conflictId && review?.conflict.conflict_id === conflictId) return;
-    conflictListOpen = false;
+    if (!reload && selectedConflictId === conflictId && reviewLoading?.conflictId === conflictId) return;
     if (refreshOnOpen.delete(conflictId)) await refreshConflictReview(conflictId);
     else await loadReview(conflictId);
   }
@@ -829,10 +839,12 @@
     createVaultOpen = false;
     renameVaultOpen = false;
     renameVaultId = '';
-    conflictListOpen = false;
     conflicts = [];
     selectedConflictId = '';
     review = null;
+    reviewError = null;
+    reviewRequests.clear();
+    clearReviewLoading();
     reauthAction = null;
     reauthOpen = false;
     historyPath = '';
@@ -881,8 +893,10 @@
     dashboard = null;
     conflicts = [];
     selectedConflictId = '';
-    conflictListOpen = false;
     review = null;
+    reviewError = null;
+    reviewRequests.clear();
+    clearReviewLoading();
     historyPath = '';
     history = null;
     selectedHistory = null;
@@ -1016,6 +1030,7 @@
     return () => {
       unsubscribeRoute();
       window.clearInterval(clockInterval);
+      stopReviewSlowTimer();
       document.removeEventListener('visibilitychange', refreshWhenVisible);
       window.removeEventListener('focus', refreshWhenVisible);
       controller.stop();
@@ -1404,8 +1419,10 @@
     dashboard = null;
     conflicts = [];
     selectedConflictId = '';
-    conflictListOpen = false;
     review = null;
+    reviewError = null;
+    reviewRequests.clear();
+    clearReviewLoading();
     historyPath = '';
     history = null;
     selectedHistory = null;
@@ -1511,7 +1528,15 @@
           return;
         }
         const newerReviewPending = reviewRequestGeneration !== reviewGenerationAtRequest;
-        if (!newerReviewPending) reviewRequestGeneration += 1;
+        let interruptedReview: ReviewLoading | null = null;
+        if (!newerReviewPending) {
+          reviewRequestGeneration += 1;
+          reviewRequests.clear();
+          if (reviewLoading) {
+            interruptedReview = reviewLoading;
+            clearReviewLoading();
+          }
+        }
         dashboard = dashboardResult.value;
         conflicts = sortConflicts(dashboardResult.value.conflicts);
         const selected = conflicts.find((conflict) => conflict.conflict_id === selectedConflictId);
@@ -1519,6 +1544,11 @@
           review = { ...review, stale: true };
           if (selected) selected.status_label = 'Stale review';
           actionError = selected ? 'This conflict changed while it was open. Refresh before submitting.' : 'This conflict is no longer available. Refresh the conflict queue.';
+        }
+        const pendingRestart = interruptedReview;
+        if (pendingRestart && selectedConflictId === pendingRestart.conflictId && conflicts.some((conflict) => conflict.conflict_id === pendingRestart.conflictId)) {
+          // The snapshot superseded the pending request; start a fresh one against the newer snapshot.
+          void (pendingRestart.refresh ? refreshConflictReview(pendingRestart.conflictId) : loadReview(pendingRestart.conflictId));
         }
         dashboardStatusCurrent = true;
         lastRefreshed = new Date().toLocaleTimeString();
@@ -1790,19 +1820,111 @@
     }
   }
 
-  async function loadReview(conflictId: string) {
+  function loadReview(conflictId: string) {
+    return loadReviewRequest(conflictId, false);
+  }
+
+  function stopReviewSlowTimer() {
+    if (reviewSlowTimer !== null) {
+      window.clearTimeout(reviewSlowTimer);
+      reviewSlowTimer = null;
+    }
+    reviewSlow = false;
+  }
+
+  function armReviewSlowTimer(startedAt: number) {
+    if (reviewSlowTimer !== null) {
+      window.clearTimeout(reviewSlowTimer);
+      reviewSlowTimer = null;
+    }
+    const elapsed = Math.max(0, Date.now() - startedAt);
+    reviewSlow = elapsed >= REVIEW_SLOW_AFTER_MS;
+    if (!reviewSlow) {
+      reviewSlowTimer = window.setTimeout(() => {
+        reviewSlowTimer = null;
+        reviewSlow = true;
+      }, REVIEW_SLOW_AFTER_MS - elapsed);
+    }
+  }
+
+  function clearReviewLoading() {
+    reviewLoading = null;
+    stopReviewSlowTimer();
+  }
+
+  function reviewRequestOwned(request: ReviewRequest, requestedVaultId: string, epoch: number): boolean {
+    return currentRequest(requestedVaultId, epoch) && request.generation === reviewRequestGeneration && selectedConflictId === request.conflictId;
+  }
+
+  async function loadReviewRequest(conflictId: string, refresh: boolean): Promise<void> {
     if (!vaultId || !session) return;
     const requestedVaultId = vaultId;
+    const key = `${requestedVaultId}:${conflictId}`;
+    const existing = reviewRequests.get(key);
+    if (existing) {
+      // Re-adopt an in-flight request for the same conflict instead of sending another one.
+      existing.generation = ++reviewRequestGeneration;
+      selectedConflictId = conflictId;
+      reviewError = null;
+      reviewLoading = { conflictId, refresh: existing.refresh, startedAt: existing.startedAt, generation: existing.generation };
+      armReviewSlowTimer(existing.startedAt);
+      return existing.promise;
+    }
     const epoch = stateEpoch;
     const generation = ++reviewRequestGeneration;
     selectedConflictId = conflictId;
+    reviewError = null;
+    if (refresh) actionError = '';
     review = review?.conflict.conflict_id === conflictId ? { ...review, stale: true } : null;
+    const startedAt = Date.now();
+    const request: ReviewRequest = { key, conflictId, refresh, startedAt, generation, promise: Promise.resolve() };
+    reviewLoading = { conflictId, refresh, startedAt, generation };
+    armReviewSlowTimer(startedAt);
+    reviewRequests.set(key, request);
+    request.promise = runReviewRequest(request, requestedVaultId, epoch);
+    return request.promise;
+  }
+
+  async function runReviewRequest(request: ReviewRequest, requestedVaultId: string, epoch: number): Promise<void> {
     try {
-      const nextReview = await api.conflict(requestedVaultId, conflictId);
-      if (currentRequest(requestedVaultId, epoch) && generation === reviewRequestGeneration && selectedConflictId === conflictId) setReview(nextReview);
+      let listed: { conflicts: DashboardConflict[] } | null = null;
+      let nextReview: ConflictReviewPackage;
+      if (request.refresh) {
+        nextReview = await api.refreshConflict(requestedVaultId, request.conflictId);
+        if (!reviewRequestOwned(request, requestedVaultId, epoch)) return;
+        listed = await api.conflicts(requestedVaultId);
+      } else {
+        nextReview = await api.conflict(requestedVaultId, request.conflictId);
+      }
+      if (!reviewRequestOwned(request, requestedVaultId, epoch)) return;
+      setReview(nextReview);
+      if (listed) {
+        conflicts = sortConflicts(listed.conflicts);
+        notice = 'Conflict review refreshed.';
+      }
     } catch (error) {
-      if (currentRequest(requestedVaultId, epoch) && generation === reviewRequestGeneration && selectedConflictId === conflictId) reportAsyncError(error, 'Unable to load conflict review.', epoch);
+      if (!reviewRequestOwned(request, requestedVaultId, epoch)) return;
+      const fallback = request.refresh ? 'Unable to refresh conflict review.' : 'Unable to load conflict review.';
+      if (error instanceof ApiError && error.status === 401) {
+        reportAsyncError(error, fallback, epoch);
+        return;
+      }
+      reviewError = {
+        conflictId: request.conflictId,
+        refresh: request.refresh,
+        message: error instanceof Error ? error.message : fallback
+      };
+    } finally {
+      if (reviewRequests.get(request.key) === request) reviewRequests.delete(request.key);
+      if (reviewLoading?.generation === request.generation && reviewLoading.conflictId === request.conflictId) clearReviewLoading();
     }
+  }
+
+  function retryReviewLoad() {
+    const failed = reviewError;
+    if (!failed || !vaultId || !session) return;
+    reviewError = null;
+    void (failed.refresh ? refreshConflictReview(failed.conflictId) : loadReview(failed.conflictId));
   }
 
   function setReview(nextReview: ConflictReviewPackage) {
@@ -1859,39 +1981,12 @@
     return tracked(() => refreshConflictReviewNow(conflictId));
   }
 
-  async function refreshConflictReviewNow(conflictId: string) {
-    if (!vaultId || !session) return;
-    actionError = '';
-    const requestedVaultId = vaultId;
-    const epoch = stateEpoch;
-    const generation = ++reviewRequestGeneration;
-    selectedConflictId = conflictId;
-    review = review?.conflict.conflict_id === conflictId ? { ...review, stale: true } : null;
-    try {
-      const nextReview = await api.refreshConflict(requestedVaultId, conflictId);
-      if (!currentRequest(requestedVaultId, epoch) || generation !== reviewRequestGeneration) return;
-      const listed = await api.conflicts(requestedVaultId);
-      if (!currentRequest(requestedVaultId, epoch) || generation !== reviewRequestGeneration || selectedConflictId !== conflictId) return;
-      setReview(nextReview);
-      conflicts = sortConflicts(listed.conflicts);
-      notice = 'Conflict review refreshed.';
-    } catch (error) {
-      if (currentRequest(requestedVaultId, epoch) && generation === reviewRequestGeneration && selectedConflictId === conflictId) reportAsyncError(error, 'Unable to refresh conflict review.', epoch);
-    }
+  function refreshConflictReviewNow(conflictId: string) {
+    return loadReviewRequest(conflictId, true);
   }
 
   function openConflictFromList(conflict: DashboardConflict) {
-    conflictListOpen = false;
-    openConflict(conflict.conflict_id, conflict.stale);
-  }
-
-  function selectConflict(event: Event) {
-    const select = event.currentTarget as HTMLSelectElement;
-    const conflict = conflicts.find((candidate) => candidate.conflict_id === select.value);
-    if (conflict) openConflictFromList(conflict);
-    void tick().then(() => {
-      if (select.isConnected && select.value !== selectedConflictId) select.value = selectedConflictId;
-    });
+    openConflict(conflict.conflict_id, conflict.status === 'open' && conflict.stale);
   }
 
   function handleAttentionAction(item: AttentionItem) {
@@ -2263,6 +2358,7 @@
       if (stillSelected) {
         selectedConflictId = '';
         review = null;
+        reviewError = null;
       }
       const stillOnConflict = stillSelected && routeSeq === startSeq && route.kind === 'vault' && route.vaultId === requestedVaultId && route.section === 'conflicts' && route.conflictId === conflictId;
       if (stillOnConflict) {
@@ -2664,35 +2760,67 @@
         />
       {:else if page === 'Conflicts' && dashboard}
         <main class="conflict-layout">
-          <ConflictQueue
-            {conflicts}
-            {unresolvedCount}
-            selectedConflictId={selectedConflictId}
-            listOpen={conflictListOpen}
-            showList={conflictListOpen || !review}
-            onSelect={selectConflict}
-            onOpen={openConflictFromList}
-            onToggleList={() => (conflictListOpen = !conflictListOpen)}
-          />
-          {#if conflictListOpen || !review}<span class="visually-hidden">Conflict queue list shown.</span>{/if}
+          {#if routeConflictId}
+            {#if reviewError && reviewError.conflictId === routeConflictId}
+              <section class="panel conflict-feedback conflict-error" role="alert" aria-labelledby="conflict-error-title">
+                <div class="conflict-feedback-summary">
+                  <span class="feedback-icon" aria-hidden="true">!</span>
+                  <div>
+                    <h2 id="conflict-error-title">Couldn't load this review</h2>
+                    <p>{reviewError.message}</p>
+                  </div>
+                </div>
+                <div class="conflict-feedback-actions">
+                  <button class="primary" on:click={retryReviewLoad}>Try again</button>
+                  <a class="button-link" href={conflictsListHref} on:click={(event) => handleLinkClick(event, conflictsListRoute)}>← All conflicts</a>
+                </div>
+              </section>
+            {:else if !conflictNotFound}
+              <nav class="conflict-review-nav" aria-label="Conflict navigation">
+                <a class="conflict-back-link" href={conflictsListHref} on:click={(event) => handleLinkClick(event, conflictsListRoute)}>← All conflicts</a>
+              </nav>
+            {/if}
 
-          {#if review}
-            <ConflictWorkbench
-              {review}
-              conflictType={selectedConflict?.conflict_type ?? 'Path overlap'}
-              onSubmit={submitResolution}
-              onPreview={previewResolution}
-              onRefresh={refreshReview}
-              onDirtyChange={setResolutionDraftDirty}
+            {#if reviewLoading && reviewLoading.conflictId === routeConflictId}
+              <section class="panel conflict-feedback conflict-loading" role="status" aria-live="polite" aria-busy="true" aria-labelledby="conflict-loading-title">
+                <span class="spinner" aria-hidden="true"></span>
+                <div>
+                  <h2 id="conflict-loading-title">Loading review…</h2>
+                  {#if reviewSlow}
+                    <p class="muted">Still loading… {reviewLoadingSeconds} s. Large changes can take a while to analyse.</p>
+                  {/if}
+                </div>
+              </section>
+            {/if}
+
+            {#if conflictNotFound}
+              <section class="panel full route-problem" aria-labelledby="conflict-not-found-title">
+                <h2 id="conflict-not-found-title">Conflict not found</h2>
+                <p class="muted">This conflict is not in the current vault's conflict list. It may have been resolved or removed.</p>
+                <p><a class="button-link" href={conflictsListHref} on:click={(event) => handleLinkClick(event, conflictsListRoute)}>View all conflicts</a></p>
+              </section>
+            {:else if review && review.conflict.conflict_id === routeConflictId}
+              <ConflictWorkbench
+                {review}
+                conflictType={selectedConflict?.conflict_type ?? 'Path overlap'}
+                loading={!!reviewLoading && reviewLoading.conflictId === routeConflictId}
+                onSubmit={submitResolution}
+                onPreview={previewResolution}
+                onRefresh={refreshReview}
+                onDirtyChange={setResolutionDraftDirty}
+              />
+            {:else if !reviewError && !reviewLoading}
+              <section class="panel conflict-feedback conflict-loading" role="status" aria-live="polite">
+                <span class="spinner" aria-hidden="true"></span>
+                <div><h2>Loading review…</h2></div>
+              </section>
+            {/if}
+          {:else}
+            <ConflictQueue
+              {conflicts}
+              openingConflictId={reviewLoading?.conflictId ?? ''}
+              onOpen={openConflictFromList}
             />
-          {:else if conflictNotFound}
-            <section class="panel full route-problem" aria-labelledby="conflict-not-found-title">
-              <h2 id="conflict-not-found-title">Conflict not found</h2>
-              <p class="muted">This conflict is not in the current vault's conflict list. It may have been resolved or removed.</p>
-              <p><a class="button-link" href={routeHref(vaultRoute(vaultId, 'conflicts'))} on:click={(event) => handleLinkClick(event, vaultRoute(vaultId, 'conflicts'))}>View all conflicts</a></p>
-            </section>
-          {:else if conflicts.length === 0}
-            <section class="panel full"><p class="muted">No conflicts to review.</p></section>
           {/if}
         </main>
       {:else if page === 'History'}

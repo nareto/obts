@@ -59,6 +59,8 @@
   };
   export let onRefresh: () => Promise<void> = async () => {};
   export let onDirtyChange: (dirty: boolean) => void = () => {};
+  /** True while the refresh request for this review is in flight. */
+  export let loading = false;
 
   type PreviewState =
     | { kind: 'idle' }
@@ -139,6 +141,13 @@
     ? previewState.preview
     : null;
   $: canApply = reviewedPreview !== null;
+  $: reviewResultReason = reviewResolved || review.stale || canApply
+    ? ''
+    : hasDirectoryConflicts
+      ? (directoryChoice ? '' : 'Choose Server or Device for the whole package')
+      : firstUndecided && perFileDecisions
+        ? `Decide every file first (${decidedFileCount} of ${review.files.length} decided)`
+        : Object.values(manualErrors)[0] ?? (previewState.kind === 'loading' ? 'Reviewing the result…' : currentSubmission ? '' : 'Complete every file choice to review the result.');
 
   function initializeReview() {
     initializedKey = reviewKey;
@@ -666,22 +675,25 @@
       </div>
     {/if}
 
-    {#if review.stale}
-      <button class="primary resolve-action" disabled={submitting} on:click={onRefresh}>Refresh review</button>
-    {:else if !reviewResolved}
-      {#if canApply}
-        <button class="primary resolve-action" disabled={submitting} on:click={applyResolution}>
-          {applyLabel()}
-        </button>
-      {:else}
-        <button
-          class="primary resolve-action"
-          disabled={submitting || previewState.kind === 'loading' || !currentSubmission}
-          on:click={reviewResult}
-        >
-          {previewState.kind === 'loading' ? 'Reviewing...' : 'Review result'}
-        </button>
-      {/if}
+    {#if review.stale || !reviewResolved}
+      <div class="resolve-action-area">
+        {#if review.stale}
+          <button class="primary resolve-action" disabled={submitting || loading} on:click={onRefresh}>{loading ? 'Refreshing…' : 'Refresh review'}</button>
+        {:else if canApply}
+          <button class="primary resolve-action" disabled={submitting} on:click={applyResolution}>
+            {applyLabel()}
+          </button>
+        {:else}
+          {#if reviewResultReason}<p class="resolution-reason">{reviewResultReason}</p>{/if}
+          <button
+            class="primary resolve-action"
+            disabled={submitting || previewState.kind === 'loading' || !currentSubmission}
+            on:click={reviewResult}
+          >
+            {previewState.kind === 'loading' ? 'Reviewing...' : 'Review result'}
+          </button>
+        {/if}
+      </div>
     {/if}
   </section>
 
