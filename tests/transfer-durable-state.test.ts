@@ -14,6 +14,7 @@ import { API_VERSION, type ChunkPushCreateRequest, type DevicePushManifest, type
 import { hashToken } from '../src/server/authService.js';
 import type { AuthenticatedDevice } from '../src/server/authService.js';
 import { writeDurableFile, type DurableFilePersistence } from '../src/server/durableFile.js';
+import { eventually } from './helpers/eventually.js';
 
 const roots: string[] = [];
 const servers: ObtsServer[] = [];
@@ -218,7 +219,7 @@ describe('transfer durable state publication', () => {
     expect((await service.getPush(auth, transferId)).poll_after_ms).toBe(250);
     await new Promise<void>((resolve) => setImmediate(resolve));
     finalize.resolve({ status: 'noop', device_ref: 'refs/obts/devices/dev_test', main: 'd'.repeat(40), event_seq: 1 });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // `close()` awaits the detached processor, so the publication is durable once it resolves.
     await service.close();
 
     const state = JSON.parse(await readFile(join(config.transferDir, transferId, 'session.json'), 'utf8')) as { status: string };
@@ -676,12 +677,8 @@ describe('transfer durable state publication', () => {
     };
     const service = new ChunkTransferService(config, git as never, sync as never);
     await service.initialize(async () => auth);
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      const state = JSON.parse(await readFile(join(transferDir, 'session.json'), 'utf8')) as { status: string };
-      if (state.status === 'completed') break;
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    expect(JSON.parse(await readFile(join(transferDir, 'session.json'), 'utf8'))).toMatchObject({ status: 'completed' });
+    const sessionStatus = async () => (JSON.parse(await readFile(join(transferDir, 'session.json'), 'utf8')) as { status: string }).status;
+    await eventually(async () => (await sessionStatus()) === 'completed');
     await service.close();
   });
 

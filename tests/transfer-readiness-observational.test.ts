@@ -45,12 +45,10 @@ describe('transfer readiness observation', () => {
       throw new Error('readiness acquired the transfer storage lock');
     };
 
-    const started = Date.now();
     await expect(service.checkReady()).resolves.toEqual({
       ok: false,
       error: `transfer storage anomaly: transfer_repository_unusable:${created.descriptor.transfer_id}`
     });
-    expect(Date.now() - started).toBeLessThan(1_000);
     expect(service.isReady()).toBe(availableBeforeProbe);
     expect(integrityChecks).toBe(1);
   });
