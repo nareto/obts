@@ -201,7 +201,7 @@ const SUSPENSION_PUSH_MAX_PATHS = 8;
 const SUSPENSION_PUSH_MAX_BYTES = 512 * 1024;
 // Mirrors the server's closed safe-error vocabulary: a code the server does not
 // know would reject the whole record, so anything else is reported as unknown.
-const SYNC_TIMING_ERROR_CODES = new Set(["none", "device_blocked", "conflict_review_required", "server_recovery_required", "blocked_integrity", "device_revoked", "device_identity_mismatch", "not_paired", "sync_lease_blocked", "operation_interrupted_by_reload", "local_state_incomplete", "same_device_non_fast_forward", "apply_recovery_required", "apply_journal_recovery_required", "onboarding_context_required", "onboarding_identity_mismatch", "onboarding_snapshot_changed", "invalid_transfer_checkpoint", "applied_main_acknowledgement_failed", "recovery_evidence_missing", "recovery_checksum_mismatch", "recovery_identity_mismatch", "recovery_target_policy_mismatch", "recovery_state_corrupt", "catchup_recovery_required", "catchup_local_changes", "local_files_diverge_from_journal", "local_changed_during_apply", "preflight_hash_changed", "recovery_bundle_failed", "directory_recovery_decision_required", "directory_recovery_changed", "directory_recovery_journal_invalid", "object_too_large_for_chunk", "unportable_target_paths", "pack_preparation_failed", "network_error", "http_error", "sync_error", "unknown"]);
+const SYNC_TIMING_ERROR_CODES = new Set(["none", "device_blocked", "conflict_review_required", "server_recovery_required", "blocked_integrity", "device_revoked", "device_identity_mismatch", "not_paired", "sync_lease_blocked", "operation_interrupted_by_reload", "local_state_incomplete", "same_device_non_fast_forward", "apply_recovery_required", "apply_journal_recovery_required", "onboarding_context_required", "onboarding_identity_mismatch", "onboarding_snapshot_changed", "invalid_transfer_checkpoint", "applied_main_acknowledgement_failed", "recovery_evidence_missing", "recovery_checksum_mismatch", "recovery_identity_mismatch", "recovery_target_policy_mismatch", "recovery_state_corrupt", "catchup_recovery_required", "catchup_local_changes", "local_files_diverge_from_journal", "local_changed_during_apply", "preflight_hash_changed", "recovery_bundle_failed", "directory_recovery_decision_required", "directory_recovery_changed", "directory_recovery_journal_invalid", "directory_delete_failed", "directory_identity_unavailable", "directory_inspection_failed", "directory_materialization_failed", "object_too_large_for_chunk", "unportable_target_paths", "pack_preparation_failed", "network_error", "http_error", "sync_error", "unknown"]);
 const DIAGNOSTIC_POINTS = new Set(["onboarding_approved", "bootstrap_response", "multipart_pack", "pack_persist_write", "pack_persist_read", "index_fs_stat", "index_fs_read_file", "index_fs_read", "index_fs_write", "index_pack", "sync_request", "sync_download", "onboarding_download", "transfer_checkpoint_verification", "apply", "apply_recovery_prepare", "apply_preflight_revalidate", "apply_write", "apply_verify", "apply_local_capture", "apply_finalize", "local_snapshot", "directory_inventory", "file_inventory_check", "local_preservation", "provenance", "upload_prepare", "upload_finalize", "recovery", "recovery_directory_decision", "startup_metadata", "startup_git", "startup_state", "recovery_journal", "recovery_target_commit", "recovery_target_tree", "recovery_file_validation", "recovery_bundle", "recovery_file_apply", "recovery_refs", "recovery_state"]);
 
 const DEFAULT_SETTINGS = {
@@ -13901,11 +13901,22 @@ class ObtsObsidianClient {
       .filter((dirPath) => preApplyDirectories.has(dirPath) && removableDirectories.has(dirPath))
       .sort(compareDeepestPathFirst);
     for (const dirPath of directories) {
-      const outcome = await this.adapterRemovePreexistingEmptyDirectory(
-        dirPath,
-        preApplyDirectoryCtimes[dirPath]
-      );
-      if (outcome === "replaced") replacedDirectories.add(dirPath);
+      let outcome;
+      try {
+        outcome = await this.adapterRemovePreexistingEmptyDirectory(
+          dirPath,
+          preApplyDirectoryCtimes[dirPath]
+        );
+      } catch (error) {
+        if (!(error instanceof ObtsBlockedError)) throw error;
+        // OBTS-SAF-006: an identity this adapter cannot re-verify and a removal
+        // it cannot perform block only the deletion of that directory. The
+        // directory stays visible, so it is preserved as local work instead of
+        // failing the apply that already wrote the target content -- and, on a
+        // device that restarts, instead of latching the journal on this step.
+        outcome = "blocked";
+      }
+      if (outcome === "replaced" || outcome === "blocked") replacedDirectories.add(dirPath);
     }
     return replacedDirectories;
   }
@@ -17310,6 +17321,10 @@ function troubleshootingSafeErrorCode(value) {
     "directory_recovery_decision_required",
     "directory_recovery_changed",
     "directory_recovery_journal_invalid",
+    "directory_delete_failed",
+    "directory_identity_unavailable",
+    "directory_inspection_failed",
+    "directory_materialization_failed",
     "object_too_large_for_chunk",
     "unportable_target_paths",
     "pack_preparation_failed",

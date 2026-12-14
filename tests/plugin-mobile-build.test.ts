@@ -870,23 +870,27 @@ describe('mobile plugin artifact', () => {
       }
       await workingRmdir(path, recursive);
     });
-    await expect(runtimeClient.applyDirectoryChanges(
+    // OBTS-SAF-006: an adapter that cannot perform the removal blocks only the
+    // directory deletion. The directory stays visible as local work, so the
+    // caller keeps applying and the tail proposes it, instead of the whole
+    // apply failing and re-failing on every later start.
+    expect([...await runtimeClient.applyDirectoryChanges(
       [{ op: 'delete', path: 'persistent-rmdir-failure' }],
       [],
       new Set(['persistent-rmdir-failure']),
       { 'persistent-rmdir-failure': (await runtimeAdapter.stat('persistent-rmdir-failure'))?.ctime ?? null }
-    )).rejects.toMatchObject({ code: 'directory_delete_failed' });
+    )]).toEqual([]);
     expect(failedRmdirAttempts).toBe(3);
     expect(await runtimeAdapter.exists('persistent-rmdir-failure')).toBe(true);
     runtimeRmdirSpy.mockImplementation(workingRmdir);
 
     await runtimeAdapter.mkdir('missing-directory-identity');
-    await expect(runtimeClient.applyDirectoryChanges(
+    expect([...await runtimeClient.applyDirectoryChanges(
       [{ op: 'delete', path: 'missing-directory-identity' }],
       [],
       new Set(['missing-directory-identity']),
       { 'missing-directory-identity': null }
-    )).rejects.toMatchObject({ code: 'directory_identity_unavailable' });
+    )]).toEqual([]);
     expect(await runtimeAdapter.exists('missing-directory-identity')).toBe(true);
 
     await runtimeAdapter.mkdir('directory-inspection-failure');
