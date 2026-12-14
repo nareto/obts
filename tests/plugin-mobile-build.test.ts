@@ -793,12 +793,20 @@ describe('mobile plugin artifact', () => {
       attempts: 0,
       updated_at: new Date().toISOString()
     });
+    // The watcher persists its hint without awaiting it, so keep that promise instead of polling for
+    // its effect with a budget of its own.
+    const hintFlushes: Promise<unknown>[] = [];
+    const flushWatcherHints = (runtimePlugin as any).flushWatcherHints.bind(runtimePlugin);
+    (runtimePlugin as any).flushWatcherHints = () => {
+      const flush = flushWatcherHints();
+      hintFlushes.push(flush);
+      return flush;
+    };
     runtimeVaultCallbacks.get('modify')!({ path: 'note.md' });
-    await vi.waitFor(async () => {
-      expect(await runtimeClient.readQueue()).toMatchObject({
-        status: 'queued_local',
-        changed_paths: ['note.md']
-      });
+    await Promise.all(hintFlushes);
+    expect(await runtimeClient.readQueue()).toMatchObject({
+      status: 'queued_local',
+      changed_paths: ['note.md']
     });
     await runtimeClient.writeQueue({
       pending_commit: null,

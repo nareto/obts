@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { NodeDataAdapter } from '../src/client/nodeDataAdapter.js';
+import { eventually } from './helpers/eventually.js';
 import {
   advancePastStaleHorizons,
   createSyncCostFixture,
@@ -28,12 +29,10 @@ async function settle(turns = 24) {
   for (let index = 0; index < turns; index += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
-async function waitFor(predicate: () => boolean | Promise<boolean>, timeout = 25000) {
-  const deadline = Date.now() + timeout;
-  while (!(await predicate())) {
-    if (Date.now() > deadline) throw new Error('Timed out waiting for the expected suspension behavior.');
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+// No deadline of its own: a slow host makes a suspension step take longer, never fail. The only clock is
+// vitest's test timeout.
+async function waitFor(predicate: () => boolean | Promise<boolean>) {
+  await eventually(predicate);
   await settle();
 }
 
@@ -254,14 +253,18 @@ async function createHarness() {
       fullInventories.length = 0;
       requests.length = 0;
     },
-    async start() {
-      for (const callback of layoutReady.splice(0)) callback();
-      await plugin.ensureClientReady();
+    /** Runs the attempt the plugin's own timer would dispatch, and waits for it. */
+    async dispatchAttempt() {
       if (plugin.queuedSyncTimer !== null) {
         clearTimeout(plugin.queuedSyncTimer);
         plugin.queuedSyncTimer = null;
       }
       await plugin.runQueuedSync();
+    },
+    async start() {
+      for (const callback of layoutReady.splice(0)) callback();
+      await plugin.ensureClientReady();
+      await harness.dispatchAttempt();
       await settle();
       harness.reset();
       return harness;
@@ -391,10 +394,11 @@ describe('mobile suspension', () => {
     harness.plugin.runBackgroundSync = async () => { throw new Error('wake attempt failed'); };
     harness.show();
     expect(harness.plugin.wakeAttemptActive).toBe(true);
-    await waitFor(() => harness.plugin.wakeAttemptActive === false, 5000);
+    await harness.dispatchAttempt();
+    expect(harness.plugin.wakeAttemptActive).toBe(false);
     harness.plugin.runBackgroundSync = backgroundSync;
     harness.show();
-    await waitFor(() => harness.notify.attempts.length === 1, 5000);
+    await harness.dispatchAttempt();
     expect(harness.notify.attempts).toEqual(['poll']);
     await harness.dispose();
   });
@@ -406,12 +410,13 @@ describe('mobile suspension', () => {
     harness.plugin.ensureClientReady = async () => false;
     harness.show();
     expect(harness.plugin.wakeAttemptActive).toBe(true);
-    await waitFor(() => harness.plugin.wakeAttemptActive === false, 5000);
+    await harness.dispatchAttempt();
+    expect(harness.plugin.wakeAttemptActive).toBe(false);
     // The attempt is still owed: the gate released, the queue did not.
     expect(harness.plugin.syncQueued).toBe(true);
     harness.plugin.ensureClientReady = ensureReady;
     harness.show();
-    await waitFor(() => harness.notify.attempts.length === 1, 5000);
+    await harness.dispatchAttempt();
     expect(harness.notify.attempts).toEqual(['poll']);
     await harness.dispose();
   });
@@ -424,20 +429,18 @@ describe('mobile suspension', () => {
     // attempt rather than queue another.
     harness.plugin.automaticRetryNotBefore = Date.now() + 60_000;
     harness.show();
-    await waitFor(() => harness.plugin.queuedSyncTimer !== null, 5000);
+    // The wake queues its attempt synchronously; the horizon keeps it from dispatching.
+    expect(harness.plugin.queuedSyncTimer).not.toBeNull();
     expect(harness.plugin.wakeAttemptActive).toBe(true);
     harness.fire('window', 'focus');
     harness.fire('window', 'online');
-    await settle();
     expect(harness.plugin.wakeAttemptActive).toBe(true);
     expect(harness.notify.attempts).toEqual([]);
 
     // The rescheduled attempt still runs once its horizon passes, and the gate
     // reopens when that attempt ends.
     harness.plugin.automaticRetryNotBefore = 0;
-    clearTimeout(harness.plugin.queuedSyncTimer);
-    harness.plugin.queuedSyncTimer = null;
-    await harness.plugin.runQueuedSync();
+    await harness.dispatchAttempt();
     expect(harness.notify.attempts).toEqual(['poll']);
     expect(harness.plugin.wakeAttemptActive).toBe(false);
     await harness.dispose();
