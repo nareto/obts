@@ -12,6 +12,7 @@ import { API_VERSION } from '../src/shared/types.js';
 import { createObtsServer, type CreateObtsServerOptions, type ObtsServer } from '../src/server/app.js';
 import type { DeviceRemovalCheckpoint } from '../src/server/deviceRemovalService.js';
 import { DashboardHarness } from './helpers/dashboardHttpHarness.js';
+import { eventually } from './helpers/eventually.js';
 
 const run = promisify(execFile);
 const SECRET = 'device-removal-test-signing-secret';
@@ -599,7 +600,7 @@ describe('device removal barrier and drain', () => {
 
     let settled = false;
     const removal = remove(f, f.a, { confirmation: phrase(f.a) }).then((response) => { settled = true; return response; });
-    await expect.poll(async () => (await journal(f, f.a))?.phase, { timeout: 3_000 }).toBe('intent');
+    await eventually(async () => (await journal(f, f.a))?.phase === 'intent');
     expect(await f.server.git.getRef(f.vaultId, refOf(f.a))).not.toBeNull();
     expect((await snapshot(f)).tokens.some((token) => token.device_id === f.a.deviceId)).toBe(true);
     expect(f.server.lifecycle.isDeviceRemoving(f.vaultId, f.a.deviceId)).toBe(true);
@@ -622,13 +623,13 @@ describe('device removal barrier and drain', () => {
     await revoke(f, f.a);
     const lease = f.server.lifecycle.tryAcquireDeviceLease(f.vaultId, f.a.deviceId)!;
     const removal = remove(f, f.a, { confirmation: phrase(f.a) });
-    await expect.poll(async () => (await journal(f, f.a)) !== null, { timeout: 3_000 }).toBe(true);
+    await eventually(async () => (await journal(f, f.a)) !== null);
 
     const deletion = await f.server.app.inject({
       method: 'DELETE', url: `/api/v1/vaults/${f.vaultId}`, headers: f.owner, payload: { confirmation: `DELETE ${f.vaultId}` }
     });
     expect(deletion.statusCode).toBe(202);
-    await expect.poll(async () => (await snapshot(f)).deletion_receipts.some((receipt) => receipt.vault_id === f.vaultId), { timeout: 5_000 }).toBe(true);
+    await eventually(async () => (await snapshot(f)).deletion_receipts.some((receipt) => receipt.vault_id === f.vaultId));
     const db = await snapshot(f);
     expect(db.device_removal_jobs).toEqual([]);
     expect(db.devices.some((row) => row.vault_id === f.vaultId)).toBe(false);
@@ -700,7 +701,7 @@ describe('device removal barrier and drain', () => {
       headers: { ...f.a.headers, prefer: 'respond-async' }
     });
     expect(finalized.statusCode).toBe(202);
-    await expect.poll(() => entered, { timeout: 3_000 }).toBe(true);
+    await eventually(() => entered);
     expect(await transferDirs(f)).toHaveLength(3);
     await revoke(f, f.a);
 
@@ -709,7 +710,7 @@ describe('device removal barrier and drain', () => {
     expect(await journal(f, f.a)).toBeNull();
     let settled = false;
     const removal = remove(f, f.a, { confirmation: discardPhrase(f.a), discard_unmerged: true }).then((response) => { settled = true; return response; });
-    await expect.poll(async () => (await journal(f, f.a)) !== null, { timeout: 3_000 }).toBe(true);
+    await eventually(async () => (await journal(f, f.a)) !== null);
     await new Promise((resolve) => setTimeout(resolve, 150));
     expect(settled).toBe(false);
     expect(f.server.lifecycle.tryAcquireDeviceLease(f.vaultId, f.a.deviceId)).toBeNull();
@@ -831,7 +832,7 @@ describe('device removal crash recovery', () => {
       method: 'DELETE', url: `/api/v1/vaults/${f.vaultId}`, headers: f.owner, payload: { confirmation: `DELETE ${f.vaultId}` }
     });
     expect(deletion.statusCode).toBe(202);
-    await expect.poll(async () => (await snapshot(f)).deletion_receipts.some((receipt) => receipt.vault_id === f.vaultId), { timeout: 5_000 }).toBe(true);
+    await eventually(async () => (await snapshot(f)).deletion_receipts.some((receipt) => receipt.vault_id === f.vaultId));
     const db = await snapshot(f);
     expect(db.device_removal_jobs).toEqual([]);
     expect(db.vaults.some((vault) => vault.vault_id === f.vaultId)).toBe(false);
@@ -863,7 +864,7 @@ describe('device removal crash recovery', () => {
     held.release();
     await f.server.app.close();
     const restarted = await boot({}, dataDir);
-    await expect.poll(async () => (await restarted.store.snapshot()).deletion_receipts.some((receipt) => receipt.vault_id === f.vaultId), { timeout: 5_000 }).toBe(true);
+    await eventually(async () => (await restarted.store.snapshot()).deletion_receipts.some((receipt) => receipt.vault_id === f.vaultId));
     expect((await restarted.store.snapshot()).device_removal_jobs).toEqual([]);
   });
 
@@ -887,7 +888,7 @@ describe('device removal crash recovery', () => {
     expect(rowA).toMatchObject({ status: 'revoked', revoked_at: earlier });
     expect(rowB).toMatchObject({ status: 'revoked', revoked_at: expect.any(String) });
     held.release();
-    await expect.poll(async () => (await snapshot(f)).deletion_receipts.some((receipt) => receipt.vault_id === f.vaultId), { timeout: 5_000 }).toBe(true);
+    await eventually(async () => (await snapshot(f)).deletion_receipts.some((receipt) => receipt.vault_id === f.vaultId));
     const after = await snapshot(f);
     expect(after.devices.some((row) => row.vault_id === f.vaultId)).toBe(false);
     expect(after.vaults.some((vault) => vault.vault_id === f.vaultId)).toBe(false);
@@ -972,6 +973,14 @@ describe('device lease and vault admission fence over real HTTP', () => {
     admissions: f.server.lifecycle.activeAdmissionCount(f.vaultId)
   });
 
+  /** Waits until the fence holds nothing: no lease left and no vault admission open. */
+  async function drained(f: Fixture) {
+    await eventually(() => {
+      const observed = counts(f);
+      return observed.leases === 0 && observed.admissions === 0;
+    });
+  }
+
   type Kind = 'push' | 'chunk';
   // The push route takes its vault admission inside the service, the chunk route through the request hook.
   const held = (kind: Kind) => ({ leases: 1, admissions: kind === 'chunk' ? 1 : 0 });
@@ -1005,7 +1014,7 @@ describe('device lease and vault admission fence over real HTTP', () => {
         ...f.a.headers, 'content-type': 'application/x-git-packed-objects', 'x-obts-chunk-sha256': sha256Hex(pack)
       }, pack);
     }
-    await expect.poll(() => state.entered, { timeout: 5_000 }).toBe(true);
+    await eventually(() => state.entered);
     return { request, release };
   }
 
@@ -1019,7 +1028,7 @@ describe('device lease and vault admission fence over real HTTP', () => {
 
     let settled = false;
     const removal = removeOverHttp(baseUrl, f, f.a, { confirmation: phrase(f.a) }).then((response) => { settled = true; return response; });
-    await expect.poll(async () => (await journal(f, f.a)) !== null, { timeout: 3_000 }).toBe(true);
+    await eventually(async () => (await journal(f, f.a)) !== null);
     await new Promise((resolve) => setTimeout(resolve, 150));
     expect(settled).toBe(false);
     expect(await hasDevice(f, f.a)).toBe(true);
@@ -1031,7 +1040,7 @@ describe('device lease and vault admission fence over real HTTP', () => {
     const response = await removal;
     expect(response.status).toBe(200);
     expect(response.body).toEqual({ status: 'removed', device_id: f.a.deviceId });
-    await expect.poll(() => counts(f)).toEqual({ leases: 0, admissions: 0 });
+    await drained(f);
   });
 
   it.each(['push', 'chunk'] as const)('releases the fence after a client aborts a %s mid-flight once its handler settled, so the next removal succeeds', async (kind) => {
@@ -1039,9 +1048,10 @@ describe('device lease and vault admission fence over real HTTP', () => {
     const inflight = await startGated(f, baseUrl, kind);
     expect(counts(f)).toEqual(held(kind));
     inflight.request.abort();
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    // The handler is still gated, so its lease can only be released by the handler settling, not by the abort.
+    expect(counts(f).leases).toBe(1);
     inflight.release();
-    await expect.poll(() => counts(f), { timeout: 5_000 }).toEqual({ leases: 0, admissions: 0 });
+    await drained(f);
     await revoke(f, f.a);
 
     const response = await removeOverHttp(baseUrl, f, f.a, { confirmation: phrase(f.a) });
@@ -1068,7 +1078,7 @@ describe('device lease and vault admission fence over real HTTP', () => {
     expect(counts(f).leases).toBe(1);
 
     inflight.release();
-    await expect.poll(() => counts(f), { timeout: 5_000 }).toEqual({ leases: 0, admissions: 0 });
+    await drained(f);
     // The push was authenticated before the revoke and finished after it; revocation stays sticky, so no re-revoke.
     const retried = await removeOverHttp(baseUrl, f, f.a, { confirmation: phrase(f.a) });
     expect(retried.status).toBe(200);
@@ -1087,7 +1097,7 @@ describe('device lease and vault admission fence over real HTTP', () => {
 
     inflight.release();
     expect((await inflight.request.response).status).toBeGreaterThan(0);
-    await expect.poll(() => counts(f), { timeout: 5_000 }).toEqual({ leases: 0, admissions: 0 });
+    await drained(f);
     const after = (await snapshot(f)).devices.find((row) => row.device_id === f.a.deviceId)!;
     expect(after.status).toBe('revoked');
     expect(after.revoked_at).toBe(revokedAt);
@@ -1115,7 +1125,7 @@ describe('device lease and vault admission fence over real HTTP', () => {
     expect(unauthenticated.status).toBe(401);
     const owner = await liveRequest(baseUrl, 'GET', `/api/v1/vaults/${f.vaultId}/devices`, { cookie: f.owner.cookie }).response;
     expect(owner.status).toBeLessThan(500);
-    await expect.poll(() => counts(f), { timeout: 3_000 }).toEqual({ leases: 0, admissions: 0 });
+    await drained(f);
   });
 
   it('releases the fence when a client aborts while still uploading a body, before any handler ran', async () => {
@@ -1124,9 +1134,9 @@ describe('device lease and vault admission fence over real HTTP', () => {
     const upload = liveRequest(baseUrl, 'PUT', `/api/v1/vaults/${f.vaultId}/sync/push-transfers/trn_unknown/chunks/0`, {
       ...f.a.headers, 'content-type': 'application/x-git-packed-objects', 'x-obts-chunk-sha256': sha256Hex(pack)
     }, pack, { held: true });
-    await expect.poll(() => counts(f).leases, { timeout: 3_000 }).toBe(1);
+    await eventually(() => counts(f).leases === 1);
     upload.abort();
-    await expect.poll(() => counts(f), { timeout: 5_000 }).toEqual({ leases: 0, admissions: 0 });
+    await drained(f);
     await revoke(f, f.a);
     expect((await removeOverHttp(baseUrl, f, f.a, { confirmation: phrase(f.a) })).status).toBe(200);
   });
@@ -1395,10 +1405,16 @@ describe('phase 2d: fence, grant and ownership hardening', () => {
   function preHandlerGate() {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
+    let seenAbort!: () => void;
+    const abortObserved = new Promise<void>((resolve) => { seenAbort = resolve; });
     const state = { armed: false, entered: false };
-    const hook = async () => {
+    // The server observes an aborted request as its response socket closing, and settles the request's
+    // fence on that same event, so the gate can wait for the observation instead of guessing with a sleep.
+    const hook = async (_request: unknown, reply: { raw: { destroyed: boolean; once(event: 'close', listener: () => void): void } }) => {
       if (!state.armed) return;
       state.entered = true;
+      if (reply.raw.destroyed) seenAbort();
+      else reply.raw.once('close', seenAbort);
       await gate;
     };
     const onRoute: NonNullable<CreateObtsServerOptions['onRoute']> = (route) => {
@@ -1410,7 +1426,7 @@ describe('phase 2d: fence, grant and ownership hardening', () => {
       const existing = mutable.preHandler === undefined ? [] : Array.isArray(mutable.preHandler) ? mutable.preHandler : [mutable.preHandler];
       mutable.preHandler = [...existing, hook];
     };
-    return { state, release, onRoute };
+    return { state, release, onRoute, abortObserved };
   }
 
   async function startedWith(options: CreateObtsServerOptions) {
@@ -1424,6 +1440,14 @@ describe('phase 2d: fence, grant and ownership hardening', () => {
     leases: f.server.lifecycle.activeDeviceLeaseCount(f.vaultId, f.a.deviceId),
     admissions: f.server.lifecycle.activeAdmissionCount(f.vaultId)
   });
+
+  /** Waits until the fence holds nothing: no lease left and no vault admission open. */
+  async function drained(f: Fixture) {
+    await eventually(() => {
+      const observed = counts(f);
+      return observed.leases === 0 && observed.admissions === 0;
+    });
+  }
 
   // F1: a non-native thenable handler is tracked like a promise.
   it('keeps the fence while a non-native thenable handler of an aborted request is still pending', async () => {
@@ -1439,7 +1463,7 @@ describe('phase 2d: fence, grant and ownership hardening', () => {
     const baseUrl = await server.app.listen({ port: 0, host: '127.0.0.1' });
 
     const inflight = liveRequest(baseUrl, 'GET', `/api/v1/vaults/${f.vaultId}/test-thenable`, f.a.headers);
-    await expect.poll(() => state.entered, { timeout: 5_000 }).toBe(true);
+    await eventually(() => state.entered);
     expect(counts(f)).toEqual({ leases: 1, admissions: 1 });
     inflight.abort();
     await new Promise((resolve) => setTimeout(resolve, 200));
@@ -1447,7 +1471,7 @@ describe('phase 2d: fence, grant and ownership hardening', () => {
     expect(counts(f)).toEqual({ leases: 1, admissions: 1 });
 
     release();
-    await expect.poll(() => counts(f), { timeout: 5_000 }).toEqual({ leases: 0, admissions: 0 });
+    await drained(f);
     expect(state.finished).toBe(true);
   });
 
@@ -1475,17 +1499,19 @@ describe('phase 2d: fence, grant and ownership hardening', () => {
         ...f.a.headers, 'content-type': 'application/x-git-packed-objects', 'x-obts-chunk-sha256': sha256Hex(pack)
       }, pack);
     }
-    await expect.poll(() => gate.state.entered, { timeout: 5_000 }).toBe(true);
+    await eventually(() => gate.state.entered);
     // The push route authenticates inside its handler (sync lifecycle route), the chunk route in a hook.
     expect(counts(f).leases).toBe(kind === 'chunk' ? 1 : 0);
 
     request.abort();
-    // Released by the abort itself, while the request is still held before the handler.
-    await expect.poll(() => counts(f), { timeout: 3_000 }).toEqual({ leases: 0, admissions: 0 });
-    // Give the server time to observe the closed socket (the push route holds nothing to poll for).
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    // The hook resumes only after the server saw the socket close, which is the state in which its
+    // fence wrapper refuses to run the handler body.
+    await gate.abortObserved;
+    // A fence that was held for an aborted request is released while the handler is still pending.
+    await drained(f);
 
     gate.release();
+    // Absence check: the hook resumed, so the handler had every chance to run.
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(spy.runs).toBe(0);
     expect(counts(f)).toEqual({ leases: 0, admissions: 0 });
@@ -1520,7 +1546,7 @@ describe('phase 2d: fence, grant and ownership hardening', () => {
     const response = await liveRequest(baseUrl, 'GET', `/api/v1/vaults/${f.vaultId}/test-hijack`, f.a.headers).response;
     expect(response.status).toBe(500);
     expect(response.text).not.toContain('hijacked');
-    await expect.poll(() => counts(f), { timeout: 3_000 }).toEqual({ leases: 0, admissions: 0 });
+    await drained(f);
   });
 
   // F4: a refused request withdraws an earlier durable discard grant, and never escalates one.
@@ -1596,7 +1622,6 @@ describe('phase 2d: fence, grant and ownership hardening', () => {
     expect(tokens.length).toBeGreaterThan(0);
     expect(tokens.every((value) => value !== null)).toBe(true);
 
-    await new Promise((resolve) => setTimeout(resolve, 20));
     await revoke(f, f.a);
     const after = await snapshot(f);
     expect(after.devices.find((device) => device.device_id === f.a.deviceId)!.revoked_at).toBe(row.revoked_at);
