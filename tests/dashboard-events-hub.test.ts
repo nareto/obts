@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { computeDashboardImpact, DashboardEventHub, type DashboardEventOptions, type StreamSink } from '../src/server/dashboardEvents.js';
 import type { MetadataDb } from '../src/server/metadataStore.js';
 import { createStoreFixture, removeRoots, DAY, MINUTE, type StoreFixture } from './helpers/dashboardStoreFixture.js';
+import { eventually } from './helpers/eventually.js';
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -11,7 +12,11 @@ afterEach(async () => {
   await removeRoots(roots);
 });
 
-const settle = async (ms = 40) => await new Promise((resolve) => setTimeout(resolve, ms));
+// The hub's coalescing window, heartbeat and stall timeout are real timers, so a case that sleeps
+// them out lets the host decide what has been published when it asserts. Holding the timers makes
+// "the window elapsed" one exact step, and `advance` is that step.
+const holdTimers = (faked: Array<'setTimeout' | 'setInterval' | 'Date'> = ['setTimeout']) => vi.useFakeTimers({ toFake: faked });
+const advance = async (milliseconds: number) => await vi.advanceTimersByTimeAsync(milliseconds);
 
 describe('owner-visible change projection', () => {
   async function change(f: StoreFixture, mutate: (db: MetadataDb) => void, watched: string[] = []) {
@@ -139,9 +144,10 @@ describe('dashboard event hub', () => {
   it('opens with a retry hint and the fixed refresh frame, never replaying history', async () => {
     const f = await hubFixture();
     await f.store.mutate((db) => { db.devices[0]!.status = 'ahead'; });
+    holdTimers();
     const { sink } = f.open();
     expect(sink.text()).toBe('retry: 1234\n\nevent: refresh\ndata: {}\n\n');
-    await settle();
+    await advance(10);
     expect(sink.events()).toEqual([{ event: 'refresh', data: {} }]);
     f.hub.close();
   });
@@ -150,22 +156,20 @@ describe('dashboard event hub', () => {
     const f = await hubFixture();
     const a = f.open('ses_a', 'usr_a');
     const b = f.open('ses_b', 'usr_b');
-    // The coalescing window is real time: with a 5 ms window, a host slow enough to
-    // spend longer than that between two commits publishes the vault-level
-    // invalidation before the account-level rename arrives. Held timers make the
-    // three commits land in one window on any host; what is published is unchanged.
-    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    // Three commits, one coalescing window: with a held window they always land in the same one,
+    // so what is published is the rule instead of the order the host happened to execute in.
+    holdTimers();
     await f.store.mutate((db) => { db.devices[0]!.status = 'ahead'; });
     await f.store.mutate((db) => { db.devices[0]!.local_status_label = 'Synced'; });
     await f.store.mutate((db) => { db.vaults[1]!.display_name = 'renamed'; });
-    await vi.advanceTimersByTimeAsync(10);
+    await advance(10);
     expect(a.sink.events()).toEqual([
       { event: 'refresh', data: {} },
       { event: 'invalidate', data: { account: true, vault_ids: [] } }
     ]);
     expect(b.sink.events()).toEqual([{ event: 'refresh', data: {} }]);
     await f.store.mutate((db) => { db.devices[1]!.status = 'ahead'; });
-    await vi.advanceTimersByTimeAsync(10);
+    await advance(10);
     expect(b.sink.events().at(-1)).toEqual({ event: 'invalidate', data: { account: false, vault_ids: ['vlt_b'] } });
     expect(JSON.stringify(a.sink.events())).not.toContain('vlt_b');
     f.hub.close();
@@ -173,9 +177,10 @@ describe('dashboard event hub', () => {
 
   it('lists only changed vault ids of the stream owner when nothing is account-level', async () => {
     const f = await hubFixture();
+    holdTimers();
     const a = f.open();
     await f.store.mutate((db) => { db.devices[0]!.status = 'ahead'; db.event_seq_by_vault.vlt_a2 = 9; db.event_seq_by_vault.vlt_b = 9; });
-    await settle();
+    await advance(10);
     expect(a.sink.events().at(-1)).toEqual({ event: 'invalidate', data: { account: false, vault_ids: ['vlt_a', 'vlt_a2'] } });
     f.hub.close();
   });
@@ -183,42 +188,43 @@ describe('dashboard event hub', () => {
   it('stays silent for session touches, device heartbeats and other accounts (no fetch/touch/invalidate loop)', async () => {
     const f = await hubFixture();
     const a = f.open();
-    vi.useFakeTimers({ toFake: ['Date'] });
+    const later = new Date().toISOString();
+    holdTimers(['setTimeout', 'Date']);
     for (let index = 1; index <= 3; index += 1) {
       vi.setSystemTime(f.now + index * 2 * MINUTE);
       await f.auth.authenticateSession('ses_a');
     }
-    const later = new Date().toISOString();
     await f.store.mutate((db) => { db.devices[0]!.last_seen_at = later; db.devices[0]!.last_status_report_at = later; });
     await f.store.mutate((db) => { db.devices[1]!.status = 'ahead'; });
     expect(f.writes.mock.calls.length).toBeGreaterThan(0);
-    vi.useRealTimers();
-    await settle(30);
+    await advance(30);
     expect(a.sink.events()).toEqual([{ event: 'refresh', data: {} }]);
     f.hub.close();
   });
 
   it('never publishes a state whose durable publication failed', async () => {
     const f = await hubFixture();
+    holdTimers();
     const a = f.open();
     f.writes.mockRejectedValueOnce(new Error('disk refused'));
     await expect(f.store.mutate((db) => { db.devices[0]!.status = 'ahead'; })).rejects.toThrow();
-    await settle();
+    await advance(10);
     expect(a.sink.events()).toHaveLength(1);
     await f.store.mutate((db) => { db.devices[0]!.status = 'ahead'; });
-    await settle();
+    await advance(10);
     expect(a.sink.events()).toHaveLength(2);
     f.hub.close();
   });
 
   it('degrades an overflowing id set to a full account refresh', async () => {
     const f = await hubFixture({ maxVaultIdsPerMessage: 2 });
+    holdTimers();
     const a = f.open();
     await f.store.mutate((db) => {
       for (const id of ['x1', 'x2', 'x3']) db.event_seq_by_vault[id] = 1;
       db.vaults.push(...['x1', 'x2', 'x3'].map((id) => ({ ...db.vaults[0]!, vault_id: id })));
     });
-    await settle();
+    await advance(10);
     expect(a.sink.events().at(-1)).toEqual({ event: 'invalidate', data: { account: true, vault_ids: [] } });
     f.hub.close();
   });
@@ -228,29 +234,28 @@ describe('dashboard event hub', () => {
     const byLogout = f.open('ses_a', 'usr_a');
     const byDisable = f.open('ses_b', 'usr_b');
     await f.auth.logout('ses_a');
-    await settle();
-    expect(byLogout.sink.ended).toBe(true);
+    await eventually(() => byLogout.sink.ended);
     expect(byLogout.closed).toHaveBeenCalledTimes(1);
     expect(byLogout.sink.events()).toEqual([{ event: 'refresh', data: {} }]);
     expect(f.hub.streamCount()).toBe(1);
     await f.store.mutate((db) => { db.users[1]!.disabled = true; });
-    await settle();
-    expect(byDisable.sink.ended).toBe(true);
+    await eventually(() => byDisable.sink.ended);
     expect(f.hub.streamCount()).toBe(0);
     expect(f.unsubscribe).toHaveBeenCalledTimes(1);
   });
 
   it('checks expiry on heartbeat without touching liveness, and writes keep-alive comments otherwise', async () => {
     const f = await hubFixture({ heartbeatMs: 20 });
+    holdTimers(['setTimeout', 'setInterval', 'Date']);
     const a = f.open();
-    await settle(70);
+    await advance(70);
     expect(a.sink.text()).toContain(': keep-alive\n\n');
     expect(a.sink.events()).toEqual([{ event: 'refresh', data: {} }]);
     expect(f.writes).not.toHaveBeenCalled();
     expect((await f.store.snapshot()).sessions[0]!.last_seen_at).toBe(f.timestamp);
-    vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(f.now + 31 * DAY);
-    await vi.waitFor(() => expect(a.sink.ended).toBe(true));
+    await advance(20);
+    expect(a.sink.ended).toBe(true);
     expect(f.hub.streamCount()).toBe(0);
     expect(f.writes).not.toHaveBeenCalled();
   });
@@ -262,12 +267,14 @@ describe('dashboard event hub', () => {
       if (!available) throw new Error('metadata unavailable');
       return await f.auth.authenticateSession(sessionId, { touch: false });
     }, { coalesceMs: 5, heartbeatMs: 20 });
+    holdTimers(['setTimeout', 'setInterval']);
     const sink = new FakeSink();
     hub.attach(sink, { userId: 'usr_a', sessionId: 'ses_a' }, () => undefined);
-    await settle(50);
+    await advance(50);
     expect(sink.ended).toBe(false);
     available = false;
-    await vi.waitFor(() => expect(sink.ended).toBe(true));
+    await advance(20);
+    expect(sink.ended).toBe(true);
     expect(hub.streamCount()).toBe(0);
     expect(sink.text()).not.toContain('invalidate');
     hub.close();
@@ -275,6 +282,7 @@ describe('dashboard event hub', () => {
 
   it('releases listeners, timers and the subscription on disconnect', async () => {
     const f = await hubFixture({ heartbeatMs: 10 });
+    holdTimers(['setTimeout', 'setInterval']);
     const a = f.open();
     const b = f.open();
     expect(f.hub.streamCount()).toBe(2);
@@ -287,7 +295,7 @@ describe('dashboard event hub', () => {
     expect(f.hub.streamCount()).toBe(0);
     expect(f.unsubscribe).toHaveBeenCalledTimes(1);
     const before = b.sink.chunks.length;
-    await settle(40);
+    await advance(40);
     expect(b.sink.chunks.length).toBe(before);
   });
 
@@ -318,34 +326,37 @@ describe('dashboard event hub', () => {
 
   it('bounds memory for a reader that stops draining: one pending set, then a close after the stall timeout', async () => {
     const f = await hubFixture({ stallTimeoutMs: 40 });
+    holdTimers();
     const a = f.open();
     a.sink.accept = false;
     await f.store.mutate((db) => { db.devices[0]!.status = 'ahead'; });
-    await settle(20);
+    await advance(10);
     expect(a.sink.events()).toHaveLength(2);
     const written = a.sink.chunks.length;
     for (let index = 0; index < 20; index += 1) {
       await f.store.mutate((db) => { db.event_seq_by_vault.vlt_a = (db.event_seq_by_vault.vlt_a ?? 0) + 1; });
     }
-    await settle(20);
+    await advance(20);
     expect(a.sink.chunks.length).toBe(written);
-    await vi.waitFor(() => expect(a.sink.destroyed).toBe(true));
+    await advance(30);
+    expect(a.sink.destroyed).toBe(true);
     expect(f.hub.streamCount()).toBe(0);
     expect(a.closed).toHaveBeenCalledTimes(1);
   });
 
   it('resumes with one coalesced message when a slow reader drains in time', async () => {
     const f = await hubFixture({ stallTimeoutMs: 1_000 });
+    holdTimers();
     const a = f.open();
     a.sink.accept = false;
     await f.store.mutate((db) => { db.devices[0]!.status = 'ahead'; });
-    await settle(20);
+    await advance(10);
     await f.store.mutate((db) => { db.event_seq_by_vault.vlt_a2 = 3; });
     await f.store.mutate((db) => { db.event_seq_by_vault.vlt_a2 = 4; });
-    await settle(20);
+    await advance(10);
     a.sink.accept = true;
     a.sink.emit('drain');
-    await settle(30);
+    await advance(10);
     expect(a.sink.events().slice(2)).toEqual([{ event: 'invalidate', data: { account: false, vault_ids: ['vlt_a2'] } }]);
     expect(a.sink.destroyed).toBe(false);
     f.hub.close();
@@ -353,19 +364,24 @@ describe('dashboard event hub', () => {
 
   it('treats a writable buffer above the byte cap as backpressure even when write() accepted', async () => {
     const f = await hubFixture({ stallTimeoutMs: 30, maxWritableBytes: 10 });
+    holdTimers();
     const a = f.open();
     a.sink.writableLength = 100;
     await f.store.mutate((db) => { db.devices[0]!.status = 'ahead'; });
-    await vi.waitFor(() => expect(a.sink.destroyed).toBe(true));
+    await advance(10);
+    // The coalesced publish is accepted by write() but refused by the byte cap, which arms the stall.
+    await advance(30);
+    expect(a.sink.destroyed).toBe(true);
   });
 
   it('broadcasts one coalesced account invalidation to every open stream without per-owner data', async () => {
     const f = await hubFixture();
+    holdTimers();
     const a = f.open('ses_a', 'usr_a');
     const b = f.open('ses_b', 'usr_b');
     f.hub.broadcastAccountInvalidation();
     f.hub.broadcastAccountInvalidation();
-    await settle();
+    await advance(10);
     for (const stream of [a, b]) {
       expect(stream.sink.events()).toEqual([
         { event: 'refresh', data: {} },
@@ -373,7 +389,7 @@ describe('dashboard event hub', () => {
       ]);
     }
     f.hub.broadcastAccountInvalidation();
-    await settle();
+    await advance(10);
     expect(a.sink.events()).toHaveLength(3);
     f.hub.close();
     f.hub.broadcastAccountInvalidation();
@@ -382,21 +398,22 @@ describe('dashboard event hub', () => {
 
   it('keeps a broadcast bounded under backpressure and delivers it once after the reader drains', async () => {
     const f = await hubFixture({ stallTimeoutMs: 1_000 });
+    holdTimers();
     const slow = f.open('ses_a', 'usr_a');
     const fast = f.open('ses_b', 'usr_b');
     slow.sink.accept = false;
     await f.store.mutate((db) => { db.devices[0]!.status = 'ahead'; });
-    await settle(20);
+    await advance(10);
     const written = slow.sink.chunks.length;
     for (let index = 0; index < 10; index += 1) f.hub.broadcastAccountInvalidation();
-    await settle(20);
+    await advance(10);
     expect(slow.sink.chunks.length).toBe(written);
     expect(fast.sink.events().filter((event) => event.event === 'invalidate')).toEqual([
       { event: 'invalidate', data: { account: true, vault_ids: [] } }
     ]);
     slow.sink.accept = true;
     slow.sink.emit('drain');
-    await settle(30);
+    await advance(10);
     expect(slow.sink.chunks.length).toBe(written + 1);
     expect(slow.sink.events().at(-1)).toEqual({ event: 'invalidate', data: { account: true, vault_ids: [] } });
     f.hub.close();
@@ -404,11 +421,12 @@ describe('dashboard event hub', () => {
 
   it('still re-authorizes a stream before a broadcast frame is written', async () => {
     const f = await hubFixture();
+    holdTimers();
     const a = f.open('ses_a', 'usr_a');
     await f.store.mutate((db) => { db.sessions.find((session) => session.session_id === 'ses_a')!.revoked_at = new Date().toISOString(); });
     f.hub.broadcastAccountInvalidation();
-    await settle();
+    await advance(10);
+    await eventually(() => f.hub.streamCount() === 0);
     expect(a.sink.events().filter((event) => event.event === 'invalidate')).toEqual([]);
-    expect(f.hub.streamCount()).toBe(0);
   });
 });
