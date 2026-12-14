@@ -121,6 +121,16 @@ export async function mobileHarness(root: string, serverUrl: string, options: { 
   };
   await plugin.onload();
   await plugin.initializeClient();
+  // The plugin's unload closes its device-status reporter without waiting for the send it already
+  // started, so a fixture that removes its root right afterwards deletes a vault the request is still
+  // reading. Drain what the client still owes while the reporter is open, then unload.
+  async function dispose() {
+    for (const modal of modals) modal.close();
+    await plugin.client.flushDeviceStatusReports?.().catch(() => undefined);
+    plugin.onunload();
+    for (const timer of timers) { clearTimeout(timer); clearInterval(timer); }
+    timers.clear();
+  }
   return {
     plugin, core: plugin.client, adapter, requests, notices, modals, context,
     async open() {
@@ -134,16 +144,6 @@ export async function mobileHarness(root: string, serverUrl: string, options: { 
     hide() { doc.hidden = true; for (const listener of listeners.get('visibilitychange') || []) listener(); },
     dispose
   };
-  // The plugin's unload closes its device-status reporter without waiting for the send it already
-  // started, so a fixture that removes its root right afterwards deletes a vault the request is still
-  // reading. Drain what the client still owes while the reporter is open, then unload.
-  async function dispose() {
-    for (const modal of modals) modal.close();
-    await plugin.client.flushDeviceStatusReports?.().catch(() => undefined);
-    plugin.onunload();
-    for (const timer of timers) { clearTimeout(timer); clearInterval(timer); }
-    timers.clear();
-  }
 }
 
 export type MobileHarness = Awaited<ReturnType<typeof mobileHarness>>;
@@ -165,8 +165,9 @@ export async function waitUntil(predicate: () => boolean | Promise<boolean>): Pr
  */
 export async function whenSyncLeaseFree(plugin: any): Promise<void> {
   for (;;) {
-    if (plugin.isSyncInProgress()) {
-      await waitUntil(() => !plugin.isSyncInProgress());
+    // A lease a dead plugin still owns is not something to wait for: the action that follows reports it.
+    if (plugin.operationAvailability() === 'busy') {
+      await waitUntil(() => plugin.operationAvailability() !== 'busy');
       continue;
     }
     if (plugin.queuedSyncTimer === null) return;
