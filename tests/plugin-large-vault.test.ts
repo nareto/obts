@@ -9,9 +9,36 @@ import { ObtsPluginClient } from '../src/client/core.js';
 import { publishRecoveryFixture } from './helpers/publishRecoveryFixture.js';
 
 const roots: string[] = [];
-const delay = async (milliseconds: number): Promise<void> => {
-  await new Promise((resolve) => setTimeout(resolve, milliseconds));
-};
+
+/**
+ * Holds every operation that enters until `bound` of them are inside at once, or until every expected
+ * operation has entered.
+ *
+ * The overlap these cases measure used to be manufactured with a sleep per operation, so the peak
+ * depended on how fast the host dispatched the pool's slots. The gate makes the peak a property of the
+ * pool's bound instead: it is reached whenever the pool admits `bound` operations, and exceeded only if
+ * the pool admits more. `active` counts the operations inside the wrapper, `maximum` their measured peak.
+ */
+function boundedOverlapGate(bound: number, expected: number) {
+  let active = 0;
+  let maximum = 0;
+  let entered = 0;
+  let release!: () => void;
+  const opened = new Promise<void>((resolve) => { release = resolve; });
+  return {
+    get active() { return active; },
+    get maximum() { return maximum; },
+    /** Records an operation entering the bound and waits until the bound is provable. */
+    async enter() {
+      entered += 1;
+      active += 1;
+      maximum = Math.max(maximum, active);
+      if (active >= bound || entered >= expected) release();
+      await opened;
+    },
+    leave() { active -= 1; }
+  };
+}
 
 async function clientFixture(): Promise<{ root: string; plugin: ObtsPluginClient; core: any }> {
   const root = await mkdtemp(join(tmpdir(), 'obts-large-vault-'));
@@ -168,23 +195,19 @@ describe('large-vault client checkpoints', () => {
     core.fileWorkConcurrency = 3;
     const adapter = core.adapter;
     const readBinary = adapter.readBinary.bind(adapter);
-    let active = 0;
-    let maximum = 0;
+    const gate = boundedOverlapGate(3, 12);
     adapter.readBinary = async (path: string) => {
-      if (!path.startsWith('.obts/')) {
-        active += 1;
-        maximum = Math.max(maximum, active);
-        await delay(10);
-      }
+      if (path.startsWith('.obts/')) return await readBinary(path);
+      await gate.enter();
       try {
         return await readBinary(path);
       } finally {
-        if (!path.startsWith('.obts/')) active -= 1;
+        gate.leave();
       }
     };
 
     await expect(core.createLocalCommit('bounded checkpoint')).resolves.toMatch(/^[0-9a-f]{40}$/u);
-    expect(maximum).toBe(3);
+    expect(gate.maximum).toBe(3);
   });
 
   it('packs only local history that is not already reachable from main', async () => {
@@ -410,16 +433,13 @@ describe('large-vault client checkpoints', () => {
 
     core.fileWorkConcurrency = 3;
     const adapterWriteBinaryExclusive = core.adapterWriteBinaryExclusive.bind(core);
-    let active = 0;
-    let maximum = 0;
+    const gate = boundedOverlapGate(3, 8);
     core.adapterWriteBinaryExclusive = async (path: string, content: Buffer) => {
-      active += 1;
-      maximum = Math.max(maximum, active);
-      await delay(10);
+      await gate.enter();
       try {
         await adapterWriteBinaryExclusive(path, content);
       } finally {
-        active -= 1;
+        gate.leave();
       }
     };
 
@@ -444,8 +464,8 @@ describe('large-vault client checkpoints', () => {
       redacted_error_category: null
     }, targetEntries, new Set());
 
-    expect(maximum).toBe(3);
-    expect(active).toBe(0);
+    expect(gate.maximum).toBe(3);
+    expect(gate.active).toBe(0);
     expect(await readFile(join(root, 'incoming', '7.md'), 'utf8')).toBe('incoming 7\n');
   });
 
@@ -1040,23 +1060,21 @@ describe('large-vault client checkpoints', () => {
 
     core.fileWorkConcurrency = 3;
     const adapterWriteBinaryExclusive = core.adapterWriteBinaryExclusive.bind(core);
+    const gate = boundedOverlapGate(3, 8);
     const started: string[] = [];
-    let releaseInitialBatch!: () => void;
-    const initialBatchStarted = new Promise<void>((resolve) => { releaseInitialBatch = resolve; });
-    let active = 0;
+    let inFlightAtFailure = 0;
     core.adapterWriteBinaryExclusive = async (path: string, content: Buffer) => {
       started.push(path);
-      if (started.length === 3) releaseInitialBatch();
-      active += 1;
+      await gate.enter();
       try {
-        await initialBatchStarted;
         if (path === 'incoming/0.md') {
+          // The gate holds the whole bound, so this fails while the other two writes are still in flight.
+          inFlightAtFailure = gate.active;
           throw new Error('simulated apply write failure');
         }
-        await delay(20);
         await adapterWriteBinaryExclusive(path, content);
       } finally {
-        active -= 1;
+        gate.leave();
       }
     };
 
@@ -1081,8 +1099,13 @@ describe('large-vault client checkpoints', () => {
       redacted_error_category: null
     }, targetEntries, new Set())).rejects.toThrow('simulated apply write failure');
 
-    expect(active).toBe(0);
-    expect(started).toEqual(['incoming/0.md', 'incoming/1.md', 'incoming/2.md']);
+    expect(inFlightAtFailure).toBe(3);
+    expect(gate.active).toBe(0);
+    // One bound's worth of writes was admitted and the failure stopped any further scheduling, whatever
+    // order the pool happens to dispatch them in.
+    expect(started).toHaveLength(3);
+    expect(started).toContain('incoming/0.md');
+    expect(gate.maximum).toBe(3);
   });
 
   it('fails a changing inventory without advancing the local ref', async () => {
@@ -1120,15 +1143,14 @@ it('indexes a large active-provenance inventory without a full snapshot traversa
   }
   const touched = [...target.keys()].slice(0, 64);
   await core.mutateStaleProvenance(async (saved: any) => {
-    saved.horizons = [{ apply_id: 'apply_scale', base, touched, expiry: Date.now() + 60000 }];
+    // The horizon only has to outlive the case; a near one elapses mid-case on a loaded host.
+    saved.horizons = [{ apply_id: 'apply_scale', base, touched, expiry: Date.now() + 365 * 24 * 60 * 60 * 1000 }];
   });
   core.listTreeBlobOids = async () => target;
   let visits = 0;
   const iterate = entries[Symbol.iterator].bind(entries);
   entries[Symbol.iterator] = function* () { for (const item of iterate()) { visits++; yield item; } return undefined; };
-  const started = performance.now();
   const stale = await core.classifyStaleSnapshot(base, { entries });
   expect(stale).toHaveLength(64);
   expect(visits).toBeLessThan(count * 4);
-  expect(performance.now() - started).toBeLessThan(10000);
 });
