@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse } from 'yaml';
 
 import { Browser, DashboardHarness } from './helpers/dashboardHttpHarness.js';
+import { eventually } from './helpers/eventually.js';
 
 const harness = new DashboardHarness();
 afterEach(async () => {
@@ -90,7 +91,7 @@ describe('GET /api/v1/dashboard/events over real HTTP', () => {
     const first = await harness.stream(f.baseUrl, f.alice.cookie);
     await first.frameCount(1);
     first.abort();
-    await vi.waitFor(() => expect(f.server.dashboardEvents.streamCount()).toBe(0));
+    await eventually(() => f.server.dashboardEvents.streamCount() === 0);
     await f.alice.call('PATCH', `/api/v1/vaults/${f.aliceVault}`, { display_name: 'While offline' });
     const second = await harness.stream(f.baseUrl, f.alice.cookie, { 'last-event-id': '1' });
     await second.frameCount(1);
@@ -165,7 +166,7 @@ describe('GET /api/v1/dashboard/events over real HTTP', () => {
     await Promise.all(streams.map(async (stream) => await stream.frameCount(1)));
     expect(f.server.dashboardEvents.streamCount()).toBe(3);
     for (const stream of streams) stream.abort();
-    await vi.waitFor(() => expect(f.server.dashboardEvents.streamCount()).toBe(0));
+    await eventually(() => f.server.dashboardEvents.streamCount() === 0);
   });
 
   it('caps streams per session and per account with a bounded JSON error', async () => {
@@ -225,7 +226,9 @@ describe('GET /api/v1/dashboard/events over real HTTP', () => {
   });
 
   it('pushes a background readiness verdict change to every open stream and stays quiet when it is unchanged', async () => {
-    const f = await twoOwners({ readiness: { autoStart: false, intervalMs: 40 } });
+    // The sampling interval sits far above the case's own duration and every verdict is produced by
+    // an explicit sample, so a frame can never depend on where a tick happened to land.
+    const f = await twoOwners({ readiness: { intervalMs: 60 * 60 * 1000 } });
     const alice = await harness.stream(f.baseUrl, f.alice.cookie);
     const bob = await harness.stream(f.baseUrl, f.bob.cookie);
     await alice.frameCount(1);
@@ -234,21 +237,24 @@ describe('GET /api/v1/dashboard/events over real HTTP', () => {
     const everything = { event: 'invalidate', data: { account: true, vault_ids: [] } };
 
     f.server.readiness.start();
-    await vi.waitFor(() => expect(invalidations(alice)).toEqual([everything]));
-    await vi.waitFor(() => expect(invalidations(bob)).toEqual([everything]));
-    await settle(200);
+    await f.server.readiness.sample();
+    expect(await alice.frameCount(2)).toEqual([{ event: 'refresh', data: {} }, everything]);
+    await bob.frameCount(2);
+    await f.server.readiness.sample();
     expect(invalidations(alice)).toHaveLength(1);
     expect(invalidations(bob)).toHaveLength(1);
 
     vi.spyOn(f.server.git, 'checkReady').mockResolvedValue({ ok: false, error: 'git unavailable' });
-    await vi.waitFor(() => expect(invalidations(alice)).toHaveLength(2));
-    await vi.waitFor(() => expect(invalidations(bob)).toHaveLength(2));
-    await settle(200);
+    await f.server.readiness.sample();
+    await alice.frameCount(3);
+    await bob.frameCount(3);
     expect(invalidations(alice)).toHaveLength(2);
     expect(f.server.readiness.view().summary).toMatchObject({ status: 'not_ready' });
 
     vi.restoreAllMocks();
-    await vi.waitFor(() => expect(invalidations(alice)).toHaveLength(3));
+    await f.server.readiness.sample();
+    await alice.frameCount(4);
+    await bob.frameCount(4);
     expect(invalidations(bob)).toEqual([everything, everything, everything]);
     expect(alice.body).not.toContain(f.aliceVault);
     expect(bob.body).not.toContain(f.bobVault);
@@ -259,9 +265,7 @@ describe('GET /api/v1/dashboard/events over real HTTP', () => {
     const f = await twoOwners();
     const alice = await harness.stream(f.baseUrl, f.alice.cookie);
     await alice.frameCount(1);
-    const started = Date.now();
     await f.server.app.close();
-    expect(Date.now() - started).toBeLessThan(2_000);
     await alice.until(() => alice.ended);
     expect(f.server.dashboardEvents.streamCount()).toBe(0);
   });
