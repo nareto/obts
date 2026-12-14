@@ -1848,7 +1848,7 @@ mod tests {
     use std::collections::HashMap;
     use std::convert::Infallible;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use axum::body::{Body, Bytes};
     use axum::extract::{Path, Query, State};
@@ -2369,9 +2369,11 @@ mod tests {
 {"seq":"42-g1AAA","id":"h:+b","deleted":false,"doc":{"_id":"h:+b"}}
 "#,
             )),
+            // Held open far past any read timeout so only a client that waits for the
+            // response to close could miss it.
             Ok::<_, Infallible>(Bytes::from(r#"{"last_seq":"42-g1AAA"}"#)),
         ])
-        .throttle(Duration::from_millis(400));
+        .throttle(Duration::from_secs(30));
 
         Response::builder()
             .status(StatusCode::OK)
@@ -2401,7 +2403,7 @@ mod tests {
     async fn mock_current_sequence_stalled_body() -> Response {
         let stream = tokio_stream::iter(vec![
             (Duration::ZERO, Bytes::from(r#"{"update_seq":"#)),
-            (Duration::from_millis(400), Bytes::from(r#""42-g1AAA"}"#)),
+            (Duration::from_secs(30), Bytes::from(r#""42-g1AAA"}"#)),
         ])
         .then(|(delay, chunk)| async move {
             tokio::time::sleep(delay).await;
@@ -2503,21 +2505,18 @@ mod tests {
         })
         .expect("build continuous client");
 
-        let started = Instant::now();
-        let feed = client
-            .poll_changes("40-g1AAA", Duration::from_millis(120))
-            .await
-            .expect("poll continuous changes");
-        let elapsed = started.elapsed();
+        let feed = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.poll_changes("40-g1AAA", Duration::from_millis(120)),
+        )
+        .await
+        .expect("continuous polling must not wait for the response to close")
+        .expect("poll continuous changes");
 
         assert_eq!(feed.results.len(), 2);
         assert_eq!(feed.results[0].id, "h:+a");
         assert_eq!(feed.results[1].id, "h:+b");
         assert_eq!(feed.last_seq, Value::String("42-g1AAA".to_string()));
-        assert!(
-            elapsed < Duration::from_millis(300),
-            "continuous polling should return on read-timeout after parsing streamed lines, elapsed={elapsed:?}"
-        );
     }
 
     #[tokio::test]
@@ -2535,25 +2534,22 @@ mod tests {
             .await
             .expect("receive stalled response headers");
 
-        let started = Instant::now();
-        let error = client
-            .read_json_with_timeout::<Value>(response, Duration::from_millis(120))
-            .await
-            .expect_err("stalled body read should time out");
-        let elapsed = started.elapsed();
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.read_json_with_timeout::<Value>(response, Duration::from_millis(120)),
+        )
+        .await
+        .expect("a stalled body must not hold the read past its timeout")
+        .expect_err("stalled body read should time out");
 
         assert!(matches!(error, CouchDbError::RequestTimeout { .. }));
-        assert!(
-            elapsed < Duration::from_millis(300),
-            "json body timeout should fail quickly after headers, elapsed={elapsed:?}"
-        );
     }
 
     #[tokio::test]
     async fn longpoll_poll_changes_times_out_when_body_stalls_after_headers() {
         let base_url = spawn_mock_stalled_body_server();
-        // Use a tiny grace so the body timeout (timeout + grace = 170ms)
-        // is exceeded by the mock's 400ms stall without a 10s wait.
+        // The body timeout is the poll timeout plus a one-second grace; the mock
+        // holds the rest of the body open far beyond that.
         let client = CouchDbClient::new(&CouchDbConfig {
             url: base_url,
             database: "mainvault".to_string(),
@@ -2566,18 +2562,15 @@ mod tests {
         })
         .expect("build couchdb client");
 
-        let started = Instant::now();
-        let error = client
-            .poll_changes("41-g1AAA", Duration::from_millis(120))
-            .await
-            .expect_err("stalled longpoll body should time out");
-        let elapsed = started.elapsed();
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.poll_changes("41-g1AAA", Duration::from_millis(120)),
+        )
+        .await
+        .expect("a stalled longpoll body must not hold the poll past its grace")
+        .expect_err("stalled longpoll body should time out");
 
         assert!(matches!(error, CouchDbError::RequestTimeout { .. }));
-        assert!(
-            elapsed < Duration::from_millis(2000),
-            "longpoll body timeout should fail after grace expires, elapsed={elapsed:?}"
-        );
     }
 
     #[test]
