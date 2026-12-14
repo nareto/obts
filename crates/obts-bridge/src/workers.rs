@@ -2352,6 +2352,9 @@ mod tests {
     use tokio::sync::Mutex;
     use tokio::time::Instant;
 
+    /// Guard for a wait whose completion is the property; it never decides a verdict.
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
     use super::{
         LocalAiEmbeddingClient, aggregate_chunk_embeddings, detect_remote_stale_file_docs,
         embed_note_with_chunks, fallback_stale_file_recovery_targets, ingest_changes_cooperatively,
@@ -3024,13 +3027,13 @@ mod tests {
 
         let handle = spawn_fixture_embedding_worker(store.clone(), &config)
             .expect("localai embedding mode should start worker");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if store.pending_embedding_ids(10).await.is_empty() {
-                break;
+        tokio::time::timeout(HANG_GUARD, async {
+            while !store.pending_embedding_ids(10).await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        })
+        .await
+        .expect("embedding worker should clear the pending oversized note");
 
         handle.abort();
         let _ = handle.await;
@@ -3155,10 +3158,13 @@ mod tests {
             .expect("spawn sync worker")
             .expect("configured CouchDB starts worker");
 
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline && get_local_note(&store, valid_path).await.is_none() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        tokio::time::timeout(HANG_GUARD, async {
+            while get_local_note(&store, valid_path).await.is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the sync worker should index the later valid note");
         handle.abort();
         let _ = handle.await;
 
@@ -3223,7 +3229,7 @@ mod tests {
         let couch = couchdb_client(url);
 
         let batch = tokio::time::timeout(
-            Duration::from_secs(2),
+            HANG_GUARD,
             ingest_changes_cooperatively(
                 &store,
                 &couch,
