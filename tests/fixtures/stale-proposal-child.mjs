@@ -1,10 +1,23 @@
 import { ObtsPluginClient } from '../../dist/src/client/core.js';
 
 const [dir, url, seam] = process.argv.slice(2);
+// The parent kills this child only when it stops reporting progress, so the child carries no deadline
+// of its own: it reports every plugin operation label it passes and every seam it reaches, and a wall
+// clock in the parent measured the host instead of a stuck child.
+let progressSeq = 0;
+function progress(label) {
+  if (!process.connected) return;
+  progressSeq += 1;
+  process.send({ progress: `${label} (#${progressSeq})` });
+}
+progress(`starting at ${seam}`);
 const client = new ObtsPluginClient(dir, { serverUrl: url, deviceName: 'stale-client' });
 const core = client.client;
+client.setProgressListener((status, point) => progress(`${point}: ${status}`));
 await client.initialize();
+progress('initialized');
 const stop = async () => {
+  progress(`stopping at ${seam}`);
   setInterval(() => {}, 1000); // Keep the seam live until the parent sends SIGKILL.
   process.send({ seam });
   await new Promise(() => {});

@@ -5,9 +5,10 @@ import { ObtsPluginClient } from '../../src/client/core.js';
 import { API_VERSION } from '../../src/shared/types.js';
 
 const sha = (bytes: string) => createHash('sha256').update(bytes).digest('hex');
-export async function retainedCatchupHarness(root: string, prepare = false, withExtra = false) {
+export async function retainedCatchupHarness(root: string, prepare = false, withExtra = false, reportProgress: (label: string) => void = () => {}) {
   const wrapper = new ObtsPluginClient(root, { serverUrl: 'http://127.0.0.1:1', deviceName: 'synthetic' });
   const core = (wrapper as any).client;
+  wrapper.setProgressListener((status, point) => reportProgress(`${point}: ${status}`));
   if (prepare) {
     await wrapper.initialize();
     await writeFile(join(root, 'note.md'), 'base\n');
