@@ -40,7 +40,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  for (const h of harnesses.splice(0)) h.dispose();
+  for (const h of harnesses.splice(0)) await h.dispose();
   await server?.app.close();
   if (root) await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });

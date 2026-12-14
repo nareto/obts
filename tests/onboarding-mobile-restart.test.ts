@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createObtsServer, type ObtsServer } from '../src/server/app.js';
 import { ObtsPluginClient } from '../src/client/core.js';
-import { mobileHarness as createMobileHarness, click, waitUntil } from './helpers/mobileOnboardingHarness.js';
+import { mobileHarness as createMobileHarness, click, runQueuedAttempt, waitUntil, whenSyncLeaseFree } from './helpers/mobileOnboardingHarness.js';
 import { MobileRestartLifecycle } from './helpers/mobileRestartLifecycle.js';
 
 type Harness = Awaited<ReturnType<typeof createMobileHarness>>;
@@ -57,7 +57,7 @@ class MobileFixture {
       request: (_request, send) => this.lifecycle.run('harness request', send)
     });
     this.harnesses.push(h);
-    if (this.lifecycle.closing) { h.dispose(); this.lifecycle.assertOpen(); }
+    if (this.lifecycle.closing) { await h.dispose(); this.lifecycle.assertOpen(); }
     this.lifecycle.ownMethods(h.plugin, ['runExclusiveAction'], 'plugin');
     this.lifecycle.ownMethods(h.core.fsp, Object.keys(h.core.fsp).filter(name => typeof h.core.fsp[name] === 'function'), 'filesystem');
     const open = h.open.bind(h);
@@ -92,9 +92,9 @@ afterEach(async ({ task }) => {
   const fixture = active;
   if (task.result?.state === 'fail') console.error(`Mobile phase diagnostics: ${fixture.lifecycle.diagnostics()}`);
   await fixture.lifecycle.close({
-    stop: () => { for (const h of fixture.harnesses) h.dispose(); },
+    stop: () => { for (const h of fixture.harnesses) void h.dispose(); },
     finish: async () => {
-      for (const h of fixture.harnesses) h.dispose();
+      for (const h of fixture.harnesses) await h.dispose();
       await fixture.server?.app.close();
     },
     remove: async () => { if (fixture.root) await rm(fixture.root, { recursive: true, force: true }); }
@@ -117,8 +117,7 @@ async function settleAutomatically(device: Harness) {
     const state = await device.core.readState();
     return state.status_label === 'Synced' && (await device.core.readQueue()).pending_commit === null;
   });
-}
-async function verifyRecovery(phoneRoot: string) {
+}async function verifyRecovery(phoneRoot: string) {
   const recoveryRoot = join(phoneRoot, '.obts/recovery');
   const bundles = (await readdir(recoveryRoot)).filter(name => name.startsWith('rec_'));
   expect(bundles.length).toBeGreaterThan(0);
@@ -138,7 +137,7 @@ async function verifyRecovery(phoneRoot: string) {
 describe('packaged mobile onboarding recovery', () => {
   it('keeps a missing credential blocked in the cold modal without starting another enrollment', owned(async ({ url, prepared, mobileHarness }) => {
     const { h, phoneRoot } = await prepared();
-    h.dispose();
+    await h.dispose();
     const journal = await readFile(join(phoneRoot, '.obts/onboarding.json'), 'utf8');
     await h.core.fsp.rm(h.core.pendingConnectionPath);
     const restarted = await mobileHarness(phoneRoot, url);
@@ -157,7 +156,7 @@ describe('packaged mobile onboarding recovery', () => {
     if (status === 'consumed') await h.core.completeConnection(connection.connection_id, connection.connection_secret, { mode: 'use_server', expected_main: saved.journal.analysis.expectedMain });
     await h.core.writeOnboardingJournal({ ...saved.journal, stage: 'blocked', selected_mode: 'use_server' });
     await writeFile(join(phoneRoot, 'note.md'), 'later local edit\n');
-    h.dispose();
+    await h.dispose();
     const restarted = await mobileHarness(phoneRoot, url);
     const modal = await restarted.open();
     await click(modal, 'Resume setup');
@@ -212,7 +211,10 @@ describe('packaged mobile onboarding recovery', () => {
     expect(await readFile(join(phoneRoot, 'note.md'), 'utf8')).toBe('edit 3 during baseline xxx\n');
     expect((await h.core.readState()).status_label).toBe('Ahead');
     expect((await h.core.readQueue()).status).toBe('queued_local');
-    await h.plugin.runExclusiveAction(() => h.core.syncOnce());
+    // The queued edit reaches the server through the plugin's own attempt. An
+    // explicit `syncOnce()` here competes with that attempt for the one lease
+    // and is refused whenever the plugin got there first.
+    await settleAutomatically(h);
     expect(await readFile(join(phoneRoot, 'note.md'), 'utf8')).toBe('edit 3 during baseline xxx\n');
     expect((await h.core.readState()).status_label).toBe('Synced');
   }));
@@ -299,7 +301,7 @@ describe('packaged mobile onboarding recovery', () => {
     expect(modal.contentEl.allText).toContain('Replace this vault');
     await click(modal, 'Replace local contents');
     await waitUntil(() => modal.onboardingPaused);
-    h.dispose();
+    await h.dispose();
     const restarted = await mobileHarness(phoneRoot, url);
     const reopened = await restarted.open();
     expect(reopened.contentEl.buttons.some((button: any) => button.text === 'Resume setup')).toBe(true);
@@ -317,7 +319,7 @@ describe('packaged mobile onboarding recovery', () => {
     const saved = await h.core.readPendingOnboarding();
     if (status === 'consumed') await h.core.completeConnection(connection.connection_id, connection.connection_secret, { mode: 'use_server', expected_main: saved.journal.analysis.expectedMain });
     await h.core.writeOnboardingJournal({ ...saved.journal, analysis: null, selected_mode: 'use_server', stage: 'blocked', last_error_code: 'onboarding_failed' });
-    h.dispose();
+    await h.dispose();
     const restarted = await mobileHarness(phoneRoot, url);
     const modal = await restarted.open();
     await click(modal, 'Resume setup');
@@ -342,7 +344,7 @@ describe('packaged mobile onboarding recovery', () => {
     }
     if (fault === 'vault') await h.core.writeState({ ...await h.core.readState(), vault_id: 'other-vault', device_id: 'other-device' });
     await h.core.writeOnboardingJournal({ ...saved.journal, analysis: null, selected_mode: 'use_server', stage: 'blocked', ...(fault === 'missing-consent' ? { pending_summary: null } : {}) });
-    h.dispose();
+    await h.dispose();
     const restarted = await mobileHarness(phoneRoot, url);
     const modal = await restarted.open();
     await click(modal, 'Resume setup');
@@ -359,7 +361,7 @@ describe('packaged mobile onboarding recovery', () => {
     const saved = await h.core.readPendingOnboarding();
     await writeFile(join(phoneRoot, 'note.md'), 'later local edit\n');
     await h.core.writeOnboardingJournal({ ...saved.journal, analysis: null, selected_mode: 'use_server', stage: 'blocked', last_error_code: 'onboarding_failed' });
-    h.dispose();
+    await h.dispose();
     const restarted = await mobileHarness(phoneRoot, url);
     const modal = await restarted.open();
     await click(modal, 'Resume setup');
@@ -390,7 +392,7 @@ describe('packaged mobile onboarding recovery', () => {
     const checkpoint = JSON.parse(await readFile(join(phoneRoot, '.obts/pull-transfer.json'), 'utf8'));
     expect(checkpoint.complete).toBe(true);
     if (boundary === 'checkpoint') await writeFile(join(phoneRoot, '.obts/pull-transfer.json'), JSON.stringify({ ...checkpoint, padding: 'SYNTHETIC_PRIVATE_MARKER'.repeat(30000) }));
-    h.dispose();
+    await h.dispose();
     await writeFile(join(desktopRoot, 'note.md'), 'advanced server bytes\n');
     await desktop.syncOnce();
     const restarted = await mobileHarness(phoneRoot, url);
@@ -434,15 +436,40 @@ describe('packaged mobile onboarding recovery', () => {
     await waitUntil(() => !modal.onboardingRunning);
     expect(h.plugin.operationAvailability()).toBe('available');
     expect(modal.contentEl.allText).not.toContain('Sync is ready');
-    h.dispose();
+    await h.dispose();
     const restarted = await mobileHarness(phoneRoot, url);
     expect(await restarted.core.readPendingOnboarding()).toBeNull();
-    await restarted.plugin.runExclusiveAction(() => restarted.core.syncOnce());
-    // The restarted device also queues its own catch-up attempt right after
-    // initialization, so convergence is what must be observed, not one instant.
-    await waitUntil(async () => (await restarted.core.readState()).status_label === 'Synced');
+    // The restarted device queues its own catch-up attempt right after
+    // initialization. Convergence through that attempt is what must be observed:
+    // an explicit `syncOnce()` competes with it for the one lease and is refused
+    // whenever the plugin's attempt got there first.
+    await settleAutomatically(restarted);
     expect((await restarted.core.readState()).status_label).toBe('Synced');
     expect((await server.store.snapshot()).devices).toHaveLength(2);
+  }));
+
+  it('refuses an explicit action while the plugin holds the sync lease', owned(async ({ prepared }) => {
+    const { h } = await prepared();
+    // The device is narrow here on purpose: no pending setup, so the plugin's own
+    // attempt is the only caller that takes the lease.
+    h.core.readPendingOnboarding = async () => null;
+    await h.core.writeState({ ...await h.core.readState(), vault_id: 'vlt_lease_control', device_id: 'dev_lease_control', status_label: 'Synced' });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const syncOnce = h.core.syncOnce.bind(h.core);
+    h.core.syncOnce = async (...args: any[]) => { await gate; return syncOnce(...args); };
+    h.core.pollRemoteEventsAndApply = async () => { await gate; return { applied: false }; };
+    const attempt = h.plugin.runAutomaticSync({}, 'startup');
+    await waitUntil(() => h.plugin.isSyncInProgress());
+    // What a test driving the seam directly used to hit: the product answer to a
+    // caller that arrives mid-attempt, not a bug.
+    await expect(h.plugin.runExclusiveAction(async () => undefined)).rejects.toMatchObject({
+      code: 'sync_lease_blocked',
+      message: expect.stringContaining('Background sync · ')
+    });
+    release();
+    await attempt;
+    expect(h.plugin.isSyncInProgress()).toBe(false);
   }));
 
   it.each(['foreground-first', 'rejection-first'])('serializes manual and automatic retry: %s', owned(async ({ prepared }, order: string) => {
@@ -464,11 +491,17 @@ describe('packaged mobile onboarding recovery', () => {
     reject(new h.plugin.constructor.TransportError(0, 'network_error', 'Synthetic offline'));
     await waitUntil(() => modal.onboardingPaused);
     if (order === 'rejection-first') h.foreground();
+    // The wake attempt the resume queued must not hold the lease when the paused
+    // modal retries, or the retry is refused and the case reports a setup failure.
+    await whenSyncLeaseFree(h.plugin);
     await waitUntil(() => calls === 2);
-    await new Promise(resolve => setTimeout(resolve, 1400));
+    await waitUntil(() => modal.onboardingPaused);
+    // The wake burst spends one retry and the modal arms no other, so the retry
+    // cannot multiply; that is the serialization this case is about.
     expect(calls).toBe(2);
+    expect(modal.resumeRetryTimer).toBeNull();
     modal.close(); h.foreground();
-    await new Promise(resolve => setTimeout(resolve, 1300));
+    await runQueuedAttempt(h.plugin);
     expect(calls).toBe(2);
   }));
 
@@ -480,7 +513,7 @@ describe('packaged mobile onboarding recovery', () => {
     const connection = await h.plugin.runExclusiveAction(() => h.core.startOnboarding('New vault'));
     await post(`/api/v1/connections/${connection.connection_id}/approve`, { selection: 'new_vault', display_name: 'New recovery vault' });
     await h.plugin.runExclusiveAction(() => h.core.analyzeOnboarding(connection.connection_id, connection.connection_secret));
-    h.dispose();
+    await h.dispose();
     expect(await child(phoneRoot, boundary)).toMatchObject({ message: { boundary }, signal: 'SIGKILL' });
     expect(await child(phoneRoot, 'resume')).toMatchObject({ message: { complete: true }, code: 0 });
     const db = await server.store.snapshot();
@@ -500,7 +533,7 @@ describe('packaged mobile onboarding recovery', () => {
     }
     const { h, phoneRoot } = await prepared();
     const originalFileIdentity = (await stat(join(phoneRoot, 'note.md'))).ino;
-    h.dispose();
+    await h.dispose();
     const killed = await child(phoneRoot, boundary);
     expect(killed).toMatchObject({ message: { boundary }, signal: 'SIGKILL' });
     if (boundary === 'checkpoint') {

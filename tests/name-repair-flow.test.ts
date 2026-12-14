@@ -66,7 +66,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  for (const h of harnesses.splice(0)) h.dispose();
+  for (const h of harnesses.splice(0)) await h.dispose();
   await server?.app.close();
   if (root) await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
@@ -147,7 +147,7 @@ describe('OBTS-SYNC-NAME-001 / OBTS-DASH-NAME-001 name repair flow', () => {
 
     await desktop.syncOnce();
     expect(await listFiles(desktopRoot)).toEqual(['Inbox/What now.md', 'Plan.md', 'README.md', 'Readme (2).md']);
-  }, 60_000);
+  });
 
   it('keeps a paired Android device untouched until the server repair lands', async () => {
     const desktopRoot = join(root, 'desktop');
@@ -201,7 +201,7 @@ describe('OBTS-SYNC-NAME-001 / OBTS-DASH-NAME-001 name repair flow', () => {
     expect((await h.core.readState()).last_error_code).toBeNull();
     expect(await listFiles(phoneRoot)).toEqual(['Pipe - name.md', 'base.md']);
     expect(await readFile(join(phoneRoot, 'base.md'), 'utf8')).toBe('base [p](Pipe%20-%20name.md) [[Pipe | alias]]\n');
-  }, 60_000);
+  });
 
   it('reverts only renames that introduce an unportable leaf name', () => {
     const shared = require('../obsidian-plugin/src/main.cjs');

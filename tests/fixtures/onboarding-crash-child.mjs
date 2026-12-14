@@ -104,7 +104,9 @@ try {
 } finally {
   clearInterval(statusTimer);
   progress('disposing harness');
-  harness.dispose();
+  // The harness drains the device-status send the plugin started before it unloads, so the report
+  // above is about the setup, not about a request still holding the vault open.
+  await harness.dispose();
 }
 // This process owns no work after it reports. Exiting when its result is on the wire keeps its lifetime a
 // property of this fixture: a plugin request still in flight (a device status report, a keep-alive socket

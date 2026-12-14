@@ -9,7 +9,7 @@ import { MobileRestartLifecycle } from './helpers/mobileRestartLifecycle.js';
 
 const script = 'tests/fixtures/mobile-lifecycle-child.mjs';
 const scopes: MobileRestartLifecycle[] = [];
-const disposers: (() => void)[] = [];
+const disposers: Array<() => Promise<void> | void> = [];
 const roots: string[] = [];
 const expectedDetachedErrors = new Map<MobileRestartLifecycle, unknown[]>();
 async function expectPreservedFailure(result: Promise<unknown>, errors: unknown[]) {
@@ -49,7 +49,7 @@ async function launch(owner: MobileRestartLifecycle, mode: string, stallMs = 200
 }
 beforeEach(async () => { await mkdir('tmp', { recursive: true }); });
 afterEach(async () => {
-  for (const dispose of disposers.splice(0)) dispose();
+  for (const dispose of disposers.splice(0)) await dispose();
   for (const owner of scopes.splice(0)) {
     const expected = expectedDetachedErrors.get(owner);
     if (expected) await expectPreservedFailure(close(owner), expected);
@@ -160,7 +160,7 @@ describe('mobile restart test lifecycle', () => {
     expect(h.core.finishOnboarding).toHaveBeenCalledOnce();
     if (mode === 'handled') expect(modal.contentEl.allText).toContain('Setup failed.');
     const remove = vi.fn(async () => {});
-    const closing = owner.close({ stop: () => h.dispose(), finish: async () => {}, remove });
+    const closing = owner.close({ stop: () => void h.dispose(), finish: async () => {}, remove });
     if (mode === 'escaping') {
       await expectPreservedFailure(closing, [failure]);
       expect(h.core.readState).toHaveBeenCalled();
@@ -293,7 +293,7 @@ describe('mobile restart test lifecycle', () => {
     });
     await entered.promise;
     const remove = vi.fn(async () => { expect(await readFile(join(root, 'finished.md'), 'utf8')).toBe('owned harness'); });
-    const closing = owner.close({ stop: () => h.dispose(), finish: async () => {}, remove });
+    const closing = owner.close({ stop: () => void h.dispose(), finish: async () => {}, remove });
     expect(h.plugin.operationAvailability()).toBe('busy');
     expect(remove).not.toHaveBeenCalled();
     release.release();

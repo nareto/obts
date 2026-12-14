@@ -93,7 +93,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  for (const h of harnesses.splice(0)) h.dispose();
+  for (const h of harnesses.splice(0)) await h.dispose();
   await server?.app.close();
   if (root) await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
@@ -108,14 +108,14 @@ describe('Android request framing', () => {
       delete request.body;
     });
     await uploadNote(h, phoneRoot);
-  }, 60_000);
+  });
 
   it('labels every POST so the Android stack never picks a content type', async () => {
     const { h, phoneRoot, implicitPosts } = await pairedAndroidPhone();
     await uploadNote(h, phoneRoot);
     await runOnceLeaseIsFree(h, () => h.core.unpairCurrentDevice());
     expect(implicitPosts).toEqual([]);
-  }, 60_000);
+  });
 
   it('answers request body framing errors with their client status', async () => {
     const finalize = `/api/v1/vaults/${vaultId}/sync/push-transfers/trn_unknown/finalize`;

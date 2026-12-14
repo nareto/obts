@@ -124,6 +124,7 @@ export async function mobileHarness(root: string, serverUrl: string, options: { 
   return {
     plugin, core: plugin.client, adapter, requests, notices, modals, context,
     async open() {
+      await whenSyncLeaseFree(plugin);
       await commands.get('obts-setup-sync')!();
       const modal = modals.at(-1);
       await waitUntil(() => modal.contentEl.buttons.length > 0);
@@ -131,8 +132,18 @@ export async function mobileHarness(root: string, serverUrl: string, options: { 
     },
     foreground() { doc.hidden = false; for (const listener of listeners.get('visibilitychange') || []) listener(); },
     hide() { doc.hidden = true; for (const listener of listeners.get('visibilitychange') || []) listener(); },
-    dispose() { for (const modal of modals) modal.close(); plugin.onunload(); for (const timer of timers) { clearTimeout(timer); clearInterval(timer); } timers.clear(); }
+    dispose
   };
+  // The plugin's unload closes its device-status reporter without waiting for the send it already
+  // started, so a fixture that removes its root right afterwards deletes a vault the request is still
+  // reading. Drain what the client still owes while the reporter is open, then unload.
+  async function dispose() {
+    for (const modal of modals) modal.close();
+    await plugin.client.flushDeviceStatusReports?.().catch(() => undefined);
+    plugin.onunload();
+    for (const timer of timers) { clearTimeout(timer); clearInterval(timer); }
+    timers.clear();
+  }
 }
 
 export type MobileHarness = Awaited<ReturnType<typeof mobileHarness>>;
@@ -140,32 +151,58 @@ export type MobileHarness = Awaited<ReturnType<typeof mobileHarness>>;
 export async function waitUntil(predicate: () => boolean | Promise<boolean>): Promise<void> {
   await eventually(predicate);
 }
+
+/**
+ * Waits until the plugin's single sync lease is free and no attempt of its own is pending.
+ *
+ * The plugin runs one attempt at a time behind one lease, and it schedules attempts of its own: the
+ * startup catch-up after initialization, a watcher debounce, the wake after a resume and the settle wake
+ * that follows every attempt. One attempt at a time is the product rule, and an exclusive action that
+ * arrives while one holds the lease is refused with `sync_lease_blocked` — the right answer to a user who
+ * asked mid-attempt, and a race for a test that drove the same button a millisecond earlier. Waiting for
+ * the attempt the plugin is already running and dropping the timer it has armed keeps what a case asserts
+ * about its own action without depending on which attempt got there first.
+ */
+export async function whenSyncLeaseFree(plugin: any): Promise<void> {
+  for (;;) {
+    if (plugin.isSyncInProgress()) {
+      await waitUntil(() => !plugin.isSyncInProgress());
+      continue;
+    }
+    if (plugin.queuedSyncTimer === null) return;
+    clearTimeout(plugin.queuedSyncTimer);
+    plugin.queuedSyncTimer = null;
+  }
+}
+
+/** Runs the attempt the plugin has queued — the one its own debounce would dispatch — and waits for it. */
+export async function runQueuedAttempt(plugin: any): Promise<void> {
+  await whenSyncLeaseFree(plugin);
+  await plugin.runQueuedSync();
+}
+
 export async function click(modal: any, text: string) {
   const button = modal.contentEl.buttons.find((candidate: any) => candidate.text === text);
   if (!button || button.disabled) throw new Error(`UI action unavailable: ${text}`);
+  if (modal.plugin) await whenSyncLeaseFree(modal.plugin);
   await button.click();
 }
 
 /**
- * Runs one exclusive action and, if the plugin's own attempt holds the sync lease right
- * now, runs it again once that attempt ends.
+ * Runs one exclusive action once the plugin's lease is free, retrying the refusal itself.
  *
- * The plugin runs one attempt at a time behind a single lease, and it schedules attempts
- * of its own: the interval check, a watcher wake, and the settle wake that follows every
- * attempt and the owed inventory after an applied poll. Nothing orders those against a
- * test's action, so a test that drives the plugin's own seam can be refused with
- * `sync_lease_blocked` — the correct product answer to a user who asked mid-attempt, and
- * a race for a test that asked a millisecond earlier. Waiting for the lease keeps what
- * the case asserts about the action without depending on which attempt got there first.
+ * A test that drives the plugin's own seam can still lose the lease to an attempt the plugin started
+ * between the check and the action. Only `sync_lease_blocked` is retried — the correct answer to a caller
+ * that arrived mid-attempt — and it is retried until it is accepted, so the verdict does not depend on how
+ * long the lease took to free. Every other outcome is returned unchanged.
  */
-export async function runOnceLeaseIsFree(h: MobileHarness, action: () => Promise<unknown>, deadlineMs = 30_000): Promise<unknown> {
-  const deadline = Date.now() + deadlineMs;
+export async function runOnceLeaseIsFree(h: MobileHarness, action: () => Promise<unknown>): Promise<unknown> {
   for (;;) {
+    await whenSyncLeaseFree(h.plugin);
     try {
       return await h.plugin.runExclusiveAction(action);
     } catch (error) {
-      if ((error as { code?: string }).code !== 'sync_lease_blocked' || Date.now() > deadline) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      if ((error as { code?: string }).code !== 'sync_lease_blocked') throw error;
     }
   }
 }
