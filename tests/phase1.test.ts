@@ -2515,7 +2515,8 @@ describe('Phase 1 sync without conflict resolution', () => {
 
     const plugin2 = await pairPlugin(admin, device2Dir, 'phone');
     expect((await plugin2.syncOnce()).status).toBe('Synced');
-    await sleep(5);
+    // The dashboard reads what the phone reported, so the report has to be on the server.
+    await plugin2.client.flushDeviceStatusReports();
 
     await writeFile(join(device1Dir, 'shared.md'), 'server advanced\n');
     expect((await plugin1.syncOnce()).status).toBe('Synced');
@@ -2641,7 +2642,8 @@ describe('Phase 1 sync without conflict resolution', () => {
     const device2State = await plugin2.readState();
     const device2Token = await readDeviceToken(device2Dir);
 
-    await sleep(5);
+    // The dashboard reads what the phone reported, so the report has to be on the server.
+    await plugin2.client.flushDeviceStatusReports();
     await writeFile(join(device1Dir, 'desktop.md'), 'server-side change\n');
     expect((await plugin1.syncOnce()).status).toBe('Synced');
 
