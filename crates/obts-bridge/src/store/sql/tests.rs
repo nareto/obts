@@ -1968,7 +1968,7 @@ async fn postgres_deterministic_projection_failure_quarantines_only_that_file() 
         "# Healthy\n\nsynthetic healthy body\n",
     )
     .unwrap();
-    sqlx::raw_sql("CREATE FUNCTION fail_poison() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.id='Poison.md' THEN RAISE EXCEPTION 'synthetic deterministic failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER fail_poison BEFORE INSERT OR UPDATE ON notes FOR EACH ROW EXECUTE FUNCTION fail_poison();")
+    sqlx::raw_sql("CREATE FUNCTION fail_poison() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.id='Poison.md' THEN RAISE EXCEPTION USING ERRCODE='22000', MESSAGE='synthetic deterministic failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER fail_poison BEFORE INSERT OR UPDATE ON notes FOR EACH ROW EXECUTE FUNCTION fail_poison();")
         .execute(&f.service.store.db().pool)
         .await
         .unwrap();
@@ -2057,6 +2057,59 @@ async fn postgres_deterministic_projection_failure_quarantines_only_that_file() 
     assert!(
         revisions
             .get("Poison.md")
+            .is_some_and(|revision| !revision.is_empty())
+    );
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_statement_timeout_retries_the_projection_instead_of_quarantining() {
+    let f = Fixture::new().await;
+    let source = f.service.filesystem.as_ref().unwrap();
+    std::fs::write(
+        f.root.path().join("Slow.md"),
+        "# Slow\n\nsynthetic slow body\n",
+    )
+    .unwrap();
+    // SQLSTATE 57014 is what a statement timeout raises: transient, so the file
+    // keeps its retry and is never quarantined.
+    sqlx::raw_sql("CREATE FUNCTION fail_slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.id='Slow.md' THEN RAISE EXCEPTION USING ERRCODE='57014', MESSAGE='synthetic statement timeout'; END IF; RETURN NEW; END $$; CREATE TRIGGER fail_slow BEFORE INSERT OR UPDATE ON notes FOR EACH ROW EXECUTE FUNCTION fail_slow();")
+        .execute(&f.service.store.db().pool)
+        .await
+        .unwrap();
+
+    assert!(
+        synchronize_snapshot(&f.service.store, source)
+            .await
+            .is_err()
+    );
+    assert!(!source.is_index_current());
+    assert!(
+        f.service
+            .status()
+            .await
+            .filesystem_projection
+            .quarantined
+            .is_empty()
+    );
+
+    // Once the database recovers, the same revision projects without any change.
+    sqlx::query("DROP TRIGGER fail_slow ON notes")
+        .execute(&f.service.store.db().pool)
+        .await
+        .unwrap();
+    synchronize_snapshot(&f.service.store, source)
+        .await
+        .unwrap();
+    assert!(source.is_index_current());
+    assert!(
+        f.service
+            .store
+            .sql_revisions()
+            .await
+            .unwrap()
+            .get("Slow.md")
             .is_some_and(|revision| !revision.is_empty())
     );
     f.cleanup().await;

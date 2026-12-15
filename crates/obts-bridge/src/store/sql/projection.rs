@@ -35,15 +35,24 @@ impl ProjectionWriteError {
             #[cfg(test)]
             Self::Injected(kind) => WriteError::Persistence { kind },
             Self::Sqlx(error) => {
-                let kind = crate::persistence::sqlx_failure_kind(&error);
-                // Availability, capacity and transaction-conflict failures can
-                // succeed on a retry; any other rejection belongs to this file.
-                if matches!(kind, PersistenceFailureKind::Unknown) {
+                // Only a rejection of this file's own data is deterministic: a
+                // data exception (SQLSTATE class 22) or an integrity violation
+                // (class 23) fails the same way on every retry. Anything else,
+                // a statement or lock timeout included, may succeed later and
+                // keeps the retry, so a slow database never quarantines a file.
+                let deterministic = matches!(
+                    &error,
+                    sqlx::Error::Database(database)
+                        if database.code().is_some_and(|code| code.starts_with("22") || code.starts_with("23"))
+                );
+                if deterministic {
                     WriteError::ProjectionRejected {
                         code: "projection_rejected",
                     }
                 } else {
-                    WriteError::Persistence { kind }
+                    WriteError::Persistence {
+                        kind: crate::persistence::sqlx_failure_kind(&error),
+                    }
                 }
             }
         }
