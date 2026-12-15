@@ -61,7 +61,7 @@ function coreOf(plugin: ObtsPluginClient): Core {
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'obts-ref-only-'));
   roots.push(root);
-  const server = await createObtsServer({ dataDir: join(root, 'data'), sessionSecret: 'ref-only-apply-secret-with-entropy' });
+  const server = await createObtsServer({ dataDir: join(root, 'data'), sessionSecret: 'ref-only-apply-secret-with-entropy' }, { readiness: { autoStart: false } });
   servers.push(server);
   const baseUrl = await server.app.listen({ port: 0, host: '127.0.0.1' });
   const admin = new Session(baseUrl);

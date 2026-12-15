@@ -33,7 +33,7 @@ async function request(method: string, path: string, body?: unknown, authenticat
 beforeEach(async () => {
   await mkdir('tmp/setup-scan', { recursive: true });
   root = await mkdtemp(join(process.cwd(), 'tmp/setup-scan/run-'));
-  server = await createObtsServer({ dataDir: join(root, 'server'), publicBaseUrl: 'http://127.0.0.1:0', sessionSecret: 'synthetic-session-secret-for-setup-scan' });
+  server = await createObtsServer({ dataDir: join(root, 'server'), publicBaseUrl: 'http://127.0.0.1:0', sessionSecret: 'synthetic-session-secret-for-setup-scan' }, { readiness: { autoStart: false } });
   url = await server.app.listen({ port: 0, host: '127.0.0.1' });
   await request('POST', '/api/v1/setup', { username: 'owner', password: 'synthetic-test-password-1234', display_name: 'Owner' }, false);
   vaultId = (await request('POST', '/api/v1/vaults', { display_name: 'Setup scan vault' })).vault_id;

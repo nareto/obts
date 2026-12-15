@@ -62,7 +62,7 @@ async function settle(plugin: ObtsPluginClient, maxCycles = 6): Promise<string[]
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'obts-ack-lost-update-'));
   roots.push(root);
-  const server = await createObtsServer({ dataDir: join(root, 'data'), sessionSecret: 'ack-lost-update-secret-with-entropy' });
+  const server = await createObtsServer({ dataDir: join(root, 'data'), sessionSecret: 'ack-lost-update-secret-with-entropy' }, { readiness: { autoStart: false } });
   servers.push(server);
   const baseUrl = await server.app.listen({ port: 0, host: '127.0.0.1' });
   const admin = new Session(baseUrl);

@@ -36,7 +36,7 @@ afterEach(async () => {
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'obts-client-stale-'));
   roots.push(root);
-  const server = await createObtsServer({ dataDir: join(root, 'server'), sessionSecret: 'client-stale-fixture-secret' });
+  const server = await createObtsServer({ dataDir: join(root, 'server'), sessionSecret: 'client-stale-fixture-secret' }, { readiness: { autoStart: false } });
   servers.push(server);
   const url = await server.app.listen({ port: 0, host: '127.0.0.1' });
   const setup = await server.app.inject({ method: 'POST', url: '/api/v1/setup', payload: { username: 'owner', password: 'client-stale-test-password' } });

@@ -19,7 +19,7 @@ afterEach(async () => {
 async function fixture(withDirectory = false) {
   const root = await mkdtemp(join(tmpdir(), 'obts-upload-recovery-'));
   roots.push(root);
-  const server = await createObtsServer({ dataDir: join(root, 'server'), sessionSecret: 'upload-fixture-secret' });
+  const server = await createObtsServer({ dataDir: join(root, 'server'), sessionSecret: 'upload-fixture-secret' }, { readiness: { autoStart: false } });
   servers.push(server);
   const url = await server.app.listen({ port: 0, host: '127.0.0.1' });
   const setup = await server.app.inject({ method: 'POST', url: '/api/v1/setup', payload: { username: 'owner', password: 'upload-fixture-password' } });

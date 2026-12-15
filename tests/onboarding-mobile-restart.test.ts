@@ -71,7 +71,7 @@ class MobileFixture {
   setup = async () => {
     await mkdir('tmp/mobile-restart', { recursive: true });
     this.root = await mkdtemp(join(process.cwd(), 'tmp/mobile-restart/run-'));
-    this.server = await createObtsServer({ dataDir: join(this.root, 'server'), publicBaseUrl: 'http://127.0.0.1:0', sessionSecret: 'synthetic-session-secret-for-restart-tests' });
+    this.server = await createObtsServer({ dataDir: join(this.root, 'server'), publicBaseUrl: 'http://127.0.0.1:0', sessionSecret: 'synthetic-session-secret-for-restart-tests' }, { readiness: { autoStart: false } });
     this.url = await this.server.app.listen({ port: 0, host: '127.0.0.1' });
     await this.post('/api/v1/setup', { username: 'owner', password: 'synthetic-test-password-1234', display_name: 'Owner' }, false);
     this.vaultId = (await this.post('/api/v1/vaults', { display_name: 'Recovery vault' })).vault_id;

@@ -61,7 +61,7 @@ async function seedUnportableVault() {
 beforeEach(async () => {
   await mkdir('tmp/name-repair-server', { recursive: true });
   root = await mkdtemp(join(process.cwd(), 'tmp/name-repair-server/run-'));
-  server = await createObtsServer({ dataDir: join(root, 'server'), publicBaseUrl: 'http://127.0.0.1:0', sessionSecret: SECRET });
+  server = await createObtsServer({ dataDir: join(root, 'server'), publicBaseUrl: 'http://127.0.0.1:0', sessionSecret: SECRET }, { readiness: { autoStart: false } });
   await listen(server);
   await request('POST', '/api/v1/setup', { username: 'owner', password: 'synthetic-test-password-1234', display_name: 'Owner' }, { authenticated: false });
   vaultId = (await post('/api/v1/vaults', { display_name: 'Portable vault' })).vault_id;
@@ -139,7 +139,7 @@ describe('OBTS-DASH-NAME-001 name repair API', () => {
     await server.app.close();
     servers.splice(servers.indexOf(server), 1);
 
-    server = await createObtsServer({ dataDir: join(root, 'server'), sessionSecret: SECRET });
+    server = await createObtsServer({ dataDir: join(root, 'server'), sessionSecret: SECRET }, { readiness: { autoStart: false } });
     await listen(server);
     const db = await server.store.snapshot();
     expect(db.vaults.find((vault) => vault.vault_id === vaultId)).toMatchObject({ current_main: target, status: 'active' });
@@ -177,7 +177,7 @@ describe('OBTS-DASH-NAME-001 name repair API', () => {
     await server.app.close();
     servers.splice(servers.indexOf(server), 1);
 
-    server = await createObtsServer({ dataDir: join(root, 'server'), sessionSecret: SECRET });
+    server = await createObtsServer({ dataDir: join(root, 'server'), sessionSecret: SECRET }, { readiness: { autoStart: false } });
     await listen(server);
     const db = await server.store.snapshot();
     expect(db.vaults.find((vault) => vault.vault_id === vaultId)?.status).toBe('blocked_integrity');

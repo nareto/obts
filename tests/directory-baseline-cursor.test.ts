@@ -86,7 +86,7 @@ async function createFixture(): Promise<Fixture> {
   const server = await createObtsServer({
     dataDir: join(root, 'data'),
     sessionSecret: 'directory-baseline-test-secret-with-entropy'
-  });
+  }, { readiness: { autoStart: false } });
   servers.push(server);
   const baseUrl = await server.app.listen({ port: 0, host: '127.0.0.1' });
   const admin = new BrowserSession(baseUrl);

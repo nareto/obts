@@ -23,7 +23,7 @@ describe('owner-managed vault sync settings', () => {
   async function setup() {
     root = await mkdtemp(join(tmpdir(), 'obts-vault-settings-'));
     dataDir = join(root, 'data');
-    server = await createObtsServer({ dataDir, sessionSecret: 'settings-test-secret-with-sufficient-entropy' });
+    server = await createObtsServer({ dataDir, sessionSecret: 'settings-test-secret-with-sufficient-entropy' }, { readiness: { autoStart: false } });
     const setupResponse = await server.app.inject({
       method: 'POST', url: '/api/v1/setup', payload: { username: 'owner', password: 'correct horse battery staple' }
     });
@@ -185,7 +185,7 @@ describe('owner-managed vault sync settings', () => {
     const refAfterInterruption = await server!.git.getRef(vaultId, 'refs/heads/main');
     expect(refAfterInterruption).not.toBe(before.current_main);
     await server!.app.close();
-    server = await createObtsServer({ dataDir, sessionSecret: 'settings-test-secret-with-sufficient-entropy' });
+    server = await createObtsServer({ dataDir, sessionSecret: 'settings-test-secret-with-sufficient-entropy' }, { readiness: { autoStart: false } });
     const recovered = await settings();
     expect(recovered.current_main).toBe(refAfterInterruption);
     expect(recovered).toMatchObject({ root_ignore: 'private/\n', metadata_conflict_rules: rules });

@@ -137,7 +137,7 @@ export async function createSyncCostFixture(fileCount: number): Promise<SyncCost
     dataDir: join(root, 'server-data'),
     publicBaseUrl: 'http://127.0.0.1:0',
     sessionSecret: 'sync-cost-session-secret-with-enough-entropy'
-  });
+  }, { readiness: { autoStart: false } });
   const baseUrl = await server.app.listen({ port: 0, host: '127.0.0.1' });
   const admin = new Session(baseUrl);
   await admin.post('/api/v1/setup', { username: 'admin', password: 'admin-password-1234' }, false);

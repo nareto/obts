@@ -45,7 +45,7 @@ async function setup(root: string) {
     dataDir: join(root, 'server-data'),
     publicBaseUrl: 'http://127.0.0.1:0',
     sessionSecret: 'test-session-secret-with-enough-entropy'
-  });
+  }, { readiness: { autoStart: false } });
   servers.push(server);
   const baseUrl = await server.app.listen({ port: 0, host: '127.0.0.1' });
   const admin = new AdminSession(baseUrl);
