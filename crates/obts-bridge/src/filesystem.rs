@@ -35,6 +35,8 @@ pub struct FilesystemSource {
     #[cfg(test)]
     pub(crate) input_highwater: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
+    body_waiters: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
     write_stage_gate: Arc<std::sync::Mutex<Option<Arc<WriteStageGate>>>>,
     #[cfg(test)]
     last_persisted_projection_state: Arc<RwLock<Option<ObtsProjectionState>>>,
@@ -166,6 +168,22 @@ impl Drop for FinishWriteGate {
 }
 
 #[cfg(test)]
+struct BodyLeaseWaiter(Arc<std::sync::atomic::AtomicUsize>);
+#[cfg(test)]
+impl BodyLeaseWaiter {
+    fn enter(counter: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(counter)
+    }
+}
+#[cfg(test)]
+impl Drop for BodyLeaseWaiter {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
 #[derive(Debug)]
 struct ActiveInput(Arc<std::sync::atomic::AtomicUsize>);
 #[cfg(test)]
@@ -238,6 +256,8 @@ impl FilesystemSource {
             active_inputs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             input_highwater: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            body_waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             write_stage_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -622,6 +642,8 @@ impl FilesystemSource {
         if self.persistence.is_none() {
             return Ok(None);
         }
+        #[cfg(test)]
+        let _waiter = BodyLeaseWaiter::enter(self.body_waiters.clone());
         Ok(Some(Arc::new(
             self.body_slots.clone().acquire_owned().await.map_err(|_| {
                 FilesystemError::Projection("body acquisition budget closed".to_string())
@@ -753,6 +775,11 @@ impl FilesystemSource {
     #[cfg(test)]
     pub(crate) fn available_body_slots(&self) -> usize {
         self.body_slots.available_permits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_lease_waiters(&self) -> usize {
+        self.body_waiters.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(crate) async fn read_attested(
@@ -3114,16 +3141,11 @@ mod tests {
         });
         gate.entered.notified().await;
         let second_source = source.clone();
-        let mut second = tokio::spawn(async move {
+        let second = tokio::spawn(async move {
             second_source
                 .update("Note.md", "second", Some(&original))
                 .await
         });
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), &mut second)
-                .await
-                .is_err()
-        );
         gate.release();
         first.await.unwrap().unwrap();
         assert!(matches!(

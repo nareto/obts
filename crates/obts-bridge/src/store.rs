@@ -2,6 +2,8 @@ mod sql;
 pub(crate) use sql::embedding::EmbeddingNoteToken;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration as StdDuration;
 
@@ -863,6 +865,8 @@ pub struct VaultStore {
     projection_health: Arc<RwLock<ProjectionHealthState>>,
     #[cfg(test)]
     forced_projection_failure: Arc<RwLock<Option<PersistenceFailureKind>>>,
+    #[cfg(test)]
+    projection_drain_waiters: Arc<AtomicUsize>,
     persistence: Option<Arc<PostgresPersistence>>,
     source: Option<Arc<crate::filesystem::FilesystemSource>>,
     projection_batch_rows: usize,
@@ -978,6 +982,8 @@ impl VaultStore {
             projection_health: Arc::new(RwLock::new(ProjectionHealthState::default())),
             #[cfg(test)]
             forced_projection_failure: Arc::new(RwLock::new(None)),
+            #[cfg(test)]
+            projection_drain_waiters: Arc::new(AtomicUsize::new(0)),
             persistence,
             source: None,
             projection_batch_rows: 128,
@@ -3774,7 +3780,30 @@ impl VaultStore {
 
     pub(crate) async fn drain_projection_writes(&self) {
         // Lock order is filesystem coordination, then write coordination; detached work never needs the former.
+        #[cfg(test)]
+        struct DrainWaiter(Arc<AtomicUsize>);
+        #[cfg(test)]
+        impl DrainWaiter {
+            fn enter(counter: Arc<AtomicUsize>) -> Self {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Self(counter)
+            }
+        }
+        #[cfg(test)]
+        impl Drop for DrainWaiter {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        #[cfg(test)]
+        let _waiter = DrainWaiter::enter(self.projection_drain_waiters.clone());
         let _coordination = self.read_refresh_lock.lock().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn projection_drain_waiters(&self) -> usize {
+        self.projection_drain_waiters
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub async fn delete_filesystem_file(&self, file_id: &NoteId) -> Result<(), WriteError> {

@@ -293,7 +293,7 @@ async fn postgres_worker_real_shared_headless_single_slot_and_cancel_drain() {
                         .await
                         .unwrap()
                 });
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                wait_for_headless_waiter(&headless).await;
                 assert_eq!(
                     f.service
                         .filesystem
@@ -312,9 +312,9 @@ async fn postgres_worker_real_shared_headless_single_slot_and_cancel_drain() {
                         .await
                         .unwrap()
                 });
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                wait_for_body_lease_waiter(f.service.filesystem.as_ref().unwrap()).await;
                 let independent_guard =
-                    timeout(Duration::from_millis(50), headless.lock_filesystem())
+                    timeout(Duration::from_secs(30), headless.lock_filesystem())
                         .await
                         .expect("foreground read must not wait for the headless mutex")
                         .unwrap();
@@ -1025,7 +1025,7 @@ async fn postgres_review_context_provider_pool_body_order() {
                     .await
                     .unwrap()
             });
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_for_body_lease_waiter(f.service.filesystem.as_ref().unwrap()).await;
             assert!(!context.is_finished());
             release(&p);
             let result = timeout(Duration::from_secs(3), &mut worker).await;

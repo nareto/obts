@@ -93,6 +93,24 @@ pub struct HeadlessClient {
     healthy: Arc<AtomicBool>,
     config: Arc<ClientConfig>,
     runtime: Arc<RwLock<HeadlessRuntimeState>>,
+    #[cfg(test)]
+    lock_waiters: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+struct LockWaiter(Arc<std::sync::atomic::AtomicUsize>);
+#[cfg(test)]
+impl LockWaiter {
+    fn enter(counter: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+#[cfg(test)]
+impl Drop for LockWaiter {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -525,6 +543,8 @@ impl HeadlessClient {
             healthy: Arc::new(AtomicBool::new(true)),
             config: Arc::new(config.clone()),
             runtime: Arc::new(RwLock::new(HeadlessRuntimeState::default())),
+            #[cfg(test)]
+            lock_waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
@@ -633,6 +653,11 @@ impl HeadlessClient {
         self.inner.try_lock().is_err()
     }
 
+    #[cfg(test)]
+    pub(crate) fn filesystem_waiters(&self) -> usize {
+        self.lock_waiters.load(Ordering::SeqCst)
+    }
+
     pub async fn lock_foreground_write(
         &self,
     ) -> Result<HeadlessFilesystemGuard<'_>, HeadlessError> {
@@ -675,6 +700,8 @@ impl HeadlessClient {
         if tokio::time::Instant::now() >= deadline {
             return Err(HeadlessError::Busy);
         }
+        #[cfg(test)]
+        let _waiter = LockWaiter::enter(self.lock_waiters.clone());
         let mut process = tokio::time::timeout_at(deadline, self.inner.lock())
             .await
             .map_err(|_| HeadlessError::Busy)?;

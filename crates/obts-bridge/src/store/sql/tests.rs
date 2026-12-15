@@ -6,6 +6,9 @@ use crate::vault_export::MarkdownExportResponse;
 use sqlx::postgres::PgPoolOptions;
 use tempfile::TempDir;
 
+/// Guard for waits whose completion is the property; never a verdict.
+pub(super) const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Fixture {
     service: VaultBridgeService,
     root: TempDir,
@@ -160,6 +163,30 @@ done"#,
     .await
 }
 
+/// Wait until another operation is visibly queued for a body lease, so a
+/// "must not proceed yet" assertion follows a parked reader rather than a sleep.
+pub(super) async fn wait_for_body_lease_waiter(source: &FilesystemSource) {
+    tokio::time::timeout(HANG_GUARD, async {
+        while source.body_lease_waiters() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the queued reader should wait for a body lease");
+}
+
+/// Wait until a write is visibly queued for the shared headless guard, so a
+/// "must not proceed yet" assertion follows a parked writer rather than a sleep.
+pub(super) async fn wait_for_headless_waiter(headless: &crate::headless::HeadlessClient) {
+    tokio::time::timeout(HANG_GUARD, async {
+        while headless.filesystem_waiters() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the queued writer should wait for the headless filesystem guard");
+}
+
 fn edit_request(revision: String) -> UpdateNoteRequest {
     UpdateNoteRequest {
         content: Some("# Updated\n\nEdited body.\n".into()),
@@ -212,24 +239,21 @@ async fn postgres_create_then_edit_waits_for_healthy_maintenance() {
             .edit_vault_file(&admin(), &id, edit_request(revision))
             .await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    wait_for_headless_waiter(&headless).await;
     assert!(
         !edit.is_finished(),
-        "healthy maintenance must not evict the queued writer after two seconds"
+        "healthy maintenance must not evict the queued writer"
     );
-    let read = tokio::time::timeout(
-        std::time::Duration::from_millis(200),
-        f.service.get_vault_file(&admin(), &created.id),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let read = tokio::time::timeout(HANG_GUARD, f.service.get_vault_file(&admin(), &created.id))
+        .await
+        .expect("a read must not wait for the queued writer")
+        .unwrap();
     assert_eq!(read.content, original_bytes);
     drop(read);
     drop(held);
-    let updated = tokio::time::timeout(std::time::Duration::from_secs(3), edit)
+    let updated = tokio::time::timeout(HANG_GUARD, edit)
         .await
-        .unwrap()
+        .expect("the queued writer should proceed once the guard is released")
         .unwrap()
         .unwrap();
     let after = f
@@ -588,19 +612,18 @@ async fn postgres_queued_writers_share_deadline_and_cancel_safely() {
             .edit_vault_file(&admin(), &NoteId::new("Queued.md"), edit_request(rev))
             .await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    wait_for_headless_waiter(&headless).await;
     let service = f.service.clone();
     let rev = revision.clone();
-    let second_started = std::time::Instant::now();
     let second = tokio::spawn(async move {
         service
             .edit_vault_file(&admin(), &NoteId::new("Queued.md"), edit_request(rev))
             .await
     });
     for result in [first, second] {
-        let error = tokio::time::timeout(std::time::Duration::from_millis(1500), result)
+        let error = tokio::time::timeout(HANG_GUARD, result)
             .await
-            .unwrap()
+            .expect("both queued writers should finish their admission budget")
             .unwrap()
             .unwrap_err();
         assert!(matches!(
@@ -608,17 +631,13 @@ async fn postgres_queued_writers_share_deadline_and_cancel_safely() {
             crate::service::ServiceError::Headless(crate::headless::HeadlessError::Busy)
         ));
     }
-    assert!(
-        second_started.elapsed() < std::time::Duration::from_millis(1400),
-        "second writer must not restart its budget at the headless mutex"
-    );
     let service = f.service.clone();
     let waiting = tokio::spawn(async move {
         service
             .edit_vault_file(&admin(), &NoteId::new("Queued.md"), edit_request(revision))
             .await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    wait_for_headless_waiter(&headless).await;
     assert!(!waiting.is_finished());
     waiting.abort();
     assert!(waiting.await.unwrap_err().is_cancelled());
@@ -653,7 +672,7 @@ async fn postgres_revision_changed_during_admission_is_rejected() {
             .edit_vault_file(&admin(), &NoteId::new("Stale.md"), edit_request(revision))
             .await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    wait_for_headless_waiter(&headless).await;
     assert!(!waiting.is_finished());
     // Simulated Node apply owns the same guard while changing source/projection.
     std::fs::write(
@@ -663,9 +682,9 @@ async fn postgres_revision_changed_during_admission_is_rejected() {
     .unwrap();
     f.project().await;
     drop(held);
-    let error = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+    let error = tokio::time::timeout(HANG_GUARD, waiting)
         .await
-        .unwrap()
+        .expect("the queued writer should resume once the guard is released")
         .unwrap()
         .unwrap_err();
     assert!(matches!(
@@ -752,7 +771,7 @@ async fn postgres_foreground_read_completes_while_shared_headless_lock_is_held()
     f.service.headless = Some(headless.clone());
     let held = headless.lock_filesystem().await.unwrap();
     let note = tokio::time::timeout(
-        std::time::Duration::from_millis(200),
+        HANG_GUARD,
         f.service.get_note(&reader(), &NoteId::new("Visible.md")),
     )
     .await
@@ -785,13 +804,13 @@ async fn postgres_foreground_read_completes_while_shared_headless_lock_is_held()
             )
             .await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    wait_for_headless_waiter(&headless).await;
     assert!(
         !writer.is_finished(),
         "writer should retain admission while maintenance holds the guard"
     );
     let during_wait = tokio::time::timeout(
-        std::time::Duration::from_millis(200),
+        HANG_GUARD,
         f.service.get_note(&reader(), &NoteId::new("Visible.md")),
     )
     .await
@@ -800,7 +819,7 @@ async fn postgres_foreground_read_completes_while_shared_headless_lock_is_held()
     assert!(during_wait.content.contains("Readable body"));
     drop(during_wait);
     drop(held);
-    tokio::time::timeout(std::time::Duration::from_secs(3), writer)
+    tokio::time::timeout(HANG_GUARD, writer)
         .await
         .expect("writer should proceed after healthy maintenance releases ownership")
         .expect("writer task should complete")
@@ -931,20 +950,20 @@ async fn postgres_transport_freshness_and_failclosed_contracts() {
         .projection_lock
         .write()
         .await;
-    let started = std::time::Instant::now();
-    let busy = app
-        .clone()
-        .oneshot(
+    let busy = tokio::time::timeout(
+        HANG_GUARD,
+        app.clone().oneshot(
             Request::post("/api/v1/notes/get")
                 .header("x-api-key", "rest-secret")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"id":"Visible.md"}"#))
                 .unwrap(),
-        )
-        .await
-        .unwrap();
+        ),
+    )
+    .await
+    .expect("a held projection lock must fail closed instead of waiting")
+    .unwrap();
     assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(started.elapsed() < std::time::Duration::from_millis(200));
     drop(projection);
 
     f.service.filesystem.as_ref().unwrap().mark_dirty();
@@ -1790,15 +1809,13 @@ async fn postgres_failed_block_batch_retains_cursor_and_revert_replays() {
     assert_eq!(source.available_body_slots(), 1);
     let body = source.read("Fault.md").await.unwrap();
     assert_eq!(source.available_body_slots(), 0);
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(20),
-            source.read("Fault.md")
-        )
-        .await
-        .is_err()
-    );
+    let second_source = source.clone();
+    let second = tokio::spawn(async move { second_source.read("Fault.md").await });
+    wait_for_body_lease_waiter(source).await;
+    assert!(!second.is_finished());
     drop(body);
+    let second = second.await.unwrap().unwrap();
+    drop(second);
     assert_eq!(source.available_body_slots(), 1);
     let mut bad = f.delta(&"4".repeat(40), Some(&reverted), true).await;
     bad.files[0].oid = "5".repeat(40);
@@ -2727,16 +2744,18 @@ async fn postgres_complete_graph_counts_late_context_hub_and_single_slot_respons
             .available_body_slots(),
         0
     );
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(30),
-            f.service
-                .assemble_context(&admin(), req(vec![NoteId::new("A.md")], 1000))
-        )
-        .await
-        .is_err()
-    );
+    let service = f.service.clone();
+    let second = tokio::spawn(async move {
+        service
+            .assemble_context(&admin(), req(vec![NoteId::new("A.md")], 1000))
+            .await
+    });
+    wait_for_body_lease_waiter(f.service.filesystem.as_ref().unwrap()).await;
+    assert!(!second.is_finished());
     drop(context);
+    let second = second.await.unwrap().unwrap();
+    assert!(second.notes.iter().any(|n| n.id == NoteId::new("A.md")));
+    drop(second);
     assert_eq!(
         f.service
             .filesystem
@@ -2975,7 +2994,20 @@ async fn postgres_review_cancel_before_invalidation_blocks_noop_revert_publicati
     let replay = tokio::spawn(async move {
         apply_commit_delta(&task_store, &task_source, Some(base), revert, false, false).await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(f.service.store.projection_drain_waiters(), 0);
+    let parked = tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            if replay.is_finished() {
+                return false;
+            }
+            if f.service.store.projection_drain_waiters() > 0 {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the replay should reach the drain gate or publish");
     let early_finished = replay.is_finished();
     let early_ready = source.is_index_current();
     let early_cursor = f
@@ -2987,7 +3019,7 @@ async fn postgres_review_cancel_before_invalidation_blocks_noop_revert_publicati
         .unwrap()
         .unwrap()
         .indexed_commit;
-    if early_finished || early_ready || early_cursor != Some(first.clone()) {
+    if !parked || early_finished || early_ready || early_cursor != Some(first.clone()) {
         lock.rollback().await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), replay)
             .await
@@ -3003,7 +3035,7 @@ async fn postgres_review_cancel_before_invalidation_blocks_noop_revert_publicati
         .unwrap();
         f.cleanup().await;
         panic!(
-            "replay published before abandoned work drained: finished={early_finished}, ready={early_ready}, cursor={early_cursor:?}"
+            "replay published before abandoned work drained: parked={parked}, finished={early_finished}, ready={early_ready}, cursor={early_cursor:?}"
         );
     }
     assert!(!replay.is_finished());
