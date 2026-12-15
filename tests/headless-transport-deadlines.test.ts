@@ -224,21 +224,27 @@ describe('headless request deadlines', () => {
   });
 
   it('applies the longer transfer deadline to transfer routes only', async () => {
+    // Nothing is answered until the case releases it, so the transfer request stays in flight
+    // through a control request's whole deadline without depending on any timer.
+    let answerTransfer: (() => void) | null = null;
     const server = await startServer((req, res) => {
       if (req.url === '/api/v1/sync/capabilities') {
         res.writeHead(404).end();
         return;
       }
-      setTimeout(() => {
-        res.writeHead(409, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: { code: 'server_said_no', message: 'rejected' } }));
-      }, 400);
+      if (req.method === 'POST' && req.url === '/api/v1/connections/conn_1/bootstrap') {
+        answerTransfer = () => {
+          res.writeHead(409, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { code: 'server_said_no', message: 'rejected' } }));
+        };
+      }
     });
     const { client } = await makeClient(server.url, { control: 150, transfer: 2_000 });
 
-    await expectNetworkFailure(client.runInRequestScope(() => client.pollOnboarding('conn_1', 'secret')), 'TimeoutError');
-
     const bootstrap = client.runInRequestScope(() => (client.client as any).bootstrapWithChunks('conn_1', 'secret')) as Promise<unknown>;
+    await eventually(() => answerTransfer !== null);
+    await expectNetworkFailure(client.runInRequestScope(() => client.pollOnboarding('conn_1', 'secret')), 'TimeoutError');
+    answerTransfer!();
     const rejection = await bootstrap.then(() => null, (caught: unknown) => caught as Record<string, any>);
     expect(rejection).toBeInstanceOf(TransportError);
     expect(rejection).toMatchObject({ status: 409, code: 'server_said_no' });
