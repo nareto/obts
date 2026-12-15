@@ -1611,11 +1611,16 @@ it('keeps the no-op handover pin through its own expiry and subsequent adapter d
   expect(saved.horizons[0].expiry).toBeGreaterThanOrEqual(before + 3000);
   expect(await f.core.resolveRef(`refs/obts/stale-bases/${f.m0}`)).toBe(f.m0);
   await markHorizonsExpired(f.core);
+  // The drain parks on this thenable, so the case knows the cohort reached it rather than
+  // waiting out a window.
   let release!: () => void;
-  f.core.adapter.promise = new Promise<void>((resolve) => { release = resolve; });
+  const drainGate = new Promise<void>((resolve) => { release = resolve; });
+  let entered!: () => void;
+  const drainParked = new Promise<void>((resolve) => { entered = resolve; });
+  f.core.adapter.promise = { then: (onFulfilled: (value: unknown) => unknown) => { entered(); return drainGate.then(onFulfilled); } };
   let completed = false;
   const settlement = f.core.queueStaleCohort(c, f.m0).then(() => { completed = true; });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await drainParked;
   expect(completed).toBe(false);
   expect(await f.core.resolveRef(`refs/obts/stale-bases/${f.m0}`)).toBe(f.m0);
   release();
