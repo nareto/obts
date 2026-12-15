@@ -233,6 +233,15 @@ async function createHarness() {
   client.backgroundSuspensionPlan = async () => plan;
   client.pushHintedChangesBeforeSuspend = async () => { pushes.push('pushed'); return { status: 'Synced' }; };
 
+  // The leave path is dispatched by the visibility event without a caller, so the harness records
+  // the promise it returns: a case that asserts what leaving did not do awaits that promise.
+  let leaving: Promise<void> | null = null;
+  const handleMobileSuspension = plugin.handleMobileSuspension;
+  plugin.handleMobileSuspension = function (this: unknown, ...args: unknown[]) {
+    leaving = Promise.resolve(handleMobileSuspension.apply(this, args));
+    return leaving;
+  };
+
   const harness = {
     plugin,
     client,
@@ -273,6 +282,13 @@ async function createHarness() {
       doc.hidden = true;
       fire('document', 'visibilitychange');
     },
+    /** Hides the app and waits for the leave path the visibility event dispatches. */
+    async hideAndWait() {
+      leaving = null;
+      harness.hide();
+      const pending: Promise<void> | null = leaving;
+      if (pending) await pending;
+    },
     show() {
       doc.hidden = false;
       fire('document', 'visibilitychange');
@@ -308,9 +324,7 @@ describe('mobile suspension', () => {
     const harness = await createHarness();
     await harness.start();
     harness.setPlan({ pending: true, within_budget: true, paths: 2, bytes: 1200 });
-    harness.hide();
-    await waitFor(() => harness.notify.pushes.length === 1);
-    await settle();
+    await harness.hideAndWait();
     expect(harness.notify.pushes).toEqual(['pushed']);
     // Leaving never starts a scan or a remote apply.
     expect(harness.notify.attempts).toEqual([]);
@@ -323,9 +337,7 @@ describe('mobile suspension', () => {
     const harness = await createHarness();
     await harness.start();
     harness.setPlan({ pending: true, within_budget: false, paths: 40, bytes: 4 * 1024 * 1024 });
-    harness.hide();
-    await waitFor(() => harness.plugin.suspendedWithPendingWork === true);
-    await settle();
+    await harness.hideAndWait();
     expect(harness.notify.pushes).toEqual([]);
     expect(harness.notify.attempts).toEqual([]);
     expect(harness.statusLabels().at(-1)).toBe('Paused');
@@ -346,17 +358,15 @@ describe('mobile suspension', () => {
       close: () => undefined
     };
     harness.setPlan({ pending: true, within_budget: false, paths: 3, bytes: 900 });
-    harness.hide();
-    await waitFor(() => bodies.length > 0);
+    await harness.hideAndWait();
     expect(bodies.at(-1)).toMatchObject({ local_status_label: 'Paused', local_error_code: null });
 
     // A device that reports nothing pending keeps its honest converged label.
     const beforeResume = bodies.length;
     harness.setPlan({ pending: false, within_budget: false, paths: 0, bytes: 0 });
     harness.show();
-    await settle();
-    harness.hide();
-    await waitFor(() => bodies.length > beforeResume);
+    await harness.dispatchAttempt();
+    await harness.hideAndWait();
     expect(bodies.slice(beforeResume).some((body) => body.local_status_label === 'Paused')).toBe(false);
     await harness.dispose();
   });
@@ -365,17 +375,14 @@ describe('mobile suspension', () => {
     const harness = await createHarness();
     await harness.start();
     harness.setPlan({ pending: true, within_budget: false, paths: 1, bytes: 10 });
-    harness.hide();
-    await waitFor(() => harness.plugin.suspendedWithPendingWork === true);
-    await settle();
+    await harness.hideAndWait();
     harness.setPlan({ pending: false, within_budget: false, paths: 0, bytes: 0 });
     // The platform returns the process: visibility, focus and a reconnected
     // network all arrive together and must cost exactly one attempt.
     harness.show();
     harness.fire('window', 'focus');
     harness.fire('window', 'online');
-    await waitFor(() => harness.notify.attempts.length >= 1);
-    await settle();
+    await harness.dispatchAttempt();
     expect(harness.notify.attempts).toEqual(['poll']);
     expect(harness.notify.triggers).toEqual(['visibility']);
     expect(harness.notify.inventorySchedules).toEqual(['scheduled']);
@@ -451,23 +458,25 @@ describe('mobile suspension', () => {
     await harness.start();
     let release!: () => void;
     const frozen = new Promise<void>((resolve) => { release = resolve; });
+    let enteredApply!: () => void;
+    const inApply = new Promise<void>((resolve) => { enteredApply = resolve; });
     harness.client.pollRemoteEventsAndApply = async () => {
       harness.notify.attempts.push('poll');
       harness.plugin.setOperationProgress('Applying (writing files)', 'apply_write');
+      enteredApply();
       await frozen;
       return { applied: true };
     };
-    harness.plugin.runBackgroundSync('interval');
-    await waitFor(() => harness.plugin.activeMeasuredPhase !== null);
-    harness.hide();
+    const attempt = harness.plugin.runBackgroundSync('interval');
+    await inApply;
     // An apply already in progress is resumable: leaving neither cancels it nor
     // starts another attempt.
-    await waitFor(() => harness.plugin.suspendedPhase !== null);
-    await settle();
+    await harness.hideAndWait();
     expect(harness.notify.pushes).toEqual([]);
     expect(harness.notify.attempts).toEqual(['poll']);
     release();
-    await waitFor(() => harness.plugin.syncRunning === false);
+    await attempt;
+    expect(harness.plugin.syncRunning).toBe(false);
 
     harness.show();
     await waitFor(() => diagnosticEvents(harness.notify.requests).length > 0);
