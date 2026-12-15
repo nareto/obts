@@ -277,23 +277,28 @@ impl PersistenceError {
         let Self::Sqlx(error) = self else {
             return PersistenceFailureKind::Unknown;
         };
-        match error {
-            sqlx::Error::Io(_)
-            | sqlx::Error::Tls(_)
-            | sqlx::Error::PoolTimedOut
-            | sqlx::Error::PoolClosed
-            | sqlx::Error::WorkerCrashed => PersistenceFailureKind::DatabaseUnavailable,
-            sqlx::Error::Database(database) => match database.code().as_deref() {
-                Some("53100") => PersistenceFailureKind::InsufficientStorage,
-                Some("53200" | "53300" | "53400") => PersistenceFailureKind::DatabaseUnavailable,
-                Some("40001" | "40P01") => PersistenceFailureKind::TransactionConflict,
-                Some(code) if code.starts_with("08") || code.starts_with("57P") => {
-                    PersistenceFailureKind::DatabaseUnavailable
-                }
-                _ => PersistenceFailureKind::Unknown,
-            },
+        sqlx_failure_kind(error)
+    }
+}
+
+/// Classifies a SQL failure into the caller-facing persistence failure kinds.
+pub fn sqlx_failure_kind(error: &sqlx::Error) -> PersistenceFailureKind {
+    match error {
+        sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::WorkerCrashed => PersistenceFailureKind::DatabaseUnavailable,
+        sqlx::Error::Database(database) => match database.code().as_deref() {
+            Some("53100") => PersistenceFailureKind::InsufficientStorage,
+            Some("53200" | "53300" | "53400") => PersistenceFailureKind::DatabaseUnavailable,
+            Some("40001" | "40P01") => PersistenceFailureKind::TransactionConflict,
+            Some(code) if code.starts_with("08") || code.starts_with("57P") => {
+                PersistenceFailureKind::DatabaseUnavailable
+            }
             _ => PersistenceFailureKind::Unknown,
-        }
+        },
+        _ => PersistenceFailureKind::Unknown,
     }
 }
 

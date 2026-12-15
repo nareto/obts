@@ -1702,18 +1702,8 @@ where
                 .await?
         };
         store.drain_projection_writes().await;
-        if store.uses_sql_backend() {
-            let projected = store
-                .sql_revisions()
-                .await
-                .map_err(|e| FilesystemError::Projection(e.to_string()))?;
-            if projected.len() != indexed_files.len()
-                || indexed_files
-                    .iter()
-                    .any(|(path, file)| projected.get(path) != Some(&file.revision))
-            {
-                return Err(FilesystemError::ProjectionChanged);
-            }
+        if store.uses_sql_backend() && !sql_projection_matches(store, &indexed_files).await? {
+            return Err(FilesystemError::ProjectionChanged);
         }
         source.purge_persisted_raw_content().await?;
         attest_policy_unchanged(source, &policy)?;
@@ -1723,6 +1713,7 @@ where
             }
         }
         attest_policy_unchanged(source, &policy)?;
+        let quarantine_revisions = attested_revisions(&indexed_files);
         source
             .complete_commit_projection(
                 &target_commit,
@@ -1731,6 +1722,9 @@ where
                 policy.blob_oid.clone(),
             )
             .await?;
+        store
+            .prune_projection_quarantine(&quarantine_revisions)
+            .await;
         store.clear_verified_projection_pending().await;
         Ok(changed)
     }
@@ -1785,9 +1779,15 @@ async fn reconcile_full_snapshot(
             },
         );
         if store.uses_sql_backend() || projected.get(path) != Some(&revision) {
-            project_file(store, file.clone()).await?;
-            projected.insert(path.clone(), revision);
-            changed += 1;
+            if !store.is_projection_quarantined(path, &revision).await {
+                match project_file(store, file.clone()).await? {
+                    FileProjection::Projected => {
+                        projected.insert(path.clone(), revision);
+                        changed += 1;
+                    }
+                    FileProjection::Quarantined => {}
+                }
+            }
         }
         if hydrate_runtime {
             prepared.push(
@@ -1912,6 +1912,7 @@ async fn reconcile_incremental_snapshot(
                     return Err(FilesystemError::ProjectionChanged);
                 }
                 indexed_files.remove(&path);
+                store.clear_projection_quarantine(&path).await;
                 if projected.remove(&path).is_some() {
                     store
                         .delete_filesystem_file(&NoteId::new(path))
@@ -1939,10 +1940,16 @@ async fn reconcile_incremental_snapshot(
                         bytes: file.identity.len,
                     },
                 );
-                if projected.get(&path) != Some(&revision) {
-                    project_file(store, file).await?;
-                    projected.insert(path, revision);
-                    changed += 1;
+                if projected.get(&path) != Some(&revision)
+                    && !store.is_projection_quarantined(&path, &revision).await
+                {
+                    match project_file(store, file).await? {
+                        FileProjection::Projected => {
+                            projected.insert(path, revision);
+                            changed += 1;
+                        }
+                        FileProjection::Quarantined => {}
+                    }
                 }
             }
         }
@@ -1953,14 +1960,24 @@ async fn reconcile_incremental_snapshot(
         if projected.get(path) == Some(&expected.revision) {
             continue;
         }
+        if store
+            .is_projection_quarantined(path, &expected.revision)
+            .await
+        {
+            continue;
+        }
         let file = source.read(path).await?;
         verify_file_oid(&file, &expected.oid)?;
         if file.revision != expected.revision {
             return Err(FilesystemError::CommitSnapshotMismatch);
         }
-        project_file(store, file).await?;
-        projected.insert(path.clone(), expected.revision.clone());
-        changed += 1;
+        match project_file(store, file).await? {
+            FileProjection::Projected => {
+                projected.insert(path.clone(), expected.revision.clone());
+                changed += 1;
+            }
+            FileProjection::Quarantined => {}
+        }
     }
     let extras = projected
         .keys()
@@ -1978,7 +1995,15 @@ async fn reconcile_incremental_snapshot(
     Ok((changed, indexed_files))
 }
 
-async fn project_file(store: &VaultStore, file: FilesystemFile) -> Result<(), FilesystemError> {
+enum FileProjection {
+    Projected,
+    Quarantined,
+}
+
+async fn project_file(
+    store: &VaultStore,
+    file: FilesystemFile,
+) -> Result<FileProjection, FilesystemError> {
     let lease = file.lease.clone();
     let (mut write, revision) = store
         .prepare_runtime_filesystem_file(recovered_file(file))
@@ -1988,10 +2013,10 @@ async fn project_file(store: &VaultStore, file: FilesystemFile) -> Result<(), Fi
         .project_source_committed_vault_write(write, &revision)
         .await
         .map_err(|error| FilesystemError::Projection(error.to_string()))?;
-    if matches!(outcome, LocalProjectionOutcome::Applied) {
-        Ok(())
-    } else {
-        Err(FilesystemError::ProjectionPending)
+    match outcome {
+        LocalProjectionOutcome::Applied => Ok(FileProjection::Projected),
+        LocalProjectionOutcome::Rejected { .. } => Ok(FileProjection::Quarantined),
+        LocalProjectionOutcome::Pending { .. } => Err(FilesystemError::ProjectionPending),
     }
 }
 
@@ -2004,6 +2029,44 @@ fn recovered_file(file: FilesystemFile) -> RecoveredVaultFileState {
         created_at: file.created_at,
         updated_at: file.updated_at,
     }
+}
+
+fn attested_revisions(files: &BTreeMap<String, AttestedFile>) -> BTreeMap<String, String> {
+    files
+        .iter()
+        .map(|(path, file)| (path.clone(), file.revision.clone()))
+        .collect()
+}
+
+async fn sql_projection_matches(
+    store: &VaultStore,
+    indexed_files: &BTreeMap<String, AttestedFile>,
+) -> Result<bool, FilesystemError> {
+    let projected = store
+        .sql_revisions()
+        .await
+        .map_err(|error| FilesystemError::Projection(error.to_string()))?;
+    let quarantined = store.projection_quarantine_revisions().await;
+    for (path, file) in indexed_files {
+        if quarantined.get(path) == Some(&file.revision) {
+            continue;
+        }
+        if projected.get(path) != Some(&file.revision) {
+            return Ok(false);
+        }
+    }
+    for (path, revision) in &projected {
+        if revision.is_empty() {
+            continue;
+        }
+        let expected = indexed_files
+            .get(path)
+            .is_some_and(|file| &file.revision == revision);
+        if !expected {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn verify_file_oid(file: &FilesystemFile, expected: &str) -> Result<(), FilesystemError> {
@@ -2052,8 +2115,13 @@ pub async fn synchronize_snapshot(
         if indexed.get(path) == Some(&file.revision) {
             continue;
         }
-        project_file(store, file).await?;
-        changed += 1;
+        if store.is_projection_quarantined(path, &file.revision).await {
+            continue;
+        }
+        match project_file(store, file).await? {
+            FileProjection::Projected => changed += 1,
+            FileProjection::Quarantined => {}
+        }
     }
 
     if source.supported_metadata_for(policy.clone()).await? != metadata
@@ -2071,18 +2139,8 @@ pub async fn synchronize_snapshot(
     }
 
     store.drain_projection_writes().await;
-    if store.uses_sql_backend() {
-        let projected = store
-            .sql_revisions()
-            .await
-            .map_err(|e| FilesystemError::Projection(e.to_string()))?;
-        if projected.len() != revisions.len()
-            || revisions
-                .iter()
-                .any(|(path, file)| projected.get(path) != Some(&file.revision))
-        {
-            return Err(FilesystemError::ProjectionChanged);
-        }
+    if store.uses_sql_backend() && !sql_projection_matches(store, &revisions).await? {
+        return Err(FilesystemError::ProjectionChanged);
     }
     if RootIgnorePolicy::read(source.root())?.blob_oid != policy.blob_oid {
         return Err(FilesystemError::ProjectionChanged);
@@ -2100,7 +2158,11 @@ pub async fn synchronize_snapshot(
         watermark.observed = observed;
         watermark.observed_generation = watermark.generation;
     }
+    let quarantine_revisions = attested_revisions(&revisions);
     source.mark_indexed_revisions(revisions, policy.blob_oid.clone());
+    store
+        .prune_projection_quarantine(&quarantine_revisions)
+        .await;
     store.clear_verified_projection_pending().await;
     Ok(changed)
 }

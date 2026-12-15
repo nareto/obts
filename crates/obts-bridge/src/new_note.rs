@@ -245,6 +245,8 @@ pub enum WriteError {
     },
     #[error("persistence failed")]
     Persistence { kind: PersistenceFailureKind },
+    #[error("projection rejected this file: {code}")]
+    ProjectionRejected { code: &'static str },
     #[error("the batch was rolled back: {reason}")]
     BatchRolledBack { reason: String },
     #[error("{} batch item(s) failed validation and nothing was applied", failures.len())]

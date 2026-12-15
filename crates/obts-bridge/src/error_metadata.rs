@@ -360,6 +360,19 @@ fn write_error_metadata(error: &WriteError) -> ErrorMetadata {
                 metadata
             }
         }
+        WriteError::ProjectionRejected { code } => ErrorMetadata::new(
+            ErrorCategory::Transient,
+            false,
+            "projection rejected",
+            "The file's own derived projection was rejected and quarantined",
+        )
+        .with_http_status(503)
+        .with_details(serde_json::json!({
+            "component": "postgres",
+            "phase": "local_projection",
+            "failureCode": code,
+            "sourceCommitted": false
+        })),
         WriteError::Persistence { kind } => {
             let (description, action) = match kind {
                 crate::new_note::PersistenceFailureKind::InsufficientStorage => (

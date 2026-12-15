@@ -1746,7 +1746,7 @@ async fn postgres_failed_block_batch_retains_cursor_and_revert_replays() {
         .fetch_one(&f.service.store.db().pool)
         .await
         .unwrap();
-    sqlx::raw_sql("CREATE FUNCTION fail_blocks() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic block write failure'; END $$; CREATE TRIGGER fail_blocks BEFORE INSERT OR UPDATE ON blocks FOR EACH ROW EXECUTE FUNCTION fail_blocks();")
+    sqlx::raw_sql("CREATE FUNCTION fail_blocks() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic block write failure' USING ERRCODE='40001'; END $$; CREATE TRIGGER fail_blocks BEFORE INSERT OR UPDATE ON blocks FOR EACH ROW EXECUTE FUNCTION fail_blocks();")
         .execute(&f.service.store.db().pool).await.unwrap();
     std::fs::write(
         f.root.path().join("Fault.md"),
@@ -1950,6 +1950,115 @@ async fn postgres_projection_replaces_stale_note_rows_for_non_note_paths() {
         .await
         .unwrap();
     assert!(block_rows > 0);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_deterministic_projection_failure_quarantines_only_that_file() {
+    let f = Fixture::new().await;
+    let source = f.service.filesystem.as_ref().unwrap();
+    std::fs::write(
+        f.root.path().join("Poison.md"),
+        "# Poison\n\nsynthetic deterministic body\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.root.path().join("Healthy.md"),
+        "# Healthy\n\nsynthetic healthy body\n",
+    )
+    .unwrap();
+    sqlx::raw_sql("CREATE FUNCTION fail_poison() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.id='Poison.md' THEN RAISE EXCEPTION 'synthetic deterministic failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER fail_poison BEFORE INSERT OR UPDATE ON notes FOR EACH ROW EXECUTE FUNCTION fail_poison();")
+        .execute(&f.service.store.db().pool)
+        .await
+        .unwrap();
+
+    synchronize_snapshot(&f.service.store, source)
+        .await
+        .unwrap();
+    assert!(source.is_index_current());
+    let status = f.service.status().await;
+    assert_eq!(status.status, "ok");
+    assert_eq!(status.dependencies.headless_vault, "healthy");
+    assert_eq!(status.filesystem_projection.quarantined.len(), 1);
+    assert_eq!(
+        status.filesystem_projection.quarantined[0].path.as_deref(),
+        Some("Poison.md")
+    );
+    assert_eq!(
+        status.filesystem_projection.quarantined[0].failure_code,
+        "projection_rejected"
+    );
+    let revisions = f.service.store.sql_revisions().await.unwrap();
+    assert_eq!(
+        revisions.get("Poison.md").map(String::as_str),
+        None,
+        "the poisoned file has no complete projection"
+    );
+    assert!(
+        revisions
+            .get("Healthy.md")
+            .is_some_and(|revision| !revision.is_empty()),
+        "the healthy file projects independently"
+    );
+    let leftover: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM notes WHERE id='Poison.md')+(SELECT count(*) FROM blocks WHERE note_id='Poison.md')+(SELECT count(*) FROM tags WHERE note_id='Poison.md')+(SELECT count(*) FROM links WHERE source_id='Poison.md')+(SELECT count(*) FROM vault_files WHERE path='Poison.md')",
+    )
+    .fetch_one(&f.service.store.db().pool)
+    .await
+    .unwrap();
+    assert_eq!(leftover, 0, "quarantine removes partial derived rows");
+
+    // Removing the fault alone must not retry the same revision; a new healthy
+    // file still projects while the quarantined file is skipped.
+    sqlx::query("DROP TRIGGER fail_poison ON notes")
+        .execute(&f.service.store.db().pool)
+        .await
+        .unwrap();
+    std::fs::write(
+        f.root.path().join("Healthy2.md"),
+        "# Healthy 2\n\nsynthetic second body\n",
+    )
+    .unwrap();
+    synchronize_snapshot(&f.service.store, source)
+        .await
+        .unwrap();
+    let revisions = f.service.store.sql_revisions().await.unwrap();
+    assert!(
+        revisions
+            .get("Healthy2.md")
+            .is_some_and(|revision| !revision.is_empty())
+    );
+    assert_eq!(revisions.get("Poison.md").map(String::as_str), None);
+    assert_eq!(
+        f.service
+            .status()
+            .await
+            .filesystem_projection
+            .quarantined
+            .len(),
+        1
+    );
+
+    // Changing the file's revision retries it and clears the quarantine.
+    std::fs::write(
+        f.root.path().join("Poison.md"),
+        "# Poison\n\nsynthetic fixed body\n",
+    )
+    .unwrap();
+    synchronize_snapshot(&f.service.store, source)
+        .await
+        .unwrap();
+    assert!(source.is_index_current());
+    let status = f.service.status().await;
+    assert_eq!(status.status, "ok");
+    assert!(status.filesystem_projection.quarantined.is_empty());
+    let revisions = f.service.store.sql_revisions().await.unwrap();
+    assert!(
+        revisions
+            .get("Poison.md")
+            .is_some_and(|revision| !revision.is_empty())
+    );
     f.cleanup().await;
 }
 
@@ -2316,7 +2425,7 @@ async fn postgres_tiny_batches_fanout_failure_restart_revert_and_upgrade() {
         ),
     )
     .unwrap();
-    sqlx::raw_sql("CREATE FUNCTION fail_links() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.target_id='Target035.md' THEN RAISE EXCEPTION 'synthetic link failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER fail_links BEFORE INSERT ON links FOR EACH ROW EXECUTE FUNCTION fail_links();").execute(&f.service.store.db().pool).await.unwrap();
+    sqlx::raw_sql("CREATE FUNCTION fail_links() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.target_id='Target035.md' THEN RAISE EXCEPTION 'synthetic link failure' USING ERRCODE='40001'; END IF; RETURN NEW; END $$; CREATE TRIGGER fail_links BEFORE INSERT ON links FOR EACH ROW EXECUTE FUNCTION fail_links();").execute(&f.service.store.db().pool).await.unwrap();
     let second = "2".repeat(40);
     assert!(
         apply_commit_delta(
@@ -2407,20 +2516,37 @@ async fn postgres_tiny_batches_fanout_failure_restart_revert_and_upgrade() {
         m.singleton_bytes.load(Ordering::Relaxed)
     );
     sqlx::raw_sql("CREATE FUNCTION omit_tag() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.tag='tag035' THEN RETURN NULL; END IF; RETURN NEW; END $$; CREATE TRIGGER omit_tag BEFORE INSERT ON tags FOR EACH ROW EXECUTE FUNCTION omit_tag();").execute(&f.service.store.db().pool).await.unwrap();
-    assert!(
+    assert_eq!(
         apply_commit_delta(
             &restart_store,
             &restart_source,
             Some(second.clone()),
             f.delta(&second, Some(&second), false).await,
             true,
-            false
+            false,
         )
         .await
-        .is_err()
+        .unwrap(),
+        0
     );
     assert_eq!(restart_source.indexed_commit(), Some(second.clone()));
-    assert_eq!(restart_store.sql_revisions().await.unwrap()["Fault.md"], "");
+    assert_eq!(
+        restart_store
+            .sql_revisions()
+            .await
+            .unwrap()
+            .get("Fault.md")
+            .map(String::as_str),
+        None
+    );
+    let quarantined = restart_store
+        .status()
+        .await
+        .filesystem_projection
+        .quarantined;
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(quarantined[0].path.as_deref(), Some("Fault.md"));
+    assert_eq!(quarantined[0].failure_code, "projection_manifest_mismatch");
     sqlx::query("DROP TRIGGER omit_tag ON tags")
         .execute(&f.service.store.db().pool)
         .await
@@ -2437,6 +2563,14 @@ async fn postgres_tiny_batches_fanout_failure_restart_revert_and_upgrade() {
     )
     .await
     .unwrap();
+    assert!(
+        restart_store
+            .status()
+            .await
+            .filesystem_projection
+            .quarantined
+            .is_empty()
+    );
     let count: i64 =
         sqlx::query_scalar("SELECT (SELECT count(*) FROM links)+(SELECT count(*) FROM tags)")
             .fetch_one(&f.service.store.db().pool)

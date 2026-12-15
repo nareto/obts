@@ -12,6 +12,44 @@ pub(crate) struct ProjectionMetrics {
     pub singleton_operations: AtomicU64,
 }
 
+/// A projection write failure, before it is classified for the caller.
+enum ProjectionWriteError {
+    ManifestMismatch,
+    #[cfg(test)]
+    Injected(PersistenceFailureKind),
+    Sqlx(sqlx::Error),
+}
+
+impl From<sqlx::Error> for ProjectionWriteError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Sqlx(error)
+    }
+}
+
+impl ProjectionWriteError {
+    fn into_write_error(self) -> WriteError {
+        match self {
+            Self::ManifestMismatch => WriteError::ProjectionRejected {
+                code: "projection_manifest_mismatch",
+            },
+            #[cfg(test)]
+            Self::Injected(kind) => WriteError::Persistence { kind },
+            Self::Sqlx(error) => {
+                let kind = crate::persistence::sqlx_failure_kind(&error);
+                // Availability, capacity and transaction-conflict failures can
+                // succeed on a retry; any other rejection belongs to this file.
+                if matches!(kind, PersistenceFailureKind::Unknown) {
+                    WriteError::ProjectionRejected {
+                        code: "projection_rejected",
+                    }
+                } else {
+                    WriteError::Persistence { kind }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Parameters {
     pub(super) arguments: PgArguments,
@@ -157,9 +195,11 @@ impl VaultStore {
         _coordination: &tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<LocalProjectionOutcome, WriteError> {
         let mut writer = Writer::new(self);
-        let result: Result<(), sqlx::Error> = async {
+        let result: Result<(), ProjectionWriteError> = async {
             #[cfg(test)]
-            if self.forced_projection_failure.read().await.is_some() { return Err(sqlx::Error::Protocol("injected projection failure".into())); }
+            if let Some(kind) = *self.forced_projection_failure.read().await {
+                return Err(ProjectionWriteError::Injected(kind));
+            }
             let policy = (write.note.is_none()).then(|| raw_file_policy_note(&write.path, &write.content, write.created_at, write.updated_at));
             let (policy_tags, policy_owner) = policy.map(|policy| (policy.tags, policy.owner)).unwrap_or_default();
             // Non-Markdown files keep their uid in this column because their body is not
@@ -247,16 +287,17 @@ impl VaultStore {
             writer.flush().await?;
             let affected = writer.row("UPDATE vault_files SET projection_complete=TRUE,projected_row_count=$3 WHERE path=$1 AND couchdb_rev=$2 AND $3=1+(SELECT count(*)*2 FROM notes WHERE id=$1 AND couchdb_rev=$2 AND lexical_title IS NOT NULL AND lexical_plaintext IS NOT NULL)+(SELECT count(*) FROM tags WHERE note_id=$1)+(SELECT count(*) FROM links WHERE source_id=$1)+(SELECT count(*) FROM blocks WHERE note_id=$1)+(SELECT count(*) FROM note_attachments WHERE source_id=$1)",
                 Parameters::default().bind(&write.path)?.bind(&revision)?.bind(expected)?).await?;
-            if affected != 1 { return Err(sqlx::Error::Protocol("incomplete projection row manifest".into())); }
+            if affected != 1 {
+                return Err(ProjectionWriteError::ManifestMismatch);
+            }
             writer.flush().await?;
             Ok(())
-        }.await;
+        }
+        .await;
         if result.is_err() {
             writer.abort().await;
         }
-        result.map_err(|e| WriteError::Persistence {
-            kind: crate::persistence::PersistenceError::Sqlx(e).failure_kind(),
-        })?;
+        result.map_err(ProjectionWriteError::into_write_error)?;
         Ok(LocalProjectionOutcome::Applied)
     }
 

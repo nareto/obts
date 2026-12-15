@@ -1557,6 +1557,11 @@ async fn status(
 ) -> Result<Json<StatusResponse>, ApiError> {
     let auth = authorize_from_headers(&state, &headers).await?;
     let mut response = state.service.status().await;
+    if auth.context.as_str() != "admin" {
+        for entry in &mut response.filesystem_projection.quarantined {
+            entry.path = None;
+        }
+    }
     response.config_reload = state.runtime_config.reload_status().await;
     log_access(&state, &auth, "/api/v1/status", &json!({}), &[]).await;
     Ok(Json(response))
@@ -2571,6 +2576,82 @@ mod tests {
         let body: Value = serde_json::from_slice(&body).expect("error JSON");
         assert_eq!(body["isRetryable"], true);
         assert_eq!(body["errorCategory"], "transient");
+    }
+
+    #[tokio::test]
+    async fn status_reports_quarantined_paths_only_to_the_admin_context() {
+        let config = AppConfig {
+            contexts: BTreeMap::from([
+                ("admin".to_string(), AccessPolicy::admin()),
+                ("reader".to_string(), AccessPolicy::default()),
+            ]),
+            ..AppConfig::default()
+        };
+        let runtime_config = RuntimeConfigState::for_tests(&config);
+        let root = tempdir().expect("source root");
+        let source =
+            std::sync::Arc::new(FilesystemSource::new(root.path()).expect("filesystem source"));
+        let store = VaultStore::new_with_auth_config(10, runtime_config.auth_config());
+        store
+            .set_authorization_config(config.contexts.clone())
+            .await;
+        store
+            .record_projection_quarantine(
+                "Notes/Plan.canvas".to_string(),
+                "v1:test".to_string(),
+                "projection_manifest_mismatch",
+            )
+            .await;
+        let service = VaultBridgeService::new_with_filesystem(store, source, None);
+        let redacted = service.operational_status().await;
+        assert!(!redacted.to_string().contains("Notes/Plan.canvas"));
+        assert!(redacted.get("filesystem_projection").is_none());
+        let state = AppState {
+            service,
+            api_tokens: ApiTokenState::for_tests([
+                ("admin", "admin-token", "admin"),
+                ("reader", "reader-token", "reader"),
+            ]),
+            mcp: None,
+            runtime_config,
+        };
+        let app = super::app_router(state);
+
+        let (status, body) = diagnostic_response(&app, "/api/v1/status", Some("admin-token")).await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_slice(&body).expect("status JSON");
+        let quarantined = &body["filesystem_projection"]["quarantined"];
+        assert_eq!(quarantined[0]["path"], "Notes/Plan.canvas");
+        assert_eq!(
+            quarantined[0]["failure_code"],
+            "projection_manifest_mismatch"
+        );
+        assert!(
+            quarantined[0]["path_hash"]
+                .as_str()
+                .is_some_and(|hash| !hash.is_empty())
+        );
+
+        let (status, body) =
+            diagnostic_response(&app, "/api/v1/status", Some("reader-token")).await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_slice(&body).expect("status JSON");
+        let quarantined = &body["filesystem_projection"]["quarantined"];
+        assert!(quarantined[0].get("path").is_none());
+        assert_eq!(
+            quarantined[0]["failure_code"],
+            "projection_manifest_mismatch"
+        );
+        assert!(
+            quarantined[0]["path_hash"]
+                .as_str()
+                .is_some_and(|hash| !hash.is_empty())
+        );
+
+        let (_status, ready) = diagnostic_response(&app, "/health/ready", None).await;
+        let ready = String::from_utf8(ready).expect("ready JSON");
+        assert!(!ready.contains("Notes/Plan.canvas"));
+        assert!(!ready.contains("quarantined"));
     }
 
     #[tokio::test]

@@ -987,7 +987,9 @@ impl VaultBridgeService {
             };
         }
         if let Some(filesystem) = self.filesystem.as_ref() {
-            status.filesystem_projection = filesystem.projection_status();
+            let mut projection = filesystem.projection_status();
+            projection.quarantined = self.store.projection_quarantine_entries().await;
+            status.filesystem_projection = projection;
             status.dependencies.headless_vault = if filesystem.is_read_available() {
                 if self.sync_status() == "current" {
                     "healthy"
@@ -4053,7 +4055,7 @@ fn note_visibility_label(visibility: NoteVisibility) -> &'static str {
     }
 }
 
-fn lookup_fingerprint(kind: &str, value: &str) -> String {
+pub(crate) fn lookup_fingerprint(kind: &str, value: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(kind.as_bytes());
     hasher.update(b":");

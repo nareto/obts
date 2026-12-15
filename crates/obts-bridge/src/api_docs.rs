@@ -1088,12 +1088,25 @@ pub(crate) fn openapi_spec() -> Value {
                 },
                 "FilesystemProjectionStatus": {
                     "type": "object",
-                    "required": ["attempts_total", "failures_total", "consecutive_failures", "full_audits_total"],
+                    "required": ["attempts_total", "failures_total", "consecutive_failures", "full_audits_total", "quarantined"],
                     "properties": {
                         "attempts_total": {"type": "integer", "minimum": 0},
                         "failures_total": {"type": "integer", "minimum": 0},
                         "consecutive_failures": {"type": "integer", "minimum": 0},
                         "full_audits_total": {"type": "integer", "minimum": 0},
+                        "quarantined": {
+                            "type": "array",
+                            "description": "Files whose own deterministic projection failure removed and skipped their derived rows until their revision changes. The path is present only for the admin context and replaced by its hash for other callers.",
+                            "items": {
+                                "type": "object",
+                                "required": ["path_hash", "failure_code"],
+                                "properties": {
+                                    "path_hash": {"type": "string"},
+                                    "path": {"type": ["string", "null"]},
+                                    "failure_code": {"type": "string"}
+                                }
+                            }
+                        },
                         "last_success_at": {"type": ["string", "null"], "format": "date-time"},
                         "last_failure_at": {"type": ["string", "null"], "format": "date-time"},
                         "last_full_audit_at": {"type": ["string", "null"], "format": "date-time"},

@@ -1,6 +1,6 @@
 mod sql;
 pub(crate) use sql::embedding::EmbeddingNoteToken;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
@@ -136,6 +136,9 @@ pub struct PreparedVaultWrite {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalProjectionOutcome {
     Applied,
+    Rejected {
+        code: &'static str,
+    },
     Pending {
         failure_kind: PersistenceFailureKind,
     },
@@ -145,24 +148,52 @@ impl LocalProjectionOutcome {
     pub fn state(self) -> &'static str {
         match self {
             Self::Applied => "applied",
-            Self::Pending { .. } => "pending",
+            Self::Rejected { .. } | Self::Pending { .. } => "pending",
         }
     }
 
     pub fn response_status(self, completed: &'static str) -> &'static str {
         match self {
             Self::Applied => completed,
-            Self::Pending { .. } => "accepted",
+            Self::Rejected { .. } | Self::Pending { .. } => "accepted",
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct QuarantinedProjection {
+    revision: String,
+    failure_code: &'static str,
 }
 
 #[derive(Debug, Clone, Default)]
 struct ProjectionHealthState {
     pending: HashMap<String, String>,
+    quarantined: HashMap<String, QuarantinedProjection>,
     last_success_at: Option<DateTime<Utc>>,
     last_failure_at: Option<DateTime<Utc>>,
     last_failure_kind: Option<PersistenceFailureKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QuarantinedProjectionFile {
+    pub path_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub failure_code: String,
+}
+
+fn quarantine_status_entries(health: &ProjectionHealthState) -> Vec<QuarantinedProjectionFile> {
+    let mut entries = health.quarantined.iter().collect::<Vec<_>>();
+    entries.sort_by(|left, right| left.0.cmp(right.0));
+    entries
+        .into_iter()
+        .map(|(path, entry)| QuarantinedProjectionFile {
+            path_hash: crate::service::lookup_fingerprint("vault_file", path),
+            path: Some(path.clone()),
+            failure_code: entry.failure_code.to_string(),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -609,6 +640,7 @@ pub struct FilesystemProjectionStatus {
     pub failures_total: u64,
     pub consecutive_failures: u64,
     pub full_audits_total: u64,
+    pub quarantined: Vec<QuarantinedProjectionFile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_success_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3256,6 +3288,9 @@ impl VaultStore {
             .await?
         {
             LocalProjectionOutcome::Applied => Ok(()),
+            LocalProjectionOutcome::Rejected { code } => {
+                Err(WriteError::ProjectionRejected { code })
+            }
             LocalProjectionOutcome::Pending { failure_kind } => {
                 Err(WriteError::Persistence { kind: failure_kind })
             }
@@ -3285,6 +3320,77 @@ impl VaultStore {
             health.pending.clear();
             health.last_success_at = Some(Utc::now());
         }
+    }
+
+    /// The revision each quarantined file failed at; a file is retried only
+    /// once its revision differs.
+    pub(crate) async fn projection_quarantine_revisions(&self) -> HashMap<String, String> {
+        self.projection_health
+            .read()
+            .await
+            .quarantined
+            .iter()
+            .map(|(path, entry)| (path.clone(), entry.revision.clone()))
+            .collect()
+    }
+
+    pub(crate) async fn is_projection_quarantined(&self, path: &str, revision: &str) -> bool {
+        self.projection_health
+            .read()
+            .await
+            .quarantined
+            .get(path)
+            .is_some_and(|entry| entry.revision == revision)
+    }
+
+    pub(crate) async fn record_projection_quarantine(
+        &self,
+        path: String,
+        revision: String,
+        failure_code: &'static str,
+    ) {
+        let path_hash = crate::service::lookup_fingerprint("vault_file", &path);
+        warn!(
+            failure_code,
+            path_hash = %path_hash,
+            "filesystem projection quarantined file"
+        );
+        tracing::debug!(
+            path = %path,
+            revision = %revision,
+            failure_code,
+            "projection quarantine detail"
+        );
+        let mut health = self.projection_health.write().await;
+        health.pending.remove(&path);
+        health.quarantined.insert(
+            path,
+            QuarantinedProjection {
+                revision,
+                failure_code,
+            },
+        );
+    }
+
+    pub(crate) async fn clear_projection_quarantine(&self, path: &str) {
+        self.projection_health
+            .write()
+            .await
+            .quarantined
+            .remove(path);
+    }
+
+    pub(crate) async fn prune_projection_quarantine(&self, revisions: &BTreeMap<String, String>) {
+        self.projection_health
+            .write()
+            .await
+            .quarantined
+            .retain(|path, entry| revisions.get(path) == Some(&entry.revision));
+    }
+
+    pub(crate) async fn projection_quarantine_entries(&self) -> Vec<QuarantinedProjectionFile> {
+        let health = self.projection_health.read().await;
+        quarantine_status_entries(&health)
     }
 
     pub async fn project_source_committed_vault_write(
@@ -3319,18 +3425,47 @@ impl VaultStore {
                 kind: PersistenceFailureKind::Unknown,
             })?;
             match result {
+                Ok(outcome) => {
+                    let mut health = self.projection_health.write().await;
+                    health.pending.remove(&path);
+                    health.quarantined.remove(&path);
+                    health.last_success_at = Some(Utc::now());
+                    return Ok(outcome);
+                }
+                Err(WriteError::ProjectionRejected { code })
+                    if publish_after_persistence_failure =>
+                {
+                    // A deterministic failure of this file removes its derived
+                    // rows and quarantines it, so the rest of the projection and
+                    // readiness can publish.
+                    match self
+                        .delete_filesystem_file(&NoteId::new(path.clone()))
+                        .await
+                    {
+                        Ok(()) => {
+                            self.record_projection_quarantine(path, couchdb_rev.to_string(), code)
+                                .await;
+                            return Ok(LocalProjectionOutcome::Rejected { code });
+                        }
+                        Err(error) => {
+                            let kind = match &error {
+                                WriteError::Persistence { kind } => *kind,
+                                _ => PersistenceFailureKind::Unknown,
+                            };
+                            let mut health = self.projection_health.write().await;
+                            health.pending.insert(path, couchdb_rev.to_string());
+                            health.last_failure_at = Some(Utc::now());
+                            health.last_failure_kind = Some(kind);
+                            return Ok(LocalProjectionOutcome::Pending { failure_kind: kind });
+                        }
+                    }
+                }
                 Err(WriteError::Persistence { kind }) if publish_after_persistence_failure => {
                     let mut health = self.projection_health.write().await;
                     health.pending.insert(path, couchdb_rev.to_string());
                     health.last_failure_at = Some(Utc::now());
                     health.last_failure_kind = Some(kind);
                     return Ok(LocalProjectionOutcome::Pending { failure_kind: kind });
-                }
-                Ok(outcome) => {
-                    let mut health = self.projection_health.write().await;
-                    health.pending.remove(&path);
-                    health.last_success_at = Some(Utc::now());
-                    return Ok(outcome);
                 }
                 Err(error) => return Err(error),
             }
@@ -3811,7 +3946,7 @@ impl VaultStore {
             let store = self.clone();
             let path = file_id.to_string();
             let coordination = self.read_refresh_lock.clone().lock_owned().await;
-            return tokio::spawn(async move {
+            let result = tokio::spawn(async move {
                 let result = store.sql_delete_projection(&path, &coordination).await;
                 drop(coordination);
                 result
@@ -3820,8 +3955,16 @@ impl VaultStore {
             .map_err(|_| WriteError::Persistence {
                 kind: PersistenceFailureKind::Unknown,
             })?;
+            if result.is_ok() {
+                self.clear_projection_quarantine(file_id.as_str()).await;
+            }
+            return result;
         }
-        self.commit_confirmed_vault_file_deletion(file_id).await
+        let result = self.commit_confirmed_vault_file_deletion(file_id).await;
+        if result.is_ok() {
+            self.clear_projection_quarantine(file_id.as_str()).await;
+        }
+        result
     }
 
     pub(crate) async fn project_recovered_vault_file(
@@ -5170,6 +5313,7 @@ impl VaultStore {
     ) {
         let health = self.projection_health.read().await;
         status.dependencies.postgres = postgres_state;
+        status.filesystem_projection.quarantined = quarantine_status_entries(&health);
         status.write_projection = WriteProjectionStatus {
             pending: health.pending.len(),
             last_success_at: health.last_success_at,
