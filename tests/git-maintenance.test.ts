@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -9,6 +9,7 @@ import { createObtsServer, type ObtsServer } from '../src/server/app.js';
 import { hashToken, type AuthenticatedDevice } from '../src/server/authService.js';
 import { sha256Hex } from '../src/server/gitService.js';
 import { OperationalLog } from '../src/server/operationalLog.js';
+import { eventually } from './helpers/eventually.js';
 import { API_VERSION, type DevicePushManifest, type PushResult } from '../src/shared/types.js';
 
 const NOTE = 'first\n\nunchanged middle\n\nlast\n';
@@ -55,13 +56,34 @@ function maintenanceEvents(lines: Array<Record<string, unknown>>): Array<Record<
 }
 
 /**
- * A `git` wrapper that records the consolidation subcommands and can slow down or fail `repack`, so
- * tests can assert how many consolidations ran without measuring wall-clock time.
+ * A `git` wrapper that records the consolidation subcommands, can fail `repack`, or can hold it on a
+ * gate the test releases, so tests can assert ordering and counts without measuring wall-clock time.
  */
-async function wrapperGit(directory: string, behaviour: 'plain' | 'slow' | 'fail'): Promise<{ binary: string; log: string }> {
+async function wrapperGit(
+  directory: string,
+  behaviour: 'plain' | 'gated' | 'fail'
+): Promise<{ binary: string; log: string; gate?: { entered: string; release(): Promise<void> } }> {
   const binary = join(directory, 'git');
   const log = join(directory, 'git-subcommands.log');
-  const action = behaviour === 'fail' ? 'exit 1' : behaviour === 'slow' ? 'sleep 1' : ':';
+  let action = behaviour === 'fail' ? 'exit 1' : ':';
+  let gate: { entered: string; release(): Promise<void> } | undefined;
+  if (behaviour === 'gated') {
+    const gateDir = join(directory, 'gate');
+    await mkdir(gateDir, { recursive: true });
+    const entered = join(gateDir, 'repack-entered');
+    const fifo = join(gateDir, 'repack-release');
+    execFileSync('mkfifo', [fifo]);
+    action = `: > '${entered}'; read _ < '${fifo}'`;
+    let released = false;
+    gate = {
+      entered,
+      release: async () => {
+        if (released) return;
+        released = true;
+        await writeFile(fifo, 'go\n');
+      }
+    };
+  }
   await writeFile(binary, [
     '#!/bin/sh',
     'sub=',
@@ -74,7 +96,7 @@ async function wrapperGit(directory: string, behaviour: 'plain' | 'slow' | 'fail
     ''
   ].join('\n'));
   await chmod(binary, 0o755);
-  return { binary, log };
+  return { binary, log, ...(gate === undefined ? {} : { gate }) };
 }
 
 async function loggedSubcommands(logPath: string): Promise<string[]> {
@@ -181,6 +203,29 @@ async function setMain(f: Fixture, main: string): Promise<void> {
 
 async function currentMain(f: Fixture): Promise<string> {
   return (await f.server.git.getRef(f.vaultId, 'refs/heads/main'))!;
+}
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Resolves when the next canonical vault lock acquisition is attempted behind the held one. */
+function nextVaultLockAttempt(f: Fixture): Promise<void> {
+  const sync = f.server.sync as unknown as { withVaultLock: (...args: unknown[]) => Promise<unknown> };
+  const original = sync.withVaultLock.bind(f.server.sync);
+  let entered!: () => void;
+  const arrived = new Promise<void>((resolve) => { entered = resolve; });
+  sync.withVaultLock = (...args: unknown[]) => {
+    const pending = original(...args);
+    entered();
+    return pending;
+  };
+  return arrived;
 }
 
 async function pushManifest(f: Fixture, target: string, base: string, pack: Buffer): Promise<DevicePushManifest> {
@@ -319,7 +364,8 @@ describe('automatic Git pack consolidation', () => {
   it('lets a push that arrives during a consolidation succeed', async () => {
     const wrapperRoot = await mkdtemp(join(tmpdir(), 'obts-git-wrapper-'));
     roots.push(wrapperRoot);
-    const wrapper = await wrapperGit(wrapperRoot, 'slow');
+    const wrapper = await wrapperGit(wrapperRoot, 'gated');
+    const gate = wrapper.gate!;
     const f = await fixture({ packThreshold: 1, looseThreshold: 10_000, gitBinary: wrapper.binary });
     f.server.sync.attachGitMaintenance(null);
     const base = await currentMain(f);
@@ -329,11 +375,21 @@ describe('automatic Git pack consolidation', () => {
     expect(await packCount(f.repo)).toBe(2);
 
     const maintenance = f.server.gitMaintenance.runIfNeeded(f.vaultId, 'request');
+    await eventually(async () => await exists(gate.entered));
     const mainBefore = await currentMain(f);
-    const pushed = await directPush(f, await commit(f, mainBefore, { 'three.md': 'three\n' }), mainBefore);
+    const target = await commit(f, mainBefore, { 'three.md': 'three\n' });
+    const pushQueued = nextVaultLockAttempt(f);
+    const pushedPromise = directPush(f, target, mainBefore);
+    try {
+      await pushQueued;
+      expect(await loggedSubcommands(wrapper.log)).toEqual(['repack']);
+    } finally {
+      await gate.release();
+    }
+    expect(await maintenance).toBe(true);
+    const pushed = await pushedPromise;
     expect(pushed.status).toBe(200);
     expect(pushed.result.status).toBe('merged');
-    expect(await maintenance).toBe(true);
     await f.server.gitMaintenance.whenIdle();
 
     nativeGit(f.repo, ['fsck', '--strict', '--no-dangling']);
@@ -378,11 +434,13 @@ describe('automatic Git pack consolidation', () => {
     roots.push(wrapperRoot);
     const wrapper = await wrapperGit(wrapperRoot, 'plain');
     const f = await fixture({ packThreshold: 2, looseThreshold: 10_000, gitBinary: wrapper.binary });
+    // The burst arrives before any check starts, so every push's request coalesces into one run.
+    f.server.sync.attachGitMaintenance(null);
     for (const name of ['one', 'two', 'three']) {
       const base = await currentMain(f);
       expect((await stagedPush(f, await commit(f, base, { [`${name}.md`]: `${name}\n` }), base)).status).toBe('merged');
     }
-    await f.server.gitMaintenance.whenIdle();
+    for (let request = 0; request < 3; request += 1) f.server.gitMaintenance.schedule(f.vaultId);
     await f.server.gitMaintenance.whenIdle();
 
     expect(await loggedSubcommands(wrapper.log)).toEqual(['repack', 'commit-graph']);
