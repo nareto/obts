@@ -13,7 +13,6 @@ afterEach(async () => {
   await harness.cleanup();
 });
 
-const settle = async (ms = 150) => await new Promise((resolve) => setTimeout(resolve, ms));
 const FAST = { coalesceMs: 10, heartbeatMs: 10_000 } as const;
 
 async function twoOwners(options: Parameters<DashboardHarness['start']>[0] = {}, config: Parameters<DashboardHarness['start']>[1] = {}) {
@@ -66,8 +65,19 @@ describe('GET /api/v1/dashboard/events over real HTTP', () => {
     expect(renamed.status).toBe(200);
     const frames = await alice.frameCount(2);
     expect(frames[1]).toEqual({ event: 'invalidate', data: { account: true, vault_ids: [] } });
-    await settle();
-    expect(bob.frames()).toEqual([{ event: 'refresh', data: {} }]);
+    // A later vault-scoped change of each account's own is the last frame that stream carries, so
+    // the exact sequence shows whether anything of the other account's change reached it.
+    await f.server.store.mutate((db) => { db.event_seq_by_vault[f.bobVault] = 5; });
+    expect(await bob.frameCount(2)).toEqual([
+      { event: 'refresh', data: {} },
+      { event: 'invalidate', data: { account: false, vault_ids: [f.bobVault] } }
+    ]);
+    await f.server.store.mutate((db) => { db.event_seq_by_vault[f.aliceVault] = 5; });
+    expect(await alice.frameCount(3)).toEqual([
+      { event: 'refresh', data: {} },
+      { event: 'invalidate', data: { account: true, vault_ids: [] } },
+      { event: 'invalidate', data: { account: false, vault_ids: [f.aliceVault] } }
+    ]);
     expect(bob.body).not.toContain(f.aliceVault);
     expect(alice.body).not.toContain(f.bobVault);
     expect(alice.body).not.toContain('Renamed');
@@ -95,8 +105,13 @@ describe('GET /api/v1/dashboard/events over real HTTP', () => {
     await f.alice.call('PATCH', `/api/v1/vaults/${f.aliceVault}`, { display_name: 'While offline' });
     const second = await harness.stream(f.baseUrl, f.alice.cookie, { 'last-event-id': '1' });
     await second.frameCount(1);
-    await settle();
-    expect(second.frames()).toEqual([{ event: 'refresh', data: {} }]);
+    // A change made after the reconnect is the second frame the stream carries, so a missed
+    // invalidation replayed on connect would show up ahead of it or inside it.
+    await f.server.store.mutate((db) => { db.event_seq_by_vault[f.aliceVault] = 8; });
+    expect(await second.frameCount(2)).toEqual([
+      { event: 'refresh', data: {} },
+      { event: 'invalidate', data: { account: false, vault_ids: [f.aliceVault] } }
+    ]);
   });
 
   it('never publishes a commit whose durable publication failed, and publishes the retry', async () => {
@@ -107,12 +122,21 @@ describe('GET /api/v1/dashboard/events over real HTTP', () => {
     gate.fail = true;
     const failed = await f.alice.call('PATCH', `/api/v1/vaults/${f.aliceVault}`, { display_name: 'Never durable' });
     expect(failed.status).toBeGreaterThanOrEqual(500);
-    await settle();
-    expect(alice.frames()).toHaveLength(1);
     gate.fail = false;
+    // A vault-scoped change is the first invalidation the stream may carry: the failed commit
+    // produced none, and the retry is a later frame of its own.
+    await f.server.store.mutate((db) => { db.event_seq_by_vault[f.aliceVault] = 12; });
+    expect(await alice.frameCount(2)).toEqual([
+      { event: 'refresh', data: {} },
+      { event: 'invalidate', data: { account: false, vault_ids: [f.aliceVault] } }
+    ]);
     const retried = await f.alice.call('PATCH', `/api/v1/vaults/${f.aliceVault}`, { display_name: 'Durable' });
     expect(retried.status).toBe(200);
-    expect((await alice.frameCount(2))[1]).toEqual({ event: 'invalidate', data: { account: true, vault_ids: [] } });
+    expect(await alice.frameCount(3)).toEqual([
+      { event: 'refresh', data: {} },
+      { event: 'invalidate', data: { account: false, vault_ids: [f.aliceVault] } },
+      { event: 'invalidate', data: { account: true, vault_ids: [] } }
+    ]);
   });
 
   it('closes the stream on logout even though dashboard state did not change, and refuses a reconnect', async () => {
