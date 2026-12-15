@@ -688,31 +688,44 @@ describe('server request and lifecycle observations', () => {
     f.server.app.addHook('onRequest', async (request) => {
       if (request.routeOptions.url === '/api/v1/setup') started();
     });
-    await f.server.app.listen({ host: '127.0.0.1', port: 0 });
-    const address = f.server.app.server.address();
-    if (!address || typeof address === 'string') throw new Error('Missing test listen address');
-    const socket = connect(address.port, '127.0.0.1');
+    const baseUrl = await f.server.app.listen({ host: '127.0.0.1', port: 0 });
+    const socket = connect(Number(new URL(baseUrl).port), '127.0.0.1');
     await new Promise<void>((resolve) => socket.once('connect', resolve));
     socket.write('POST /api/v1/setup HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{"username":');
     await receiving;
     socket.destroy();
     await eventually(() => f.requests().length === 1);
     expect(f.requests()[0]).toMatchObject({ outcome: 'aborted', route: '/api/v1/setup', status: null });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(f.requests()).toHaveLength(1);
+    await sentinelHealthRequest(baseUrl);
+    expect(f.requests()).toEqual([
+      expect.objectContaining({ outcome: 'aborted', route: '/api/v1/setup', status: null }),
+      expect.objectContaining({ outcome: 'ok', route: '/health/live', status: 200 })
+    ]);
   });
   it('logs disconnect during handler work even after the request body is complete', async () => {
-    const f = await create();
+    let handlerFinished!: () => void;
+    const handlerSettled = new Promise<void>((resolve) => { handlerFinished = resolve; });
+    const f = await create('debug', undefined, {
+      onRoute: (route) => {
+        if (route.url !== '/api/v1/setup/status') return;
+        const handler = route.handler;
+        route.handler = (async function (this: unknown, ...args: unknown[]) {
+          try {
+            return await (handler as (...handlerArgs: unknown[]) => unknown).apply(this, args);
+          } finally {
+            handlerFinished();
+          }
+        }) as typeof route.handler;
+      }
+    });
     let started!: () => void;
     let release!: () => void;
     const receiving = new Promise<void>((resolve) => { started = resolve; });
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const original = f.server.store.snapshot.bind(f.server.store);
     vi.spyOn(f.server.store, 'snapshot').mockImplementationOnce(async () => { started(); await gate; return await original(); });
-    await f.server.app.listen({ host: '127.0.0.1', port: 0 });
-    const address = f.server.app.server.address();
-    if (!address || typeof address === 'string') throw new Error('Missing test listen address');
-    const socket = connect(address.port, '127.0.0.1');
+    const baseUrl = await f.server.app.listen({ host: '127.0.0.1', port: 0 });
+    const socket = connect(Number(new URL(baseUrl).port), '127.0.0.1');
     try {
       await new Promise<void>((resolve) => socket.once('connect', resolve));
       socket.write('GET /api/v1/setup/status HTTP/1.1\r\nHost: localhost\r\n\r\n');
@@ -721,10 +734,21 @@ describe('server request and lifecycle observations', () => {
       await eventually(() => f.requests().length === 1);
       expect(f.requests()[0]).toMatchObject({ outcome: 'aborted', route: '/api/v1/setup/status', status: null });
     } finally { release(); socket.destroy(); }
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(f.requests()).toHaveLength(1);
+    await handlerSettled;
+    await sentinelHealthRequest(baseUrl);
+    expect(f.requests()).toEqual([
+      expect.objectContaining({ outcome: 'aborted', route: '/api/v1/setup/status', status: null }),
+      expect.objectContaining({ outcome: 'ok', route: '/health/live', status: 200 })
+    ]);
   });
 });
+
+/** A later request the server logs after any would-be duplicate of an earlier request's row. */
+async function sentinelHealthRequest(baseUrl: string): Promise<void> {
+  const response = await fetch(`${baseUrl}/health/live`);
+  expect(response.status).toBe(200);
+  await response.text();
+}
 
 describe('CLI operational logging boundary', () => {
   it('keeps health/setup JSON stdout pure and rejects invalid serve levels before startup', async () => {
