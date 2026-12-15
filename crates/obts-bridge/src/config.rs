@@ -211,6 +211,8 @@ pub struct ClientConfig {
     #[serde(rename = "projection_max_text_bytes", default)]
     pub legacy_projection_max_text_bytes: Option<u64>,
     pub request_inactivity_timeout_seconds: u64,
+    #[serde(default)]
+    pub headless_startup_timeout_seconds: Option<u64>,
     pub foreground_write_timeout_seconds: u64,
     pub restart_failure_window_seconds: u64,
     pub restart_max_failures: u32,
@@ -235,6 +237,7 @@ impl Default for ClientConfig {
             projection_batch_bytes: 8 * 1024 * 1024,
             legacy_projection_max_text_bytes: None,
             request_inactivity_timeout_seconds: 5 * 60,
+            headless_startup_timeout_seconds: None,
             foreground_write_timeout_seconds: 120,
             restart_failure_window_seconds: 15 * 60,
             restart_max_failures: 3,
@@ -288,6 +291,11 @@ impl ClientConfig {
                 "client.request_inactivity_timeout_seconds must be at least 1".to_string(),
             ));
         }
+        if self.headless_startup_timeout_seconds == Some(0) {
+            return Err(ConfigError::InvalidClient(
+                "client.headless_startup_timeout_seconds must be at least 1".to_string(),
+            ));
+        }
         if self.foreground_write_timeout_seconds == 0 {
             return Err(ConfigError::InvalidClient(
                 "client.foreground_write_timeout_seconds must be at least 1".to_string(),
@@ -309,6 +317,16 @@ impl ClientConfig {
             ));
         }
         Ok(())
+    }
+
+    /// Silence budget for the child's startup `ready` line. An absent setting
+    /// inherits the request inactivity timeout.
+    pub fn headless_startup_timeout(&self) -> Duration {
+        Duration::from_secs(
+            self.headless_startup_timeout_seconds
+                .unwrap_or(self.request_inactivity_timeout_seconds)
+                .max(1),
+        )
     }
 }
 
@@ -1130,6 +1148,7 @@ fn validate_matcher_conditions(
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::time::Duration;
 
     use tempfile::NamedTempFile;
 
@@ -1248,7 +1267,55 @@ mod tests {
         assert_eq!(config.client.projection_batch_rows, 128);
         assert_eq!(config.client.projection_batch_bytes, 8 * 1024 * 1024);
         assert_eq!(config.client.request_inactivity_timeout_seconds, 5 * 60);
+        assert_eq!(config.client.headless_startup_timeout_seconds, None);
+        assert_eq!(
+            config.client.headless_startup_timeout(),
+            Duration::from_secs(5 * 60)
+        );
         assert_eq!(config.client.foreground_write_timeout_seconds, 120);
+    }
+
+    #[test]
+    fn headless_startup_timeout_inherits_or_overrides_the_request_window() {
+        let inherited = AppConfig {
+            client: super::ClientConfig {
+                request_inactivity_timeout_seconds: 7,
+                ..super::ClientConfig::default()
+            },
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            inherited.client.headless_startup_timeout(),
+            Duration::from_secs(7)
+        );
+
+        let mut file = NamedTempFile::new().expect("temp file");
+        writeln!(
+            file,
+            "client:\n  request_inactivity_timeout_seconds: 1\n  headless_startup_timeout_seconds: 45\ncontexts:\n  smoke:\n    read: []\n    create: []\n    edit: []\n"
+        )
+        .expect("write config");
+        let config = AppConfig::load_from_path(file.path()).expect("load config");
+        assert_eq!(config.client.headless_startup_timeout_seconds, Some(45));
+        assert_eq!(
+            config.client.headless_startup_timeout(),
+            Duration::from_secs(45)
+        );
+    }
+
+    #[test]
+    fn rejects_zero_headless_startup_timeout() {
+        let mut file = NamedTempFile::new().expect("temp file");
+        writeln!(
+            file,
+            "client:\n  headless_startup_timeout_seconds: 0\ncontexts:\n  smoke:\n    read: []\n    create: []\n    edit: []\n"
+        )
+        .expect("write config");
+
+        let error = AppConfig::load_from_path(file.path()).expect_err("zero timeout must fail");
+        assert!(
+            matches!(error, ConfigError::InvalidClient(message) if message.contains("headless_startup_timeout_seconds"))
+        );
     }
 
     #[test]

@@ -1465,19 +1465,14 @@ async fn spawn_process(config: &ClientConfig) -> Result<(HeadlessProcess, Value)
         stdin,
         stdout: BufReader::new(stdout),
     };
-    let ready = match read_until_event(
-        &mut process,
-        "ready",
-        Duration::from_secs(config.request_inactivity_timeout_seconds.max(1)),
-    )
-    .await
-    {
-        Ok(ready) => ready,
-        Err(error) => {
-            let _ = terminate_process_group(&mut process).await;
-            return Err(error);
-        }
-    };
+    let ready =
+        match read_until_event(&mut process, "ready", config.headless_startup_timeout()).await {
+            Ok(ready) => ready,
+            Err(error) => {
+                let _ = terminate_process_group(&mut process).await;
+                return Err(error);
+            }
+        };
     Ok((process, ready))
 }
 
@@ -1749,6 +1744,10 @@ pub(crate) mod test_support {
 
     use super::{HeadlessClient, HeadlessError};
 
+    /// Generous hang guard for a scripted child's startup `ready` line. These
+    /// cases configure short request windows, which startup does not share.
+    pub(crate) const STARTUP_HANG_GUARD_SECONDS: u64 = 30;
+
     /// A schema-valid headless state for a paired (`paired == true`) or
     /// unpaired device.
     pub(crate) fn state(paired: bool) -> Value {
@@ -1790,6 +1789,7 @@ pub(crate) mod test_support {
             headless_command: format!("sh {}", script_path.display()),
             vault_dir: vault_dir.display().to_string(),
             request_inactivity_timeout_seconds,
+            headless_startup_timeout_seconds: Some(STARTUP_HANG_GUARD_SECONDS),
             ..ClientConfig::default()
         };
         HeadlessClient::spawn(&config)
@@ -1834,6 +1834,7 @@ mod tests {
     use crate::config::ClientConfig;
     use crate::filesystem::FilesystemSource;
 
+    use super::test_support::STARTUP_HANG_GUARD_SECONDS;
     use super::{
         CommandTrace, CommitTrailer, HeadlessClient, HeadlessError, HeadlessRuntimeState,
         LocalChangesHint, LocalRenamePair, MAX_HEADLESS_MESSAGE_BYTES, MAX_TRACED_CHECKPOINTS,
@@ -2223,6 +2224,37 @@ mod tests {
         assert!(matches!(error, HeadlessError::Protocol(_)));
     }
 
+    // Startup readiness has its own budget, so a child that prints `ready`
+    // after the request window still starts.
+    #[tokio::test]
+    async fn startup_readiness_uses_its_own_budget_beyond_the_request_window() {
+        let directory = tempdir().expect("temporary script directory");
+        let script_path = directory.path().join("slow-ready.sh");
+        write(
+            &script_path,
+            format!(
+                r#"sleep 2
+printf '%s\n' '{ready}'
+sleep 5
+"#,
+                ready = ready_line()
+            ),
+        )
+        .expect("write slow ready script");
+        let config = ClientConfig {
+            headless_command: format!("sh {}", script_path.display()),
+            vault_dir: directory.path().join("vault").display().to_string(),
+            request_inactivity_timeout_seconds: 1,
+            headless_startup_timeout_seconds: Some(STARTUP_HANG_GUARD_SECONDS),
+            ..ClientConfig::default()
+        };
+        let client = tokio::time::timeout(HANG_GUARD, HeadlessClient::spawn(&config))
+            .await
+            .expect("spawn under the hang guard")
+            .expect("startup readiness must outlive the request inactivity window");
+        assert!(client.is_available());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn startup_progress_resets_the_inactivity_timeout() {
         let (mut reader, _parent_writer, mut child) = protocol_pipe();
@@ -2296,6 +2328,7 @@ fi
             headless_command: format!("sh {}", script_path.display()),
             vault_dir: directory.path().join("vault").display().to_string(),
             request_inactivity_timeout_seconds: 1,
+            headless_startup_timeout_seconds: Some(STARTUP_HANG_GUARD_SECONDS),
             ..ClientConfig::default()
         };
         let client = HeadlessClient::spawn(&config).await.expect("spawn client");
@@ -2346,6 +2379,8 @@ while read -r request; do printf '%s\n' '{{"type":"response","id":1,"ok":true,"r
             headless_command: format!("sh {}", script_path.display()),
             vault_dir: vault_dir.display().to_string(),
             request_inactivity_timeout_seconds: 1,
+            // This case deliberately expects the second child's startup to time out.
+            headless_startup_timeout_seconds: Some(1),
             ..ClientConfig::default()
         };
         let client = HeadlessClient::spawn(&config)
@@ -2497,6 +2532,7 @@ sleep 5
             headless_command: format!("sh {}", script_path.display()),
             vault_dir: vault_dir.display().to_string(),
             request_inactivity_timeout_seconds: 1,
+            headless_startup_timeout_seconds: Some(STARTUP_HANG_GUARD_SECONDS),
             restart_failure_window_seconds: 900,
             restart_max_failures: 3,
             restart_base_backoff_seconds: 1,
@@ -2556,6 +2592,7 @@ fi
             headless_command: format!("sh {}", script_path.display()),
             vault_dir: vault_dir.display().to_string(),
             request_inactivity_timeout_seconds: 1,
+            headless_startup_timeout_seconds: Some(STARTUP_HANG_GUARD_SECONDS),
             restart_base_backoff_seconds: 1,
             restart_max_backoff_seconds: 1,
             ..ClientConfig::default()
@@ -2606,6 +2643,7 @@ fi
             headless_command: format!("sh {}", script_path.display()),
             vault_dir: directory.path().join("vault").display().to_string(),
             request_inactivity_timeout_seconds: 5,
+            headless_startup_timeout_seconds: Some(STARTUP_HANG_GUARD_SECONDS),
             ..ClientConfig::default()
         };
         let client = HeadlessClient::spawn(&config).await.expect("spawn client");
