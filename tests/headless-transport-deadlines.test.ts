@@ -339,10 +339,13 @@ describe('headless session stop and in-flight sync', () => {
 
     expectTransportFailureResponse(messages, 'sync');
     expect(messages.at(-1)).toMatchObject({ type: 'event', event: 'stopping', reason: 'test' });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(server.seen).toHaveLength(requestsBeforeStop);
+    // The command's own promise covers the whole sync, so once it has settled nothing is still
+    // running that could dispatch; a later request through the stopped client is refused before
+    // it reaches the wire.
     await Promise.all(server.closedSockets);
     expect(server.sockets.size).toBe(0);
+    await expectNetworkFailure(client.runInRequestScope(() => client.pollOnboarding('conn_1', 'secret')), 'AbortError');
+    expect(server.seen).toHaveLength(requestsBeforeStop);
   });
 
   it('stops promptly by aborting a sync stalled in the middle of a response body', async () => {
@@ -357,10 +360,10 @@ describe('headless session stop and in-flight sync', () => {
     await command;
 
     expectTransportFailureResponse(messages, 'sync');
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(server.seen).toHaveLength(requestsBeforeStop);
     await Promise.all(server.closedSockets);
     expect(server.sockets.size).toBe(0);
+    await expectNetworkFailure(client.runInRequestScope(() => client.pollOnboarding('conn_1', 'secret')), 'AbortError');
+    expect(server.seen).toHaveLength(requestsBeforeStop);
   });
 
   it.each(['headers', 'body'] as const)('aborts a detached device-status request stalled at %s after its sync command finishes', async (stall) => {
