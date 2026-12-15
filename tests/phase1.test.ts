@@ -3651,6 +3651,14 @@ describe('Phase 1 sync without conflict resolution', () => {
     });
     await lockHeld;
 
+    let queued!: () => void;
+    const activationQueued = new Promise<void>((resolve) => { queued = resolve; });
+    const runWithVaultLock = server.sync.runWithVaultLock.bind(server.sync);
+    server.sync.runWithVaultLock = async (vaultId, fn) => {
+      const pending = runWithVaultLock(vaultId, fn);
+      if (vaultId === admin.vaultId) queued();
+      return await pending;
+    };
     let settled = false;
     const activation = fetch(`${baseUrl}/api/v1/vaults/${admin.vaultId}/onboarding/complete`, {
       method: 'POST',
@@ -3660,7 +3668,7 @@ describe('Phase 1 sync without conflict resolution', () => {
       settled = true;
       return response;
     });
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await activationQueued;
     expect(settled).toBe(false);
     releaseLock();
     await holder;
@@ -8361,7 +8369,9 @@ describe('Phase 1 sync without conflict resolution', () => {
       return db;
     });
 
-    await sleep(10);
+    // The mutation is parked on a gate the test holds, so snapshot() can only be waiting behind it.
+    // Flush the microtask queue: a snapshot that skipped the queue would have resolved by now.
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(snapshotResolved).toBe(false);
     releaseMutation();
     await mutation;
@@ -8563,10 +8573,6 @@ async function latestRecoveryBundle(vaultDir: string): Promise<string> {
 
 async function writeQueueFile(vaultDir: string, queue: Json): Promise<void> {
   await writeFile(join(vaultDir, '.obts', 'queue.json'), `${JSON.stringify(queue, null, 2)}\n`);
-}
-
-async function sleep(milliseconds: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
 function mobileMultipartBody(
