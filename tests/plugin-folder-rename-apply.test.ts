@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ObtsPluginClient } from '../src/client/core.js';
 import { NodeDataAdapter } from '../src/client/nodeDataAdapter.js';
 import { createObtsServer, type ObtsServer } from '../src/server/app.js';
+import { eventually } from './helpers/eventually.js';
 
 // The vault's folders below hold only Markdown notes, and the server-side commit
 // below is exactly a `git diff --name-status -M` list of R100 entries.
@@ -163,9 +164,7 @@ describe('applying a pure server-side folder rename', () => {
       f.core.beginSyncTimingAttempt('interval');
       f.core.noteSyncTimingError(code);
       f.core.endSyncTimingAttempt(false);
-      for (let wait = 0; wait < 50 && attempts.length === 0; wait += 1) {
-        await new Promise((resolve) => { setTimeout(resolve, 10); });
-      }
+      await eventually(() => attempts.length > 0);
       return attempts.at(-1);
     };
     // The apply's local directory failures are part of the closed vocabulary the
@@ -176,5 +175,5 @@ describe('applying a pure server-side folder rename', () => {
       expect(await record(code)).toMatchObject({ outcome: 'failed', error_code: code });
     }
     expect(await record('future_code_not_in_the_server_vocabulary')).toMatchObject({ outcome: 'failed', error_code: 'unknown' });
-  }, 180_000);
+  });
 });
