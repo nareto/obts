@@ -1778,15 +1778,15 @@ async fn reconcile_full_snapshot(
                 bytes: file.identity.len,
             },
         );
-        if store.uses_sql_backend() || projected.get(path) != Some(&revision) {
-            if !store.is_projection_quarantined(path, &revision).await {
-                match project_file(store, file.clone()).await? {
-                    FileProjection::Projected => {
-                        projected.insert(path.clone(), revision);
-                        changed += 1;
-                    }
-                    FileProjection::Quarantined => {}
+        if (store.uses_sql_backend() || projected.get(path) != Some(&revision))
+            && !store.is_projection_quarantined(path, &revision).await
+        {
+            match project_file(store, file.clone()).await? {
+                FileProjection::Projected => {
+                    projected.insert(path.clone(), revision);
+                    changed += 1;
                 }
+                FileProjection::Quarantined => {}
             }
         }
         if hydrate_runtime {
