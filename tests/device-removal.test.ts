@@ -158,6 +158,54 @@ async function pushParts(f: Fixture, device: Enrolled, target: string, base: str
 
 const refOf = (device: Enrolled) => `refs/obts/devices/${device.deviceId}`;
 
+/**
+ * Resolves when device removal reaches the lease-drain wait. The test's held lease keeps removal parked
+ * behind this point, so nothing it guards can happen before the release.
+ */
+function deviceDrainWaiter(f: Fixture): Promise<void> {
+  const lifecycle = f.server.lifecycle as unknown as { drainDeviceLeases: (...args: unknown[]) => Promise<boolean> };
+  const original = lifecycle.drainDeviceLeases.bind(f.server.lifecycle);
+  let entered!: () => void;
+  const arrived = new Promise<void>((resolve) => { entered = resolve; });
+  lifecycle.drainDeviceLeases = (...args: unknown[]) => {
+    const pending = original(...args);
+    entered();
+    return pending;
+  };
+  return arrived;
+}
+
+/** Resolves when device removal starts draining transfers; the held processor gate keeps it parked. */
+function transferDrainWaiter(f: Fixture): Promise<void> {
+  const transfers = f.server.chunkTransfers as unknown as { drainDevice: (...args: unknown[]) => Promise<void> };
+  const original = transfers.drainDevice.bind(f.server.chunkTransfers);
+  let entered!: () => void;
+  const arrived = new Promise<void>((resolve) => { entered = resolve; });
+  transfers.drainDevice = (...args: unknown[]) => {
+    const pending = original(...args);
+    entered();
+    return pending;
+  };
+  return arrived;
+}
+
+/** Resolves when the server observes the close of a matching route's request socket. */
+function requestAbortObserver(match: (url: string, methods: string[]) => boolean) {
+  let seen!: () => void;
+  const abortObserved = new Promise<void>((resolve) => { seen = resolve; });
+  const onRoute: NonNullable<CreateObtsServerOptions['onRoute']> = (route) => {
+    const methods = Array.isArray(route.method) ? route.method : [route.method];
+    if (!match(route.url, methods)) return;
+    const mutable = route as { preHandler?: unknown };
+    const existing = mutable.preHandler === undefined ? [] : Array.isArray(mutable.preHandler) ? mutable.preHandler : [mutable.preHandler];
+    mutable.preHandler = [...existing, async (_request: unknown, reply: { raw: { destroyed: boolean; once(event: 'close', listener: () => void): void } }) => {
+      if (reply.raw.destroyed) seen();
+      else reply.raw.once('close', seen);
+    }];
+  };
+  return { onRoute, abortObserved };
+}
+
 /** A device whose pushed commit was integrated into main, so its ref is an ancestor of main. */
 async function pushMerged(f: Fixture, device: Enrolled): Promise<string> {
   const base = await currentMain(f.server, f.vaultId);
@@ -598,6 +646,7 @@ describe('device removal barrier and drain', () => {
     const lease = f.server.lifecycle.tryAcquireDeviceLease(f.vaultId, f.a.deviceId);
     expect(lease).not.toBeNull();
 
+    const drainWait = deviceDrainWaiter(f);
     let settled = false;
     const removal = remove(f, f.a, { confirmation: phrase(f.a) }).then((response) => { settled = true; return response; });
     await eventually(async () => (await journal(f, f.a))?.phase === 'intent');
@@ -606,7 +655,7 @@ describe('device removal barrier and drain', () => {
     expect(f.server.lifecycle.isDeviceRemoving(f.vaultId, f.a.deviceId)).toBe(true);
     expect(f.server.lifecycle.tryAcquireDeviceLease(f.vaultId, f.a.deviceId)).toBeNull();
     await expect(f.server.lifecycle.acquireDeviceLease(f.vaultId, f.a.deviceId)).rejects.toMatchObject({ statusCode: 404 });
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await drainWait;
     expect(settled).toBe(false);
     expect(await f.server.git.getRef(f.vaultId, refOf(f.a))).not.toBeNull();
 
@@ -708,10 +757,11 @@ describe('device removal barrier and drain', () => {
     // Both staged sessions of the device hold commits that are not in main, so removal needs the discard grant.
     expect((await remove(f, f.a, { confirmation: phrase(f.a) })).json().error.details).toEqual({ reason: 'staged_transfer' });
     expect(await journal(f, f.a)).toBeNull();
+    const drainWait = transferDrainWaiter(f);
     let settled = false;
     const removal = remove(f, f.a, { confirmation: discardPhrase(f.a), discard_unmerged: true }).then((response) => { settled = true; return response; });
     await eventually(async () => (await journal(f, f.a)) !== null);
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await drainWait;
     expect(settled).toBe(false);
     expect(f.server.lifecycle.tryAcquireDeviceLease(f.vaultId, f.a.deviceId)).toBeNull();
     expect(await hasDevice(f, f.a)).toBe(true);
@@ -901,6 +951,11 @@ describe('device removal dashboard notifications', () => {
     const started = await harness.start({ readiness: { autoStart: false }, dashboardEvents: { coalesceMs: 10, heartbeatMs: 10_000 } });
     const f = await fixture({}, started.server);
     const intruder = await secondOwner(f);
+    const strangerVault = await f.server.app.inject({
+      method: 'POST', url: '/api/v1/vaults', headers: intruder, payload: { display_name: 'Stranger vault' }
+    });
+    expect(strangerVault.statusCode).toBe(201);
+    const strangerVaultId = strangerVault.json().vault_id as string;
     await pushMerged(f, f.a);
     await revoke(f, f.a);
     const owner = await harness.stream(started.baseUrl, f.owner.cookie);
@@ -916,8 +971,17 @@ describe('device removal dashboard notifications', () => {
     for (const frame of invalidations) expect(Object.keys(frame.data as object).sort()).toEqual(['account', 'vault_ids']);
     expect(owner.body).not.toContain(f.a.deviceId);
     expect(owner.body).not.toContain(DEVICE_A_NAME);
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(stranger.frames()).toEqual([{ event: 'refresh', data: {} }]);
+    // Drain the removal's pending commit notifications, then drive a sentinel change on the stranger's
+    // own vault so its stream must publish exactly that one invalidation, and nothing from the removal.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await f.server.store.mutate((db) => {
+      db.event_seq_by_vault[strangerVaultId] = (db.event_seq_by_vault[strangerVaultId] ?? 0) + 1;
+    });
+    await stranger.until(() => stranger.frames().length >= 2);
+    expect(stranger.frames()).toEqual([
+      { event: 'refresh', data: {} },
+      { event: 'invalidate', data: { account: false, vault_ids: [strangerVaultId] } }
+    ]);
     expect((await dashboardDevices(f)).some((row) => row.device_id === f.a.deviceId)).toBe(false);
   });
 });
@@ -1026,10 +1090,11 @@ describe('device lease and vault admission fence over real HTTP', () => {
     const refBefore = await f.server.git.getRef(f.vaultId, refOf(f.a));
     expect(refBefore).not.toBeNull();
 
+    const drainWait = deviceDrainWaiter(f);
     let settled = false;
     const removal = removeOverHttp(baseUrl, f, f.a, { confirmation: phrase(f.a) }).then((response) => { settled = true; return response; });
     await eventually(async () => (await journal(f, f.a)) !== null);
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await drainWait;
     expect(settled).toBe(false);
     expect(await hasDevice(f, f.a)).toBe(true);
     expect(await f.server.git.getRef(f.vaultId, refOf(f.a))).toBe(refBefore);
@@ -1061,12 +1126,15 @@ describe('device lease and vault admission fence over real HTTP', () => {
   });
 
   it.each(['push', 'chunk'] as const)('keeps the fence while the handler of an aborted %s is still running and never deletes the ref early', async (kind) => {
-    const { f, baseUrl } = await started({ deviceRemoval: { drainTimeoutMs: 400 } });
+    const abort = requestAbortObserver((url, methods) =>
+      (methods.includes('POST') && url.endsWith('/sync/push')) ||
+      (methods.includes('PUT') && url.endsWith('/chunks/:chunkIndex')));
+    const { f, baseUrl } = await started({ deviceRemoval: { drainTimeoutMs: 400 }, onRoute: abort.onRoute });
     const refBefore = await f.server.git.getRef(f.vaultId, refOf(f.a));
     expect(refBefore).not.toBeNull();
     const inflight = await startGated(f, baseUrl, kind);
     inflight.request.abort();
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await abort.abortObserved;
     expect(counts(f)).toEqual(held(kind));
     await revoke(f, f.a);
 
@@ -1409,7 +1477,7 @@ describe('phase 2d: fence, grant and ownership hardening', () => {
     const abortObserved = new Promise<void>((resolve) => { seenAbort = resolve; });
     const state = { armed: false, entered: false };
     // The server observes an aborted request as its response socket closing, and settles the request's
-    // fence on that same event, so the gate can wait for the observation instead of guessing with a sleep.
+    // fence on that same event, so the gate can wait for the observation.
     const hook = async (_request: unknown, reply: { raw: { destroyed: boolean; once(event: 'close', listener: () => void): void } }) => {
       if (!state.armed) return;
       state.entered = true;
@@ -1451,7 +1519,8 @@ describe('phase 2d: fence, grant and ownership hardening', () => {
 
   // F1: a non-native thenable handler is tracked like a promise.
   it('keeps the fence while a non-native thenable handler of an aborted request is still pending', async () => {
-    const server = await boot();
+    const abort = requestAbortObserver((url) => url.endsWith('/test-thenable'));
+    const server = await boot({ onRoute: abort.onRoute });
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const state = { entered: false, finished: false };
@@ -1466,7 +1535,7 @@ describe('phase 2d: fence, grant and ownership hardening', () => {
     await eventually(() => state.entered);
     expect(counts(f)).toEqual({ leases: 1, admissions: 1 });
     inflight.abort();
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await abort.abortObserved;
     expect(state.finished).toBe(false);
     expect(counts(f)).toEqual({ leases: 1, admissions: 1 });
 
@@ -1511,8 +1580,9 @@ describe('phase 2d: fence, grant and ownership hardening', () => {
     await drained(f);
 
     gate.release();
-    // Absence check: the hook resumed, so the handler had every chance to run.
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    // The released hook's continuation and the rest of the pipeline are queued microtasks; flushing the
+    // queue shows whether the aborted request would have invoked the handler.
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(spy.runs).toBe(0);
     expect(counts(f)).toEqual({ leases: 0, admissions: 0 });
     await revoke(f, f.a);
