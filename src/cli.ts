@@ -60,7 +60,7 @@ Environment:
                             Error report retention in days (1-90). Defaults to 14.
   OBTS_LOG_LEVEL            Serve JSON-lines level: error|warn|info|debug|silent. Defaults to info.
   OBTS_HOST                 Serve host. Defaults to 0.0.0.0.
-  OBTS_PORT                 Serve port. Defaults to 3000.
+  OBTS_PORT                 Serve port. 0 binds an ephemeral port. Defaults to 3000.
 `;
 
 export async function runCli(
@@ -88,7 +88,7 @@ export async function runCli(
     server = await createObtsServer(configFromEnv(env), log ? { operationalLog: log } : {});
     if (command === 'serve') {
       const host = stringOption(parsed, 'host') ?? env.OBTS_HOST ?? '0.0.0.0';
-      const port = integerOption(parsed, 'port') ?? integerEnv(env.OBTS_PORT, 'OBTS_PORT') ?? 3000;
+      const port = portOption(parsed) ?? portFromEnv(env.OBTS_PORT) ?? 3000;
       await server.app.listen({ host, port });
       const address = server.app.server.address();
       log!.emit('info', 'server_listening', { host, port: typeof address === 'object' && address !== null ? address.port : port, log_level: log!.level });
@@ -485,13 +485,25 @@ function booleanOption(parsed: ParsedArgs, name: string): boolean {
   return value === 'true';
 }
 
-function integerOption(parsed: ParsedArgs, name: string): number | undefined {
-  const value = stringOption(parsed, name);
-  return value === undefined ? undefined : parseInteger(value, name);
+function portOption(parsed: ParsedArgs): number | undefined {
+  const value = stringOption(parsed, 'port');
+  return value === undefined ? undefined : parsePort(value, 'port');
 }
 
-function integerEnv(value: string | undefined, name: string): number | undefined {
-  return value === undefined ? undefined : parseInteger(value, name);
+function portFromEnv(value: string | undefined): number | undefined {
+  return value === undefined ? undefined : parsePort(value, 'OBTS_PORT');
+}
+
+/** Serve port: 0 asks the OS for a free port, whose bound value is reported in `server_listening`. */
+function parsePort(value: string, name: string): number {
+  if (!/^\d+$/u.test(value)) {
+    throw new CliUsageError(`${name} must be a port number between 0 and 65535.`);
+  }
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
+    throw new CliUsageError(`${name} must be a port number between 0 and 65535.`);
+  }
+  return parsed;
 }
 
 function parseBoolean(value: string, name: string): boolean {

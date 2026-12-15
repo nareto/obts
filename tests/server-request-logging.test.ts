@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { connect, createServer } from 'node:net';
+import { connect } from 'node:net';
 import { Script } from 'node:vm';
 import { EventEmitter } from 'node:events';
 
@@ -726,19 +726,6 @@ describe('server request and lifecycle observations', () => {
   });
 });
 
-/**
- * A localhost port that is free right now. The CLI only accepts a concrete port, so the reservation has to
- * be released before `serve` binds it.
- */
-async function freePort(): Promise<number> {
-  const reservation = createServer();
-  await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
-  const address = reservation.address();
-  if (!address || typeof address === 'string') throw new Error('Missing reserved test port');
-  await new Promise<void>((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
-  return address.port;
-}
-
 describe('CLI operational logging boundary', () => {
   it('keeps health/setup JSON stdout pure and rejects invalid serve levels before startup', async () => {
     const root = await mkdtemp(join(tmpdir(), 'obts-cli-log-'));
@@ -763,14 +750,15 @@ describe('CLI operational logging boundary', () => {
     roots.push(root);
     const lines: string[] = [];
     let stderr = '';
-    const port = await freePort();
-    const run = runCli(['serve', '--host', '127.0.0.1', '--port', String(port)], { OBTS_DATA_DIR: join(root, 'data') }, {
+    const run = runCli(['serve', '--host', '127.0.0.1', '--port', '0'], { OBTS_DATA_DIR: join(root, 'data') }, {
       stdout: (line) => lines.push(line), stderr: (line) => { stderr += line; }
     });
     try {
       const listening = await eventually(() => lines.map((line) => JSON.parse(line) as Record<string, unknown>)
         .find((row) => row.event === 'server_listening') ?? false);
-      expect(listening).toMatchObject({ event: 'server_listening', host: '127.0.0.1', port, log_level: 'info' });
+      expect(listening).toMatchObject({ event: 'server_listening', host: '127.0.0.1', log_level: 'info' });
+      expect(listening.port).toEqual(expect.any(Number));
+      expect(listening.port).toBeGreaterThan(0);
       expect(lines.join('')).not.toContain('obts server listening on');
       expect(stderr).toBe('');
     } finally { process.emit('SIGTERM'); }
