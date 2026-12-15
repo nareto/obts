@@ -187,6 +187,90 @@ function withCanvasUid(content, uid, options = {}) {
 }
 
 /**
+ * One tag in the shape `metadata.frontmatter.tags` carries: surrounding
+ * whitespace trimmed and a leading `#` dropped. Obsidian tags hold no spaces, so
+ * a value that still holds whitespace names no tag (null), and neither does an
+ * empty one. `/` nesting such as `space/work` is kept.
+ */
+function normalizeCanvasTag(value) {
+  if (typeof value !== "string") return null;
+  const tag = value.trim().replace(/^#+/u, "").trim();
+  if (!tag || /\s/u.test(tag)) return null;
+  return tag;
+}
+
+/**
+ * Free text as a tag list: whitespace and commas separate tags because no tag
+ * holds a space, each one is normalized, and duplicates are dropped
+ * case-insensitively with the first spelling and the order kept.
+ */
+function parseCanvasTagInput(text) {
+  if (typeof text !== "string") return [];
+  return uniqueCanvasTags(text.split(/[\s,]+/u));
+}
+
+/** Normalized tags with duplicates removed case-insensitively, order kept. */
+function uniqueCanvasTags(tags) {
+  const seen = new Set();
+  const unique = [];
+  for (const value of Array.isArray(tags) ? tags : []) {
+    const tag = normalizeCanvasTag(value);
+    if (!tag) continue;
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(tag);
+  }
+  return unique;
+}
+
+/**
+ * The tags a canvas keeps at `metadata.frontmatter.tags`, read the way the
+ * bridge reads canvas policy metadata: a string splits on commas and whitespace
+ * and an array contributes its string items. Missing metadata or tags is an
+ * empty list; content that is not a canvas JSON object is null.
+ */
+function canvasTags(content) {
+  let document;
+  try {
+    document = JSON.parse(content);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(document)) return null;
+  const metadata = isPlainObject(document.metadata) ? document.metadata : null;
+  const frontmatter = metadata && isPlainObject(metadata.frontmatter) ? metadata.frontmatter : null;
+  const raw = frontmatter ? frontmatter.tags : undefined;
+  if (typeof raw === "string") return parseCanvasTagInput(raw);
+  if (Array.isArray(raw)) return uniqueCanvasTags(raw);
+  return [];
+}
+
+/**
+ * Replaces `metadata.frontmatter.tags` with the normalized tag array (an empty
+ * list included), creating `metadata` and `frontmatter` when missing, and
+ * re-writes the canvas through the same `serializeCanvas` the uid writes use.
+ * Every other field keeps its value: nodes, edges, other metadata keys and
+ * `uid`. Content that is not a canvas JSON object is refused instead of
+ * rewritten.
+ */
+function withCanvasTags(content, tags) {
+  let document;
+  try {
+    document = JSON.parse(content);
+  } catch {
+    throw new ObtsReferenceError("invalid_canvas", "Canvas content is not valid JSON.");
+  }
+  if (!isPlainObject(document)) {
+    throw new ObtsReferenceError("invalid_canvas", "Canvas content must be a JSON object.");
+  }
+  if (!isPlainObject(document.metadata)) document.metadata = {};
+  if (!isPlainObject(document.metadata.frontmatter)) document.metadata.frontmatter = {};
+  document.metadata.frontmatter.tags = uniqueCanvasTags(tags);
+  return serializeCanvas(document);
+}
+
+/**
  * Obsidian's canvas layout, as `canvas.rs::serialize_canvas` writes it: objects
  * are tab-indented with sorted keys, arrays that hold an object or array put one
  * compact element per line, every other value stays inline, and there is no
@@ -737,12 +821,15 @@ module.exports = {
   buildObtsReference,
   canvasNodeEditor,
   canvasNodeIsEditing,
+  canvasTags,
   canvasUid,
   editorPositionsForRange,
   fileUidMetadata,
   isUid,
   markdownUid,
   newUid,
+  normalizeCanvasTag,
+  parseCanvasTagInput,
   parseObtsParams,
   parseObtsReference,
   planDuplicateUids,
@@ -753,6 +840,8 @@ module.exports = {
   serializeCanvas,
   uidAssignmentDecision,
   uidFileKind,
+  uniqueCanvasTags,
+  withCanvasTags,
   withCanvasUid,
   withMarkdownUid
 };

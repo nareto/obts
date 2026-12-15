@@ -42,11 +42,14 @@ const {
   ObtsReferenceError,
   buildObtsReference,
   canvasNodeEditor,
+  canvasTags,
   canvasUid,
   editorPositionsForRange,
   isUid,
   markdownUid,
   newUid,
+  normalizeCanvasTag,
+  parseCanvasTagInput,
   parseObtsParams,
   parseObtsReference,
   planDuplicateUids,
@@ -57,17 +60,22 @@ const {
   serializeCanvas,
   uidAssignmentDecision,
   uidFileKind,
+  uniqueCanvasTags,
+  withCanvasTags,
   withCanvasUid,
   withMarkdownUid
 } = require('../obsidian-plugin/src/uid.cjs') as {
   ObtsReferenceError: new (code: string, message: string) => Error & { code: string };
   buildObtsReference: (reference: { uid?: string; path?: string; lines?: LineRange | { start: number; end: number }; nodes?: string[]; vault?: string }) => string;
   canvasNodeEditor: (node: unknown) => EditorLike | null;
+  canvasTags: (content: string) => string[] | null;
   canvasUid: (content: string) => string | null;
   editorPositionsForRange: (editor: EditorLike, range: LineRange) => { from: EditorPosition; to: EditorPosition } | null;
   isUid: (value: unknown) => boolean;
   markdownUid: (content: string) => string | null;
   newUid: (now?: number, randomBytes?: Uint8Array) => string;
+  normalizeCanvasTag: (value: unknown) => string | null;
+  parseCanvasTagInput: (text: unknown) => string[];
   parseObtsParams: (params: Record<string, string>, options?: { decode?: boolean }) => Reference;
   parseObtsReference: (link: string) => Reference;
   planDuplicateUids: (entries: UidCandidates[]) => { keep: Map<string, string>; reassign: Array<{ path: string; uid: string }> };
@@ -78,6 +86,8 @@ const {
   serializeCanvas: (document: unknown) => string;
   uidAssignmentDecision: (input: AssignmentInput) => { action: 'skip' | 'defer' | 'write'; reason: string };
   uidFileKind: (path: string) => 'md' | 'canvas' | null;
+  uniqueCanvasTags: (tags: unknown) => string[];
+  withCanvasTags: (content: string, tags: string[]) => string;
   withCanvasUid: (content: string, uid: string) => string;
   withMarkdownUid: (content: string, uid: string) => string;
 };
@@ -530,6 +540,81 @@ describe('canvas text selection', () => {
     })).toBeNull();
     expect(canvasNodeEditor({ type: 'text' })).toBeNull();
     expect(canvasNodeEditor(null)).toBeNull();
+  });
+});
+
+describe('canvas tags', () => {
+  const canvasWithTags = (tags: unknown): string => serializeCanvas({
+    nodes: [{ id: 'a1', type: 'text', text: 'A', x: 0, y: 0, width: 200, height: 60 }],
+    edges: [],
+    metadata: {
+      version: '1.0-1.0',
+      frontmatter: tags === undefined
+        ? { uid: UID, created_by: 'mcp_token:example_agent' }
+        : { uid: UID, created_by: 'mcp_token:example_agent', tags }
+    }
+  });
+
+  it('normalizes one tag: trims, drops a leading #, refuses a space and keeps / nesting', () => {
+    expect(normalizeCanvasTag('  #space/work  ')).toBe('space/work');
+    expect(normalizeCanvasTag('# space/work')).toBe('space/work');
+    expect(normalizeCanvasTag('##Inbox')).toBe('Inbox');
+    expect(normalizeCanvasTag('space work')).toBeNull();
+    expect(normalizeCanvasTag('space / work')).toBeNull();
+    expect(normalizeCanvasTag(' # ')).toBeNull();
+    expect(normalizeCanvasTag('')).toBeNull();
+    expect(normalizeCanvasTag(null)).toBeNull();
+    expect(normalizeCanvasTag(42)).toBeNull();
+  });
+
+  it('parses free text into normalized tags, deduplicated case-insensitively in order', () => {
+    expect(parseCanvasTagInput('  #space/work, Inbox\tSPACE/work  inbox ')).toEqual(['space/work', 'Inbox']);
+    expect(parseCanvasTagInput('space/work,space/home')).toEqual(['space/work', 'space/home']);
+    expect(parseCanvasTagInput('one two')).toEqual(['one', 'two']);
+    expect(parseCanvasTagInput('')).toEqual([]);
+    expect(parseCanvasTagInput(undefined)).toEqual([]);
+    expect(uniqueCanvasTags(['#Map', 'map', ' space/work ', '', 7])).toEqual(['Map', 'space/work']);
+  });
+
+  it('reads tags from an array or a string and treats missing metadata as empty', () => {
+    expect(canvasTags(canvasWithTags(['map', '#space/work', 'MAP']))).toEqual(['map', 'space/work']);
+    expect(canvasTags(canvasWithTags('space/old, #inbox'))).toEqual(['space/old', 'inbox']);
+    expect(canvasTags(canvasWithTags([]))).toEqual([]);
+    expect(canvasTags(canvasWithTags(undefined))).toEqual([]);
+    expect(canvasTags('{"nodes":[],"edges":[]}')).toEqual([]);
+    expect(canvasTags('{"nodes":[],"edges":[],"metadata":{"frontmatter":null}}')).toEqual([]);
+    expect(canvasTags('{"nodes":[],"edges":[],"metadata":{"frontmatter":{"tags":["map", 7, null]}}}')).toEqual(['map']);
+    expect(canvasTags('not json')).toBeNull();
+    expect(canvasTags('[]')).toBeNull();
+  });
+
+  it('writes only the tags list and leaves every other field byte-identical', async () => {
+    const before = await fixture('canvas-expected.canvas');
+    const after = withCanvasTags(before, ['map', ' #space/work ', 'MAP']);
+    expect(after).toBe(before.replace('"tags":["map","ai-created"]', '"tags":["map","space/work"]'));
+    const parsed = JSON.parse(after);
+    expect(parsed.metadata.frontmatter.uid).toBe(UID);
+    expect(parsed.metadata.frontmatter.created_by).toBe('mcp_token:example_agent');
+    expect(parsed.nodes).toHaveLength(3);
+    expect(parsed.edges).toHaveLength(1);
+    expect(parsed.x_unknown.kept).toBe(true);
+  });
+
+  it('creates missing metadata and frontmatter and writes an empty array', () => {
+    const bare = '{"nodes":[],"edges":[]}';
+    const added = withCanvasTags(bare, [' #space/work ', 'space/work', 'Inbox']);
+    expect(JSON.parse(added)).toEqual({ nodes: [], edges: [], metadata: { frontmatter: { tags: ['space/work', 'Inbox'] } } });
+    expect(withCanvasTags(bare, [])).toContain('"tags":[]');
+    // A metadata value that is not an object is replaced, as the uid write does.
+    expect(JSON.parse(withCanvasTags('{"nodes":[],"metadata":null,"edges":[]}', ['map'])).metadata.frontmatter.tags).toEqual(['map']);
+  });
+
+  it('rewrites string-valued tags as an array and refuses content that is not a canvas object', () => {
+    const stringTags = serializeCanvas({ nodes: [], edges: [], metadata: { frontmatter: { tags: 'space/old, inbox', uid: UID } } });
+    const updated = withCanvasTags(stringTags, canvasTags(stringTags) ?? []);
+    expect(JSON.parse(updated).metadata.frontmatter).toEqual({ tags: ['space/old', 'inbox'], uid: UID });
+    expect(codeOf(() => withCanvasTags('not json', ['map']))).toBe('invalid_canvas');
+    expect(codeOf(() => withCanvasTags('[]', ['map']))).toBe('invalid_canvas');
   });
 });
 

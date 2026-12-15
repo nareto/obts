@@ -23451,6 +23451,59 @@ var require_uid = __commonJS({
       metadata.frontmatter.uid = uid;
       return serializeCanvas(document2);
     }
+    function normalizeCanvasTag(value) {
+      if (typeof value !== "string") return null;
+      const tag2 = value.trim().replace(/^#+/u, "").trim();
+      if (!tag2 || /\s/u.test(tag2)) return null;
+      return tag2;
+    }
+    function parseCanvasTagInput2(text) {
+      if (typeof text !== "string") return [];
+      return uniqueCanvasTags2(text.split(/[\s,]+/u));
+    }
+    function uniqueCanvasTags2(tags) {
+      const seen = /* @__PURE__ */ new Set();
+      const unique = [];
+      for (const value of Array.isArray(tags) ? tags : []) {
+        const tag2 = normalizeCanvasTag(value);
+        if (!tag2) continue;
+        const key = tag2.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        unique.push(tag2);
+      }
+      return unique;
+    }
+    function canvasTags2(content) {
+      let document2;
+      try {
+        document2 = JSON.parse(content);
+      } catch {
+        return null;
+      }
+      if (!isPlainObject(document2)) return null;
+      const metadata = isPlainObject(document2.metadata) ? document2.metadata : null;
+      const frontmatter = metadata && isPlainObject(metadata.frontmatter) ? metadata.frontmatter : null;
+      const raw = frontmatter ? frontmatter.tags : void 0;
+      if (typeof raw === "string") return parseCanvasTagInput2(raw);
+      if (Array.isArray(raw)) return uniqueCanvasTags2(raw);
+      return [];
+    }
+    function withCanvasTags2(content, tags) {
+      let document2;
+      try {
+        document2 = JSON.parse(content);
+      } catch {
+        throw new ObtsReferenceError("invalid_canvas", "Canvas content is not valid JSON.");
+      }
+      if (!isPlainObject(document2)) {
+        throw new ObtsReferenceError("invalid_canvas", "Canvas content must be a JSON object.");
+      }
+      if (!isPlainObject(document2.metadata)) document2.metadata = {};
+      if (!isPlainObject(document2.metadata.frontmatter)) document2.metadata.frontmatter = {};
+      document2.metadata.frontmatter.tags = uniqueCanvasTags2(tags);
+      return serializeCanvas(document2);
+    }
     function serializeCanvas(document2) {
       const out = [];
       writeCanvasValue(out, document2, 0);
@@ -23864,12 +23917,15 @@ var require_uid = __commonJS({
       buildObtsReference: buildObtsReference2,
       canvasNodeEditor: canvasNodeEditor2,
       canvasNodeIsEditing: canvasNodeIsEditing2,
+      canvasTags: canvasTags2,
       canvasUid: canvasUid2,
       editorPositionsForRange: editorPositionsForRange2,
       fileUidMetadata: fileUidMetadata2,
       isUid: isUid2,
       markdownUid: markdownUid2,
       newUid: newUid2,
+      normalizeCanvasTag,
+      parseCanvasTagInput: parseCanvasTagInput2,
       parseObtsParams: parseObtsParams2,
       parseObtsReference,
       planDuplicateUids: planDuplicateUids2,
@@ -23880,6 +23936,8 @@ var require_uid = __commonJS({
       serializeCanvas,
       uidAssignmentDecision: uidAssignmentDecision2,
       uidFileKind: uidFileKind2,
+      uniqueCanvasTags: uniqueCanvasTags2,
+      withCanvasTags: withCanvasTags2,
       withCanvasUid: withCanvasUid2,
       withMarkdownUid: withMarkdownUid2
     };
@@ -23909,12 +23967,14 @@ var {
   buildObtsReference,
   canvasNodeEditor,
   canvasNodeIsEditing,
+  canvasTags,
   canvasUid,
   editorPositionsForRange,
   fileUidMetadata,
   isUid,
   markdownUid,
   newUid,
+  parseCanvasTagInput,
   parseObtsParams,
   planDuplicateUids,
   readCanvasSelection,
@@ -23922,11 +23982,13 @@ var {
   selectionReferenceRange,
   uidAssignmentDecision,
   uidFileKind,
+  uniqueCanvasTags,
+  withCanvasTags,
   withCanvasUid,
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.1";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.2";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -24228,6 +24290,12 @@ module.exports = class ObtsPlugin extends Plugin {
           void this.copyObtsReference({ file });
         }));
       }));
+      this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+        if (!file || typeof file.path !== "string" || Array.isArray(file.children) || uidFileKind(file.path) !== "canvas") return;
+        menu.addItem((item) => item.setTitle("Edit tags\u2026").setIcon("tags").onClick(() => {
+          void this.editCanvasTags(file);
+        }));
+      }));
       this.registerObsidianProtocolHandler("obts", (params) => this.handleObtsReference(params));
       this.addCommand({
         id: "obts-replace-local-with-server",
@@ -24467,6 +24535,44 @@ module.exports = class ObtsPlugin extends Plugin {
     const next = transform(data);
     if (next !== data) await vault.modify(file, next);
     return next;
+  }
+  /**
+   * "Edit tags…" from a canvas's file menu: reads the tags the canvas carries
+   * at `metadata.frontmatter.tags` and opens the small editor modal. A canvas
+   * that is not valid canvas JSON is reported and left alone.
+   */
+  async editCanvasTags(file) {
+    if (!file || typeof file.path !== "string" || Array.isArray(file.children) || uidFileKind(file.path) !== "canvas") return;
+    let content;
+    try {
+      content = await this.app.vault.read(file);
+    } catch {
+      new Notice(`obts: could not read ${file.path}.`, 1e4);
+      return;
+    }
+    const tags = canvasTags(content);
+    if (tags === null) {
+      new Notice(`obts: ${file.path} is not valid canvas JSON, so its tags cannot be edited.`, 1e4);
+      return;
+    }
+    new ObtsCanvasTagsModal(this.app, this, file, tags).open();
+  }
+  /**
+   * Writes a canvas's edited tags through the same vault write path the uid
+   * code uses (`vault.process`): Obsidian's own write keeps the metadata cache
+   * and an open canvas view coherent with the file, and takes the path gate so
+   * a sync apply never interleaves. Invalid canvas JSON throws inside the
+   * transform, so nothing is written and the notice says why.
+   */
+  async saveCanvasTags(file, tags) {
+    try {
+      await this.writeVaultFile(file, (data) => withCanvasTags(data, tags));
+    } catch (error) {
+      new Notice(`obts: could not save tags to ${file.path}: ${error instanceof Error ? error.message : "the file is not a valid canvas."}`, 15e3);
+      return false;
+    }
+    new Notice(`obts: saved tags on ${file.path}.`, 8e3);
+    return true;
   }
   noteAppliedPaths(paths) {
     for (const filePath of paths || []) {
@@ -36730,6 +36836,74 @@ var ObtsUidConfirmModal = class extends Modal {
     const resolver = this.resolver;
     this.resolver = null;
     if (resolver) resolver(false);
+  }
+};
+var ObtsCanvasTagsModal = class extends Modal {
+  constructor(app, plugin, file, tags) {
+    super(app);
+    this.plugin = plugin;
+    this.file = file;
+    this.tags = uniqueCanvasTags(tags);
+    this.draft = "";
+    this.inputControl = null;
+    this.saving = false;
+  }
+  onOpen() {
+    this.contentEl.addClass("obts-canvas-tags");
+    this.contentEl.createEl("h2", { text: "Edit canvas tags" });
+    this.contentEl.createEl("p", { text: this.file.path, cls: "obts-canvas-tags-path" });
+    this.contentEl.createEl("p", {
+      text: "Saved to metadata.frontmatter.tags on this canvas. Separate added tags with spaces or commas; a leading # is dropped. Use / to nest a tag, such as space/work.",
+      cls: "obts-canvas-tags-summary"
+    });
+    this.listEl = this.contentEl.createDiv({ cls: "obts-canvas-tags-list" });
+    this.renderTags();
+    new Setting(this.contentEl).setName("Add tags").addText((text) => {
+      this.inputControl = text;
+      text.setValue("").onChange((value) => {
+        this.draft = value;
+      });
+    }).addButton((button) => button.setButtonText("Add").onClick(() => this.addDraft()));
+    new Setting(this.contentEl).addButton((button) => button.setButtonText("Save").setCta().onClick(async () => {
+      await this.save();
+    })).addButton((button) => button.setButtonText("Cancel").onClick(() => this.close()));
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+  renderTags() {
+    this.listEl.empty();
+    if (this.tags.length === 0) {
+      this.listEl.createEl("p", { text: "No tags on this canvas.", cls: "obts-canvas-tags-empty" });
+      return;
+    }
+    for (const tag2 of this.tags) {
+      new Setting(this.listEl).setName(tag2).addButton((button) => button.setButtonText("Remove").onClick(() => this.removeTag(tag2)));
+    }
+  }
+  addDraft() {
+    const draft = this.draft;
+    this.draft = "";
+    if (this.inputControl && typeof this.inputControl.setValue === "function") this.inputControl.setValue("");
+    const next = uniqueCanvasTags([...this.tags, ...parseCanvasTagInput(draft)]);
+    if (next.length === this.tags.length) return false;
+    this.tags = next;
+    this.renderTags();
+    return true;
+  }
+  removeTag(tag2) {
+    const next = this.tags.filter((candidate) => candidate.toLowerCase() !== String(tag2).toLowerCase());
+    if (next.length === this.tags.length) return;
+    this.tags = next;
+    this.renderTags();
+  }
+  async save() {
+    if (this.saving) return;
+    this.addDraft();
+    this.saving = true;
+    const saved = await this.plugin.saveCanvasTags(this.file, this.tags);
+    this.saving = false;
+    if (saved) this.close();
   }
 };
 var ObtsOnboardingModal = class extends Modal {

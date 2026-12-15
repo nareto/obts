@@ -59,6 +59,25 @@ Commands:
 - `Add missing uids to notes and canvases`
 - `Copy obts reference`
 
+### Canvas tags
+
+**Edit tags…** in a canvas's file menu (the event Obsidian's file explorer, a
+tab's menu and other plugins trigger) lists the tags the canvas carries at
+`metadata.frontmatter.tags` and saves the edited list back there as an array.
+The value may be a string or an array when the editor opens; the editor lets
+the owner remove a tag and add free text. Added tags are separated by spaces or
+commas, trimmed, with a leading `#` dropped, no space inside a tag, and `/`
+nesting such as `space/work` kept. The saved list keeps its order and drops
+duplicates.
+
+Only the tag list changes: nodes, edges, other metadata keys and the `uid` keep
+their values, and the canvas is re-serialized in the layout the plugin's uid
+writes use. Saving goes through Obsidian's own vault write path
+(`vault.process`), the same path the uid writes use, so an open canvas view
+stays coherent with the file instead of saving an older in-memory copy over it.
+A canvas whose content is not valid JSON is reported with a notice and left
+untouched.
+
 ### UIDs and OBTS references
 
 Every note and canvas carries a uid: frontmatter `uid` for a note,

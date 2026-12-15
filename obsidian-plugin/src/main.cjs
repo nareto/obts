@@ -20,12 +20,14 @@ const {
   buildObtsReference,
   canvasNodeEditor,
   canvasNodeIsEditing,
+  canvasTags,
   canvasUid,
   editorPositionsForRange,
   fileUidMetadata,
   isUid,
   markdownUid,
   newUid,
+  parseCanvasTagInput,
   parseObtsParams,
   planDuplicateUids,
   readCanvasSelection,
@@ -33,6 +35,8 @@ const {
   selectionReferenceRange,
   uidAssignmentDecision,
   uidFileKind,
+  uniqueCanvasTags,
+  withCanvasTags,
   withCanvasUid,
   withMarkdownUid
 } = require("./uid.cjs");
@@ -405,6 +409,16 @@ module.exports = class ObtsPlugin extends Plugin {
           void this.copyObtsReference({ file });
         }));
       }));
+      // A canvas keeps its tags in `metadata.frontmatter.tags`, which Obsidian
+      // gives no editor of its own; Markdown notes already have the Properties
+      // UI. The event is what every file menu (file explorer, a tab's menu and
+      // other plugins) triggers.
+      this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+        if (!file || typeof file.path !== "string" || Array.isArray(file.children) || uidFileKind(file.path) !== "canvas") return;
+        menu.addItem((item) => item.setTitle("Edit tags…").setIcon("tags").onClick(() => {
+          void this.editCanvasTags(file);
+        }));
+      }));
       // obsidian://obts?uid=…&lines=… / &nodes=… / &path=… / &vault=…
       // Obsidian ignores the return value; returning it lets tests await the work.
       this.registerObsidianProtocolHandler("obts", (params) => this.handleObtsReference(params));
@@ -679,6 +693,46 @@ module.exports = class ObtsPlugin extends Plugin {
     const next = transform(data);
     if (next !== data) await vault.modify(file, next);
     return next;
+  }
+
+  /**
+   * "Edit tags…" from a canvas's file menu: reads the tags the canvas carries
+   * at `metadata.frontmatter.tags` and opens the small editor modal. A canvas
+   * that is not valid canvas JSON is reported and left alone.
+   */
+  async editCanvasTags(file) {
+    if (!file || typeof file.path !== "string" || Array.isArray(file.children) || uidFileKind(file.path) !== "canvas") return;
+    let content;
+    try {
+      content = await this.app.vault.read(file);
+    } catch {
+      new Notice(`obts: could not read ${file.path}.`, 10000);
+      return;
+    }
+    const tags = canvasTags(content);
+    if (tags === null) {
+      new Notice(`obts: ${file.path} is not valid canvas JSON, so its tags cannot be edited.`, 10000);
+      return;
+    }
+    new ObtsCanvasTagsModal(this.app, this, file, tags).open();
+  }
+
+  /**
+   * Writes a canvas's edited tags through the same vault write path the uid
+   * code uses (`vault.process`): Obsidian's own write keeps the metadata cache
+   * and an open canvas view coherent with the file, and takes the path gate so
+   * a sync apply never interleaves. Invalid canvas JSON throws inside the
+   * transform, so nothing is written and the notice says why.
+   */
+  async saveCanvasTags(file, tags) {
+    try {
+      await this.writeVaultFile(file, (data) => withCanvasTags(data, tags));
+    } catch (error) {
+      new Notice(`obts: could not save tags to ${file.path}: ${error instanceof Error ? error.message : "the file is not a valid canvas."}`, 15000);
+      return false;
+    }
+    new Notice(`obts: saved tags on ${file.path}.`, 8000);
+    return true;
   }
 
   noteAppliedPaths(paths) {
@@ -14433,6 +14487,91 @@ class ObtsUidConfirmModal extends Modal {
     const resolver = this.resolver;
     this.resolver = null;
     if (resolver) resolver(false);
+  }
+}
+
+/**
+ * The small editor "Edit tags…" opens for a canvas: the tags it carries at
+ * `metadata.frontmatter.tags`, each with a Remove button, plus one free-text
+ * field that adds normalized tags and a Save button that writes the list back
+ * through the plugin's vault write path.
+ */
+class ObtsCanvasTagsModal extends Modal {
+  constructor(app, plugin, file, tags) {
+    super(app);
+    this.plugin = plugin;
+    this.file = file;
+    this.tags = uniqueCanvasTags(tags);
+    this.draft = "";
+    this.inputControl = null;
+    this.saving = false;
+  }
+
+  onOpen() {
+    this.contentEl.addClass("obts-canvas-tags");
+    this.contentEl.createEl("h2", { text: "Edit canvas tags" });
+    this.contentEl.createEl("p", { text: this.file.path, cls: "obts-canvas-tags-path" });
+    this.contentEl.createEl("p", {
+      text: "Saved to metadata.frontmatter.tags on this canvas. Separate added tags with spaces or commas; a leading # is dropped. Use / to nest a tag, such as space/work.",
+      cls: "obts-canvas-tags-summary"
+    });
+    this.listEl = this.contentEl.createDiv({ cls: "obts-canvas-tags-list" });
+    this.renderTags();
+    new Setting(this.contentEl)
+      .setName("Add tags")
+      .addText((text) => {
+        this.inputControl = text;
+        text.setValue("").onChange((value) => { this.draft = value; });
+      })
+      .addButton((button) => button.setButtonText("Add").onClick(() => this.addDraft()));
+    new Setting(this.contentEl)
+      .addButton((button) => button.setButtonText("Save").setCta().onClick(async () => { await this.save(); }))
+      .addButton((button) => button.setButtonText("Cancel").onClick(() => this.close()));
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+
+  renderTags() {
+    this.listEl.empty();
+    if (this.tags.length === 0) {
+      this.listEl.createEl("p", { text: "No tags on this canvas.", cls: "obts-canvas-tags-empty" });
+      return;
+    }
+    for (const tag of this.tags) {
+      new Setting(this.listEl)
+        .setName(tag)
+        .addButton((button) => button.setButtonText("Remove").onClick(() => this.removeTag(tag)));
+    }
+  }
+
+  addDraft() {
+    const draft = this.draft;
+    this.draft = "";
+    if (this.inputControl && typeof this.inputControl.setValue === "function") this.inputControl.setValue("");
+    const next = uniqueCanvasTags([...this.tags, ...parseCanvasTagInput(draft)]);
+    if (next.length === this.tags.length) return false;
+    this.tags = next;
+    this.renderTags();
+    return true;
+  }
+
+  removeTag(tag) {
+    const next = this.tags.filter((candidate) => candidate.toLowerCase() !== String(tag).toLowerCase());
+    if (next.length === this.tags.length) return;
+    this.tags = next;
+    this.renderTags();
+  }
+
+  async save() {
+    if (this.saving) return;
+    // Tags typed but not yet added are part of what the owner sees and means.
+    this.addDraft();
+    this.saving = true;
+    const saved = await this.plugin.saveCanvasTags(this.file, this.tags);
+    this.saving = false;
+    if (saved) this.close();
   }
 }
 
