@@ -2,7 +2,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createObtsServer, type ObtsServer } from '../src/server/app.js';
 import { hashToken, type AuthenticatedDevice } from '../src/server/authService.js';
@@ -17,11 +17,113 @@ const MERGED = REMOTE.replace('last', 'local');
 let commitSequence = 0;
 const roots: string[] = [];
 const servers: ObtsServer[] = [];
+let casePhase: PendingPhase | null = null;
+beforeEach(() => {
+  casePhase = beginPendingPhase('case');
+});
 afterEach(async () => {
   vi.restoreAllMocks();
-  await Promise.all(servers.splice(0).map(async (server) => await server.app.close()));
-  await Promise.all(roots.splice(0).map(async (root) => await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })));
+  try {
+    await Promise.all(servers.splice(0).map(async (server) => await closeServer(server)));
+    await Promise.all(roots.splice(0).map(async (root) => await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })));
+  } finally {
+    if (casePhase !== null) endPendingPhase(casePhase);
+    casePhase = null;
+  }
 });
+
+/**
+ * A case here hung once and took its teardown with it, leaving nothing in the log beyond the hang
+ * guard's timeout. Every await on this path is deliberately unbounded, so this watcher names what is
+ * still running once an awaited step outlives any plausible run: the pending phases and the process
+ * resources still open. It only writes to stderr; it never fails or passes a case, never ends a wait
+ * and never holds the process open.
+ */
+const PENDING_REPORT_AFTER_MS = 60_000;
+
+type PendingPhase = { label: string; startedAt: number };
+const pendingPhases: PendingPhase[] = [];
+let pendingWatcher: NodeJS.Timeout | null = null;
+let reportedPhase: PendingPhase | null = null;
+
+function reportPendingPhase(current: PendingPhase): void {
+  if (current === reportedPhase) return;
+  reportedPhase = current;
+  const phases = pendingPhases.map((phase) => `${phase.label} (${Date.now() - phase.startedAt} ms)`).reverse().join(' <- ');
+  process.stderr.write(`stale-proposal pending phase: ${phases}; active resources: ${JSON.stringify(process.getActiveResourcesInfo())}\n`);
+}
+
+function beginPendingPhase(label: string): PendingPhase {
+  const phase: PendingPhase = { label, startedAt: Date.now() };
+  pendingPhases.push(phase);
+  watchPendingPhases();
+  return phase;
+}
+
+function endPendingPhase(phase: PendingPhase): void {
+  const index = pendingPhases.lastIndexOf(phase);
+  if (index !== -1) pendingPhases.splice(index, 1);
+  stopPendingWatcherWhenIdle();
+}
+
+function watchPendingPhases(): void {
+  if (pendingWatcher !== null) return;
+  pendingWatcher = setInterval(() => {
+    const current = pendingPhases.at(-1);
+    if (current === undefined || Date.now() - current.startedAt < PENDING_REPORT_AFTER_MS) return;
+    try {
+      reportPendingPhase(current);
+    } catch {
+      // A diagnostic report must never change a verdict.
+    }
+  }, 5_000);
+  pendingWatcher.unref();
+}
+
+function stopPendingWatcherWhenIdle(): void {
+  if (pendingPhases.length > 0 || pendingWatcher === null) return;
+  clearInterval(pendingWatcher);
+  pendingWatcher = null;
+  reportedPhase = null;
+}
+
+async function trackPending<T>(label: string, run: () => Promise<T>): Promise<T> {
+  const phase = beginPendingPhase(label);
+  try {
+    return await run();
+  } finally {
+    endPendingPhase(phase);
+  }
+}
+
+/**
+ * app.close() drains the readiness sampler, automatic pack maintenance, transfers, the deletion
+ * lifecycle and finally the metadata store, in that order. Naming the step that is still pending is
+ * what the next occurrence needs, so each teardown call is observed around its own await.
+ */
+async function closeServer(server: ObtsServer): Promise<void> {
+  const observed: Array<() => void> = [];
+  const observe = (target: object, method: string, label: string): void => {
+    const container = target as unknown as Record<string, unknown>;
+    const original = container[method] as (...args: unknown[]) => Promise<unknown>;
+    const hadOwnProperty = Object.hasOwn(container, method);
+    container[method] = async (...args: unknown[]) => await trackPending(label, async () => await original.apply(target, args));
+    observed.push(() => {
+      if (hadOwnProperty) container[method] = original;
+      else delete container[method];
+    });
+  };
+  observe(server.readiness, 'close', 'app.close: readiness.close');
+  observe(server.gitMaintenance, 'whenIdle', 'app.close: gitMaintenance.whenIdle');
+  observe(server.chunkTransfers, 'close', 'app.close: chunkTransfers.close');
+  observe(server.lifecycle, 'close', 'app.close: lifecycle.close');
+  observe(server.store, 'close', 'app.close: store.close');
+  try {
+    await trackPending('app.close', async () => await server.app.close());
+  } finally {
+    for (const restore of observed.reverse()) restore();
+  }
+}
 
 type Fixture = { server: ObtsServer; auth: AuthenticatedDevice; token: string; m0: string };
 type Writes = Record<string, string | Buffer | null>;
@@ -31,7 +133,7 @@ async function operationHistory(server: ObtsServer, vaultId: string) {
 }
 
 async function restart(f: Fixture): Promise<void> {
-  await f.server.app.close();
+  await closeServer(f.server);
   servers.splice(servers.indexOf(f.server), 1);
   f.server = await createObtsServer(f.server.config);
   servers.push(f.server);
@@ -1031,7 +1133,7 @@ describe('immutable admitted base across re-entry', () => {
       };
       return row;
     });
-    await f.server.app.close();
+    await closeServer(f.server);
     servers.splice(servers.indexOf(f.server), 1);
     const restarted = await createObtsServer(f.server.config);
     servers.push(restarted);
@@ -1057,7 +1159,7 @@ describe('immutable admitted base across re-entry', () => {
       delete op.prepared_manifest!.proposal_base;
       delete op.prepared_manifest!.requested_base_commit;
     });
-    await f.server.app.close();
+    await closeServer(f.server);
     servers.splice(servers.indexOf(f.server), 1);
     const restarted = await createObtsServer(f.server.config);
     servers.push(restarted);
@@ -1495,15 +1597,16 @@ describe('explicit rename pair proposals', () => {
     Object.assign(request.manifest, { root_ignore_capability: 'root-ignore-v1', root_ignore_oid: null });
     vi.spyOn(f.server.sync as unknown as { mergeDeviceCommit: () => Promise<PushResult> }, 'mergeDeviceCommit')
       .mockRejectedValueOnce(new Error('simulated interruption after device ref'));
-    await expect(f.server.sync.pushDeviceCommit(f.auth, request.manifest, request.pack)).rejects.toThrow('simulated interruption');
-    await f.server.store.mutate((db) => {
+    await expect(trackPending('pushDeviceCommit (rejected after the device ref)',
+      async () => await f.server.sync.pushDeviceCommit(f.auth, request.manifest, request.pack))).rejects.toThrow('simulated interruption');
+    await trackPending('rename_pairs metadata edit', async () => await f.server.store.mutate((db) => {
       const operation = db.sync_operations.find((row) => row.target_commit === target)!;
       expect(operation.prepared_manifest?.rename_pairs).toBeNull();
       if (optionalMetadata === 'absent') delete operation.prepared_manifest!.rename_pairs;
-    });
+    }));
     vi.restoreAllMocks();
     const merge = vi.spyOn(f.server.sync as unknown as { mergeDeviceCommit: (...args: unknown[]) => Promise<PushResult> }, 'mergeDeviceCommit');
-    await f.server.sync.resumePendingMerges();
+    await trackPending('resumePendingMerges', async () => await f.server.sync.resumePendingMerges());
     expect(merge.mock.calls[0]?.[7]).toMatchObject({ root_ignore_capability: 'root-ignore-v1', root_ignore_oid: null });
     const main = await f.server.git.getRef(f.auth.vault.vault_id, 'refs/heads/main');
     expect(await blob(f, main!, 'note.md')).toBe(LOCAL);
@@ -1670,7 +1773,7 @@ describe('canonical integration fast-forward', () => {
     const prepared = (await f.server.store.snapshot()).sync_operations.find((op) => op.operation_type === 'server_merge');
     expect(prepared).toMatchObject({ status: 'prepared', target_commit: target });
     vi.restoreAllMocks();
-    await f.server.app.close();
+    await closeServer(f.server);
     const restarted = await createObtsServer({ dataDir: f.server.config.dataDir, sessionSecret: 'stale-proposal-test-secret' });
     servers.push(restarted);
     const db = await restarted.store.snapshot();
