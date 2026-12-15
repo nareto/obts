@@ -69,11 +69,15 @@ describe('server-owned readiness sampler', () => {
 
   it('close drains the in-flight run before resolving', async () => {
     const gate = deferred<ReadinessSummary>();
-    const sampler = new ReadinessSampler({ run: async () => await gate.promise });
+    let started!: () => void;
+    const runStarted = new Promise<void>((resolve) => { started = resolve; });
+    const sampler = new ReadinessSampler({ run: async () => { started(); return await gate.promise; } });
     const pending = sampler.sample();
+    await runStarted;
     let closed = false;
     const closing = sampler.close().then(() => { closed = true; });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    // The run is parked on the gate the test holds; flushing microtasks cannot settle close before it.
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(closed).toBe(false);
     gate.resolve(ready());
     await closing;

@@ -18,7 +18,22 @@ const deferred = () => {
   return { promise, resolve };
 };
 
-const nextTurn = async () => await new Promise<void>((resolve) => setImmediate(resolve));
+/**
+ * Resolves when the next storage-lock acquisition is attempted. Installed while the held put already
+ * owns the lock, so that attempt can only be the competing operation parking behind the accounting put.
+ */
+function nextStorageLockAttempt(service: ChunkTransferService): Promise<void> {
+  const target = service as unknown as { withStorageLock: <T>(fn: () => Promise<T>) => Promise<T> };
+  const original = target.withStorageLock.bind(service);
+  let entered!: () => void;
+  const arrived = new Promise<void>((resolve) => { entered = resolve; });
+  target.withStorageLock = async function <T>(fn: () => Promise<T>): Promise<T> {
+    const pending = original(fn);
+    entered();
+    return await pending;
+  };
+  return arrived;
+}
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map(async (root) => await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })));
@@ -32,9 +47,9 @@ describe('transfer accounting serialization', () => {
 
     const put = fixture.service.putChunk(fixture.auth, first, 0, Buffer.from('first chunk'), sha256('first chunk'));
     await fixture.firstImportStarted.promise;
+    const storageLockWait = nextStorageLockAttempt(fixture.service);
     const deletion = fixture.service.deletePush(fixture.auth, second);
-    await nextTurn();
-    await nextTurn();
+    await storageLockWait;
     expect(await exists(join(fixture.config.transferDir, second))).toBe(true);
 
     fixture.releaseFirstImport.resolve();
@@ -52,9 +67,9 @@ describe('transfer accounting serialization', () => {
 
     const put = fixture.service.putChunk(fixture.auth, first, 0, Buffer.from('first chunk'), sha256('first chunk'));
     await fixture.firstImportStarted.promise;
+    const storageLockWait = nextStorageLockAttempt(fixture.service);
     const expired = fixture.service.getPush(fixture.auth, second);
-    await nextTurn();
-    await nextTurn();
+    await storageLockWait;
     expect(await exists(join(fixture.config.transferDir, second))).toBe(true);
 
     fixture.releaseFirstImport.resolve();
@@ -72,17 +87,9 @@ describe('transfer accounting serialization', () => {
 
     const put = fixture.service.putChunk(fixture.auth, first, 0, Buffer.from('first chunk'), sha256('first chunk'));
     await fixture.firstImportStarted.promise;
-    const internal = fixture.service as unknown as { pruneExpired: () => Promise<void> };
-    const originalPrune = internal.pruneExpired.bind(fixture.service);
-    const pruneEntered = deferred();
-    internal.pruneExpired = async () => {
-      pruneEntered.resolve();
-      await originalPrune();
-    };
+    const storageLockWait = nextStorageLockAttempt(fixture.service);
     const create = fixture.service.createPush(fixture.auth, request(fixture.auth, 'accounting-prune-third', 0));
-    await pruneEntered.promise;
-    await nextTurn();
-    await nextTurn();
+    await storageLockWait;
     expect(await exists(join(fixture.config.transferDir, second))).toBe(true);
 
     fixture.releaseFirstImport.resolve();

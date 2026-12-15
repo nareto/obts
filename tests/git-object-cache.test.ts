@@ -30,6 +30,9 @@ const { createGitObjectCache, createImmutableObjectMemo, withGitObjectCaches } =
 
 const roots: string[] = [];
 
+/** Flushes the pending microtask chain of a command that failed synchronously. */
+const flushTurn = async () => await new Promise<void>((resolve) => setImmediate(resolve));
+
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })));
 });
@@ -230,7 +233,7 @@ describe('pack change window', () => {
       }
       return 'read';
     }, {});
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await flushTurn();
     expect(caches).toHaveLength(1);
     end();
     await expect(result).resolves.toBe('read');
@@ -292,7 +295,7 @@ describe('pack change window', () => {
     }, {});
     inner();
     inner();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await flushTurn();
     expect(attempts).toBe(1);
     outer();
     await expect(result).resolves.toBe('read');

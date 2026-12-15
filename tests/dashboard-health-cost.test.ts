@@ -179,20 +179,32 @@ describe('dashboard readiness observation', () => {
     const order: string[] = [];
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
+    let sampleStarted!: () => void;
+    const sampleParked = new Promise<void>((resolve) => { sampleStarted = resolve; });
     const original = f.server.store.snapshotVersioned.bind(f.server.store);
     vi.spyOn(f.server.store, 'snapshotVersioned').mockImplementation(async () => {
+      sampleStarted();
       await gate;
       order.push('sample-finished');
       return await original();
     });
     const sampling = f.server.readiness.sample().catch(() => undefined);
+    await sampleParked;
     const storeClose = f.server.store.close.bind(f.server.store);
     vi.spyOn(f.server.store, 'close').mockImplementation(async () => {
       order.push('store-close');
       await storeClose();
     });
+    const readinessClose = f.server.readiness.close.bind(f.server.readiness);
+    let closeWaiting!: () => void;
+    const readinessClosing = new Promise<void>((resolve) => { closeWaiting = resolve; });
+    f.server.readiness.close = async () => {
+      const pending = readinessClose();
+      closeWaiting();
+      await pending;
+    };
     const closing = f.server.app.close();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await readinessClosing;
     expect(order).toEqual([]);
     release();
     await closing;
