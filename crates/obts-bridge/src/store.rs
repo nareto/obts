@@ -3135,6 +3135,12 @@ impl VaultStore {
         path: &str,
         now: DateTime<Utc>,
     ) -> Result<NewNoteRequest, WriteError> {
+        if request.resolve_file_type()? == NewNoteFileType::Other {
+            return Err(WriteError::InvalidCreate {
+                reason: "a file the bridge does not parse is created through the opaque write path"
+                    .to_string(),
+            });
+        }
         validate_create_template_reference(&request)?;
         validate_created_file_content(request.file_type, &request.content)?;
         let note = policy_note_from_create_request(&request, path, now)?;
@@ -3247,6 +3253,13 @@ impl VaultStore {
         request: NewNoteRequest,
         now: DateTime<Utc>,
     ) -> Result<PreparedVaultWrite, WriteError> {
+        let mut request = request;
+        if request.resolve_file_type()? == NewNoteFileType::Other {
+            return Err(WriteError::InvalidCreate {
+                reason: "a file the bridge does not parse is created through the opaque write path"
+                    .to_string(),
+            });
+        }
         let path = self.validate_new_note_write_at(&request, now).await?;
         validate_created_file_content(request.file_type, &request.content)?;
         let note = if request.file_type.is_markdown() {
@@ -4085,6 +4098,12 @@ impl VaultStore {
         mut request: NewNoteRequest,
         now: DateTime<Utc>,
     ) -> Result<NewNoteResponse, WriteError> {
+        if request.resolve_file_type()? == NewNoteFileType::Other {
+            return Err(WriteError::InvalidCreate {
+                reason: "a file the bridge does not parse is created through the opaque write path"
+                    .to_string(),
+            });
+        }
         let path = self.validate_new_note_write_at(&request, now).await?;
         validate_create_template_reference(&request)?;
         validate_created_file_content(request.file_type, &request.content)?;

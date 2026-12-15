@@ -789,7 +789,18 @@ impl VaultBridgeService {
         auth: &AuthContext,
         request: NewNoteRequest,
     ) -> Result<NewNoteResponse, ServiceError> {
-        let request = self.resolve_template_id(auth, request).await?;
+        let mut request = request;
+        let requested = request.effective_file_type().map_err(ServiceError::Write)?;
+        if requested == NewNoteFileType::Other {
+            return self.create_opaque_vault_file(auth, request).await;
+        }
+        request.file_type = requested;
+        let mut request = self.resolve_template_id(auth, request).await?;
+        let file_type = request.effective_file_type().map_err(ServiceError::Write)?;
+        if file_type == NewNoteFileType::Other {
+            return self.create_opaque_vault_file(auth, request).await;
+        }
+        request.file_type = file_type;
         let deadline = self.write_deadline();
         let _vault_write_guard = self.write_guard(deadline).await?;
         let now = Utc::now();
@@ -1056,10 +1067,18 @@ impl VaultBridgeService {
     ) -> Result<NewNoteResponse, ServiceError> {
         // A file the bridge does not parse takes the byte-oriented path: no
         // metadata, no validation and no projection.
-        if request.effective_file_type().map_err(ServiceError::Write)? == NewNoteFileType::Other {
+        let mut request = request;
+        let requested = request.effective_file_type().map_err(ServiceError::Write)?;
+        if requested == NewNoteFileType::Other {
             return self.create_opaque_vault_file(auth, request).await;
         }
-        let request = self.resolve_template_id(auth, request).await?;
+        request.file_type = requested;
+        let mut request = self.resolve_template_id(auth, request).await?;
+        let file_type = request.effective_file_type().map_err(ServiceError::Write)?;
+        if file_type == NewNoteFileType::Other {
+            return self.create_opaque_vault_file(auth, request).await;
+        }
+        request.file_type = file_type;
         let deadline = self.write_deadline();
         let _vault_write_guard = self.write_guard(deadline).await?;
         let now = Utc::now();
@@ -11030,6 +11049,54 @@ mod opaque_file_tests {
             .await
             .unwrap();
         assert_eq!(created.file_type, NewNoteFileType::Md);
+    }
+
+    #[tokio::test]
+    async fn exact_path_extension_decides_created_file_kind() {
+        let fixture = fixture(full_policy()).await;
+        std::fs::create_dir_all(fixture.root.path().join("Notes")).unwrap();
+        let markdown = "# Not a canvas\n\nBody.\n";
+        for error in [
+            fixture
+                .service
+                .create_vault_file(&fixture.auth, write_request("Notes/Plan.canvas", markdown))
+                .await
+                .unwrap_err(),
+            fixture
+                .service
+                .create_note(&fixture.auth, write_request("Notes/Plan.canvas", markdown))
+                .await
+                .unwrap_err(),
+        ] {
+            match error {
+                ServiceError::Write(crate::new_note::WriteError::InvalidCreate { reason }) => {
+                    assert!(reason.contains("canvas"), "{reason}");
+                }
+                other => panic!("expected an invalid canvas refusal, got {other}"),
+            }
+        }
+        assert!(!fixture.root.path().join("Notes/Plan.canvas").exists());
+
+        let created = fixture
+            .service
+            .create_vault_file(
+                &fixture.auth,
+                write_request("Notes/Plan.canvas", r#"{"nodes":[],"edges":[]}"#),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.file_type, NewNoteFileType::Canvas);
+        assert!(!created.indexed_as_note);
+
+        let mut markdown_request = write_request("Notes/Note.md", "# Note\n");
+        markdown_request.file_type = NewNoteFileType::Canvas;
+        let created = fixture
+            .service
+            .create_vault_file(&fixture.auth, markdown_request)
+            .await
+            .unwrap();
+        assert_eq!(created.file_type, NewNoteFileType::Md);
+        assert!(created.indexed_as_note);
     }
 
     #[tokio::test]

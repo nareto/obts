@@ -176,7 +176,7 @@ New-file names are generated from the request `title` through `new_note.path_tem
 
 Bridge writes Markdown, Bases and JSON Canvas (`file_type: canvas`) files as parsed formats. Canvas policy metadata lives in `metadata.frontmatter` (`tags`, `created_by`, `created`), so an agent can edit a canvas it created under the same owner and `ai-created` rules as a note. Created canvases are re-serialized with sorted keys and one node or edge per line; edits are stored verbatim but must stay valid JSON Canvas and keep the owner and protected tags.
 
-`create_vault_file` also takes an optional exact `path` instead of a generated name. Its parent folder must already exist (create it with `folders.create`, possibly in the same batch), it is mutually exclusive with `folder`, and the path's own extension decides the file type, so `file_type` only applies to a generated name.
+`create_vault_file` also takes an optional exact `path` instead of a generated name. Its parent folder must already exist (create it with `folders.create`, possibly in the same batch), it is mutually exclusive with `folder`, and the path's own extension decides the file type, so `file_type` only applies to a generated name. A request whose `file_type` disagrees with the exact path is validated and created as the path's kind: Markdown content at a `.canvas` path is refused as invalid JSON Canvas, and canvas content at a `.md` path is created as Markdown.
 
 ### Opaque files
 

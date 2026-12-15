@@ -476,6 +476,15 @@ impl NewNoteRequest {
         }
     }
 
+    /// Resolves `file_type` to the kind the destination names: an exact
+    /// `path`'s extension decides, while a generated name keeps the requested
+    /// managed kind.
+    pub fn resolve_file_type(&mut self) -> Result<NewNoteFileType, WriteError> {
+        let file_type = self.effective_file_type()?;
+        self.file_type = file_type;
+        Ok(file_type)
+    }
+
     /// The bytes `content` stands for, decoded by `content_encoding`.
     pub fn content_bytes(&self) -> Result<Vec<u8>, WriteError> {
         self.content_encoding
