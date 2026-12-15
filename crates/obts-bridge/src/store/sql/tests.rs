@@ -1849,6 +1849,112 @@ async fn postgres_failed_block_batch_retains_cursor_and_revert_replays() {
 
 #[tokio::test]
 #[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_projection_replaces_stale_note_rows_for_non_note_paths() {
+    let f = Fixture::new().await;
+    let source = f.service.filesystem.as_ref().unwrap();
+    let path = "Notes/Plan.canvas";
+    std::fs::create_dir_all(f.root.path().join("Notes")).unwrap();
+    let markdown = "---\ntags: [stale]\n---\n# Plan\n\nStale body [[Target.md]]\n";
+    std::fs::write(f.root.path().join(path), markdown).unwrap();
+    let file = source.read(path).await.unwrap();
+    let revision = file.revision.clone();
+    let created_at = file.created_at;
+    let updated_at = file.updated_at;
+    drop(file);
+
+    // A path once projected as Markdown leaves note-derived rows behind.
+    let projected = f
+        .service
+        .store
+        .project_filesystem_file(RecoveredVaultFileState {
+            path: path.to_string(),
+            content: markdown.to_string(),
+            file_type: NewNoteFileType::Md,
+            couchdb_rev: revision.clone(),
+            created_at,
+            updated_at,
+        })
+        .await
+        .unwrap();
+    assert_eq!(projected.state(), "applied");
+    let stale: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM notes WHERE id=$1)+(SELECT count(*) FROM blocks WHERE note_id=$1)+(SELECT count(*) FROM tags WHERE note_id=$1)+(SELECT count(*) FROM links WHERE source_id=$1)",
+    )
+    .bind(path)
+    .fetch_one(&f.service.store.db().pool)
+    .await
+    .unwrap();
+    assert!(stale > 0, "the stale Markdown projection must exist first");
+
+    // The `.canvas` extension decides the kind: the invalid canvas content is
+    // still non-note projection, and the stale note rows no longer block it.
+    let projected = f
+        .service
+        .store
+        .project_filesystem_file(RecoveredVaultFileState {
+            path: path.to_string(),
+            content: markdown.to_string(),
+            file_type: NewNoteFileType::Canvas,
+            couchdb_rev: revision.clone(),
+            created_at,
+            updated_at,
+        })
+        .await
+        .unwrap();
+    assert_eq!(projected.state(), "applied");
+    let stale: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM notes WHERE id=$1)+(SELECT count(*) FROM blocks WHERE note_id=$1)+(SELECT count(*) FROM tags WHERE note_id=$1)+(SELECT count(*) FROM links WHERE source_id=$1)",
+    )
+    .bind(path)
+    .fetch_one(&f.service.store.db().pool)
+    .await
+    .unwrap();
+    assert_eq!(stale, 0);
+    let complete: bool =
+        sqlx::query_scalar("SELECT projection_complete FROM vault_files WHERE path=$1")
+            .bind(path)
+            .fetch_one(&f.service.store.db().pool)
+            .await
+            .unwrap();
+    assert!(complete);
+    assert_eq!(
+        f.service.store.sql_revisions().await.unwrap().get(path),
+        Some(&revision)
+    );
+
+    // The reverse transition still works: a canvas-projected path projects as a
+    // Markdown note with its derived rows.
+    let projected = f
+        .service
+        .store
+        .project_filesystem_file(RecoveredVaultFileState {
+            path: path.to_string(),
+            content: markdown.to_string(),
+            file_type: NewNoteFileType::Md,
+            couchdb_rev: revision.clone(),
+            created_at,
+            updated_at,
+        })
+        .await
+        .unwrap();
+    assert_eq!(projected.state(), "applied");
+    let note_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM notes WHERE id=$1")
+        .bind(path)
+        .fetch_one(&f.service.store.db().pool)
+        .await
+        .unwrap();
+    assert_eq!(note_rows, 1);
+    let block_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM blocks WHERE note_id=$1")
+        .bind(path)
+        .fetch_one(&f.service.store.db().pool)
+        .await
+        .unwrap();
+    assert!(block_rows > 0);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
 async fn postgres_markdown_export_pages_all_policy_visible_files_and_weak_etags() {
     let f = Fixture::new().await;
     for i in 0..520 {

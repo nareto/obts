@@ -231,6 +231,18 @@ impl VaultStore {
                 }
                 writer.cleanup(&write.path, Some(block_count as i32)).await?;
                 expected += 2 + tags.len() as i64 + targets.len() as i64 + block_count as i64;
+            } else {
+                // A path can carry note-derived rows from an earlier projection
+                // under another kind (for example Markdown content once written
+                // to a `.canvas` path). The non-note manifest counts none of
+                // them, so remove them before publishing the file.
+                writer.cleanup(&write.path, None).await?;
+                writer
+                    .row(
+                        "DELETE FROM notes WHERE id=$1",
+                        Parameters::default().bind(&write.path)?,
+                    )
+                    .await?;
             }
             writer.flush().await?;
             let affected = writer.row("UPDATE vault_files SET projection_complete=TRUE,projected_row_count=$3 WHERE path=$1 AND couchdb_rev=$2 AND $3=1+(SELECT count(*)*2 FROM notes WHERE id=$1 AND couchdb_rev=$2 AND lexical_title IS NOT NULL AND lexical_plaintext IS NOT NULL)+(SELECT count(*) FROM tags WHERE note_id=$1)+(SELECT count(*) FROM links WHERE source_id=$1)+(SELECT count(*) FROM blocks WHERE note_id=$1)+(SELECT count(*) FROM note_attachments WHERE source_id=$1)",
