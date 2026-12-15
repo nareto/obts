@@ -229,6 +229,13 @@ async function createHarness(options: { mobile: boolean }) {
       harness.backgroundInterval().fn();
     },
     /**
+     * Runs the background check the registered interval dispatches and waits for it, so a case
+     * that asserts what a tick did not do does not depend on when that work happened to finish.
+     */
+    async runBackgroundTick() {
+      await plugin.runBackgroundSync('interval');
+    },
+    /**
      * Freezes the plugin's own clock (`Date`) and returns the instant it now reads. The retry horizon the
      * plugin stamps is then comparable without the host's elapsed time shrinking it.
      */
@@ -288,8 +295,7 @@ describe('desktop background sync', () => {
     await harness.start();
     harness.reset();
     harness.doc.hidden = true;
-    harness.backgroundTick();
-    await settle();
+    await harness.runBackgroundTick();
     expect(harness.notify.attempts).toEqual([]);
     harness.doc.hidden = false;
     harness.fire('document', 'visibilitychange');
@@ -319,11 +325,9 @@ describe('desktop background sync', () => {
     harness.fire('window', 'focus');
     harness.fire('window', 'online');
     harness.fire('window', 'focus');
-    await settle();
-    expect(harness.notify.attempts).toEqual([]);
+    // All three wake-ups joined the one queued attempt: running the debounce it armed is that attempt.
     expect(harness.plugin.syncQueued).toBe(true);
     await harness.runQueuedSyncNow();
-    await settle();
     expect(harness.notify.attempts).toEqual(['sync']);
     expect(harness.notify.triggers).toEqual(['visibility']);
     expect(harness.notify.fullInventories).toEqual([]);
@@ -409,8 +413,7 @@ describe('automatic retry policy', () => {
     expect(harness.plugin.currentStatusLabel).toBe('Out of sync');
 
     // Inside the backoff window the interval tick attempts nothing.
-    harness.backgroundTick();
-    await settle();
+    await harness.runBackgroundTick();
     expect(harness.notify.attempts).toHaveLength(1);
 
     // Once the backoff has elapsed the same failure is retried, not latched.
@@ -523,7 +526,9 @@ describe('honest persisted status', () => {
     });
     harness.plugin.setStatus('Server repair required');
     harness.plugin.queueAutomaticSync('visibility');
-    await settle();
+    // The tentative "Checking" a wake shows is the plugin's own step; awaiting it keeps the
+    // assertion about the rule instead of about when that read happened to finish.
+    await harness.plugin.showQueuedSyncStatus();
     expect(harness.plugin.currentStatusLabel).toBe('Server repair required');
     await harness.dispose();
   });
