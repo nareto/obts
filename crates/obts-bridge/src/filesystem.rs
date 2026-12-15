@@ -1341,7 +1341,23 @@ impl FilesystemSource {
     /// are not UTF-8 decoded and the file is verified unchanged across the
     /// read, like a text read.
     pub async fn read_bytes(&self, path: &str, limit: u64) -> Result<AssetFile, FilesystemError> {
-        let lease = self.acquire_body_lease().await?;
+        self.read_bytes_with_lease(path, limit, None).await
+    }
+
+    /// Reads one image attachment under an operation's existing body lease when
+    /// it has one, so a file read that also returns its embedded images uses
+    /// one body slot for both instead of taking a second while holding the
+    /// first.
+    pub(crate) async fn read_bytes_with_lease(
+        &self,
+        path: &str,
+        limit: u64,
+        lease: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> Result<AssetFile, FilesystemError> {
+        let lease = match lease {
+            Some(lease) => Some(lease),
+            None => self.acquire_body_lease().await?,
+        };
         let target = self.safe_asset_target(path)?;
         let path = normalize_relative_path(path)?;
         tokio::task::spawn_blocking(move || {

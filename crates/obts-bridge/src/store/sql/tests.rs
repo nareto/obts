@@ -329,6 +329,9 @@ async fn postgres_canvas_policy_columns_gate_agent_edits() {
     );
     let file = f.service.get_vault_file(&agent, &created.id).await.unwrap();
     let moved = file.content.replace(r#""x":0"#, r#""x":240"#);
+    let revision = file.revision.clone();
+    // The read owns the fixture's one body slot until its response is dropped.
+    drop(file);
     let replace = |revision: String, content: String| UpdateNoteRequest {
         content_encoding: Default::default(),
         content: Some(content),
@@ -342,7 +345,7 @@ async fn postgres_canvas_policy_columns_gate_agent_edits() {
             .edit_vault_file(
                 &other,
                 &created.id,
-                replace(file.revision.clone(), moved.clone())
+                replace(revision.clone(), moved.clone())
             )
             .await,
         Err(ServiceError::Write(WriteError::PolicyDenied { .. }))
@@ -353,7 +356,7 @@ async fn postgres_canvas_policy_columns_gate_agent_edits() {
                 &agent,
                 &created.id,
                 replace(
-                    file.revision.clone(),
+                    revision.clone(),
                     moved.replace("\"ai-created\"", "\"mine\"")
                 )
             )
@@ -364,11 +367,10 @@ async fn postgres_canvas_policy_columns_gate_agent_edits() {
         .edit_vault_file(
             &agent,
             &created.id,
-            replace(file.revision.clone(), moved.clone()),
+            replace(revision.clone(), moved.clone()),
         )
         .await
         .unwrap();
-    drop(file);
     f.project().await;
     let edited = f.service.get_vault_file(&agent, &created.id).await.unwrap();
     assert_eq!(edited.content, moved);
@@ -3404,6 +3406,8 @@ async fn postgres_uid_references_resolve_projected_files_and_report_uid_on_reads
     assert_eq!(resolved.id.as_str(), "Areas/Project/Plan.md");
     let note = f.service.get_note(&admin(), &resolved.id).await.unwrap();
     assert_eq!(note.uid.as_deref(), Some(note_uid));
+    // The read owns the fixture's one body slot until its response is dropped.
+    drop(note);
 
     let resolved = f
         .service
@@ -3589,20 +3593,39 @@ async fn postgres_include_images_returns_canvas_images_and_node_scoping() {
         .resolve_file_reference(&admin(), "Areas/Board.canvas")
         .await
         .unwrap();
-    let read = f
-        .service
-        .read_vault_file(
+    let read = tokio::time::timeout(
+        HANG_GUARD,
+        f.service.read_vault_file(
             &admin(),
             resolved,
             crate::service::VaultFileReadOptions {
                 include_content: false,
                 include_images: true,
             },
-        )
-        .await
-        .unwrap();
+        ),
+    )
+    .await
+    .expect("an include-images read must not wait for a second body slot")
+    .unwrap();
     assert_eq!(read.read.images.len(), 2);
     assert_eq!(read.image_blocks.len(), 2);
+    assert_eq!(
+        f.service
+            .filesystem
+            .as_ref()
+            .unwrap()
+            .available_body_slots(),
+        0
+    );
+    drop(read);
+    assert_eq!(
+        f.service
+            .filesystem
+            .as_ref()
+            .unwrap()
+            .available_body_slots(),
+        1
+    );
 
     let resolved = f
         .service
@@ -3612,18 +3635,20 @@ async fn postgres_include_images_returns_canvas_images_and_node_scoping() {
         )
         .await
         .unwrap();
-    let read = f
-        .service
-        .read_vault_file(
+    let read = tokio::time::timeout(
+        HANG_GUARD,
+        f.service.read_vault_file(
             &admin(),
             resolved,
             crate::service::VaultFileReadOptions {
                 include_content: false,
                 include_images: true,
             },
-        )
-        .await
-        .unwrap();
+        ),
+    )
+    .await
+    .expect("a node-scoped include-images read must not wait for a second body slot")
+    .unwrap();
     assert_eq!(
         read.read
             .images
@@ -3632,6 +3657,63 @@ async fn postgres_include_images_returns_canvas_images_and_node_scoping() {
             .collect::<Vec<_>>(),
         vec!["Attachments/Second.png"]
     );
+    drop(read);
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic PostgreSQL; run explicitly with --ignored"]
+async fn postgres_include_images_reads_attachments_under_the_file_body_slot() {
+    let f = Fixture::new().await;
+    std::fs::create_dir_all(f.root.path().join("Attachments")).unwrap();
+    std::fs::write(f.root.path().join("Attachments/Photo.png"), tiny_png()).unwrap();
+    std::fs::write(
+        f.root.path().join("Note.md"),
+        "# Note\n\n![[Attachments/Photo.png]]\n",
+    )
+    .unwrap();
+    f.project().await;
+    let resolved = f
+        .service
+        .resolve_file_reference(&admin(), "Note.md")
+        .await
+        .unwrap();
+    // The read holds the fixture's one body slot for its response and reuses
+    // it for the attachment; acquiring a second slot would never return.
+    let read = tokio::time::timeout(
+        HANG_GUARD,
+        f.service.read_vault_file(
+            &admin(),
+            resolved,
+            crate::service::VaultFileReadOptions {
+                include_content: false,
+                include_images: true,
+            },
+        ),
+    )
+    .await
+    .expect("an include-images read must not wait for a second body slot")
+    .unwrap();
+    assert_eq!(read.read.images.len(), 1);
+    assert_eq!(read.image_blocks.len(), 1);
+    assert_eq!(
+        f.service
+            .filesystem
+            .as_ref()
+            .unwrap()
+            .available_body_slots(),
+        0,
+        "the response holds one operation lease, not an extra attachment slot"
+    );
+    drop(read);
+    assert_eq!(
+        f.service
+            .filesystem
+            .as_ref()
+            .unwrap()
+            .available_body_slots(),
+        1
+    );
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -3795,6 +3877,8 @@ async fn postgres_created_files_receive_a_uid_that_reads_return() {
         .await
         .unwrap();
     assert_eq!(file.uid.as_deref(), Some(uid.as_str()));
+    // The read owns the fixture's one body slot; the canvas create below needs it.
+    drop(file);
     let resolved = f
         .service
         .resolve_file_reference(&admin(), &uid)

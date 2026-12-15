@@ -3659,8 +3659,10 @@ impl VaultBridgeService {
                 collection.denied += 1;
                 continue;
             }
+            // The file's own read already owns the operation's body slot; the
+            // attachments are read one at a time under that same lease.
             let asset = match filesystem
-                .read_bytes(&target, config.max_source_bytes)
+                .read_bytes_with_lease(&target, config.max_source_bytes, file._body_lease.clone())
                 .await
             {
                 Ok(asset) => asset,
