@@ -135,7 +135,7 @@ async function operationHistory(server: ObtsServer, vaultId: string) {
 async function restart(f: Fixture): Promise<void> {
   await closeServer(f.server);
   servers.splice(servers.indexOf(f.server), 1);
-  f.server = await createObtsServer(f.server.config);
+  f.server = await createObtsServer(f.server.config, { readiness: { autoStart: false } });
   servers.push(f.server);
   f.auth = await f.server.auth.authenticateDevice(`Bearer ${f.token}`, f.auth.vault.vault_id);
 }
@@ -232,7 +232,7 @@ async function fixture(initial: Writes = { 'note.md': BASE, 'image.png': Buffer.
   const root = await mkdtemp(join(tmpdir(), 'obts-stale-proposal-'));
   roots.push(root);
   const server = await createObtsServer({ dataDir: join(root, 'data'), sessionSecret: 'stale-proposal-test-secret',
-    ...(options.gitBaseline ? { gitBinary: await baselineGit(root) } : {}) });
+    ...(options.gitBaseline ? { gitBinary: await baselineGit(root) } : {}) }, { readiness: { autoStart: false } });
   servers.push(server);
   const setup = await server.app.inject({ method: 'POST', url: '/api/v1/setup', payload: { username: 'owner', password: 'test-password-with-entropy' } });
   expect(setup.statusCode).toBe(201);
@@ -1135,7 +1135,7 @@ describe('immutable admitted base across re-entry', () => {
     });
     await closeServer(f.server);
     servers.splice(servers.indexOf(f.server), 1);
-    const restarted = await createObtsServer(f.server.config);
+    const restarted = await createObtsServer(f.server.config, { readiness: { autoStart: false } });
     servers.push(restarted);
     const recovered = (await operationHistory(restarted, f.auth.vault.vault_id)).find((row) => row.operation_id === operation.operation_id);
     expect(recovered).toMatchObject({
@@ -1161,7 +1161,7 @@ describe('immutable admitted base across re-entry', () => {
     });
     await closeServer(f.server);
     servers.splice(servers.indexOf(f.server), 1);
-    const restarted = await createObtsServer(f.server.config);
+    const restarted = await createObtsServer(f.server.config, { readiness: { autoStart: false } });
     servers.push(restarted);
     const main = await f.server.git.getRef(f.auth.vault.vault_id, 'refs/heads/main');
     expect(main).not.toBe(c);
@@ -1774,7 +1774,8 @@ describe('canonical integration fast-forward', () => {
     expect(prepared).toMatchObject({ status: 'prepared', target_commit: target });
     vi.restoreAllMocks();
     await closeServer(f.server);
-    const restarted = await createObtsServer({ dataDir: f.server.config.dataDir, sessionSecret: 'stale-proposal-test-secret' });
+    const restarted = await createObtsServer({ dataDir: f.server.config.dataDir, sessionSecret: 'stale-proposal-test-secret' },
+      { readiness: { autoStart: false } });
     servers.push(restarted);
     const db = await restarted.store.snapshot();
     expect(db.vaults[0]?.current_main).toBe(target);
