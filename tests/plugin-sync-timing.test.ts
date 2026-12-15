@@ -115,7 +115,28 @@ describe('sync timing delivery from the Obsidian plugin', () => {
     client.context.__clock = { now: 1_000_000 };
     // Manual clock and ticks keep the suspension accounting deterministic.
     vm.runInContext('Date.now = () => __clock.now; setInterval = () => 0; clearInterval = () => undefined', client.context);
-    return { ...client, posted, clock: client.context.__clock as { now: number } };
+    // A finished attempt reaches the plugin only through these two entry points: the client
+    // hands it to `recordSyncTiming` once it has read the state, and `flushSyncTiming` is the
+    // delivery a batched attempt waits for. Recording both lets a case await the plugin's own
+    // decision and any delivery it starts.
+    let sinkCalls = 0;
+    const flushes: Array<Promise<void>> = [];
+    const recordSyncTiming = client.plugin.recordSyncTiming as (...args: unknown[]) => unknown;
+    client.plugin.recordSyncTiming = function (this: unknown, ...args: unknown[]) {
+      sinkCalls += 1;
+      return recordSyncTiming.apply(this, args);
+    };
+    const flushSyncTiming = client.plugin.flushSyncTiming as (...args: unknown[]) => Promise<void>;
+    client.plugin.flushSyncTiming = function (this: unknown, ...args: unknown[]) {
+      const started = flushSyncTiming.apply(this, args);
+      flushes.push(started);
+      return started;
+    };
+    const timing = {
+      get sinkCalls() { return sinkCalls; },
+      async drain() { await Promise.all(flushes.splice(0)); }
+    };
+    return { ...client, posted, clock: client.context.__clock as { now: number }, timing };
   }
 
   it('sends one batch for a foreground sync with phase, hidden and suspension accounting', async () => {
@@ -202,11 +223,28 @@ describe('sync timing delivery from the Obsidian plugin', () => {
     await waitUntil(() => client.posted.length === 1);
     await waitUntil(() => client.plugin.syncTimingUnsupported === true);
 
+    // The client hands the finished attempt to the plugin's sink only once it has read the
+    // state, so the case awaits that decision and every delivery the plugin then starts.
+    const sinksBefore = client.timing.sinkCalls;
     expect(client.plugin.beginSync('Sync now', 'user')).toBe(true);
     client.core.noteSyncTimingApplyMode('full');
     client.plugin.endSync(true);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await waitUntil(() => client.timing.sinkCalls === sinksBefore + 1);
+    await client.timing.drain();
+    expect(client.plugin.pendingSyncTiming).toEqual([]);
     expect(client.posted).toHaveLength(1);
+    // Opting in again re-arms delivery, and the batch it then sends carries only the attempt made
+    // after that: the attempt recorded while the format was rejected was never queued.
+    await client.plugin.setDiagnosticSharing(false);
+    await client.plugin.setDiagnosticSharing(true);
+    expect(client.plugin.beginSync('Background sync', 'interval')).toBe(true);
+    client.core.noteSyncTimingApplyMode('ref_only');
+    client.plugin.endSync(true);
+    await waitUntil(() => client.plugin.pendingSyncTiming.length === 1);
+    await client.plugin.flushSyncTiming();
+    expect(client.posted).toHaveLength(2);
+    expect(client.posted[1]!.attempts).toHaveLength(1);
+    expect(client.posted[1]!.attempts[0]).toMatchObject({ trigger: 'interval', apply_mode: 'ref_only' });
     expect(client.plugin.pendingSyncTiming).toEqual([]);
     expect(client.notices.join(' ')).not.toContain('invalid_request');
   });
@@ -223,11 +261,26 @@ describe('sync timing delivery from the Obsidian plugin', () => {
   it('sends nothing while diagnostic sharing is not opted in', async () => {
     const client = await fixture();
     await client.plugin.setDiagnosticSharing(false);
+    const sinksBefore = client.timing.sinkCalls;
     expect(client.plugin.beginSync('Sync now', 'user')).toBe(true);
     client.core.noteSyncTimingApplyMode('full');
     client.plugin.endSync(true);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    // With sharing off the plugin is never handed the attempt and nothing is batched, which is
+    // the rule itself rather than how long the case happened to wait.
+    expect(client.timing.sinkCalls).toBe(sinksBefore);
+    await client.timing.drain();
     expect(client.posted).toHaveLength(0);
+    expect(client.plugin.pendingSyncTiming).toEqual([]);
+    // Opting in afterwards delivers the attempt made then and nothing from before it.
+    await client.plugin.setDiagnosticSharing(true);
+    expect(client.plugin.beginSync('Background sync', 'interval')).toBe(true);
+    client.core.noteSyncTimingApplyMode('ref_only');
+    client.plugin.endSync(true);
+    await waitUntil(() => client.plugin.pendingSyncTiming.length === 1);
+    await client.plugin.flushSyncTiming();
+    expect(client.posted).toHaveLength(1);
+    expect(client.posted[0]!.attempts).toHaveLength(1);
+    expect(client.posted[0]!.attempts[0]).toMatchObject({ trigger: 'interval', apply_mode: 'ref_only' });
     expect(client.plugin.pendingSyncTiming).toEqual([]);
   });
 });

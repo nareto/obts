@@ -36,7 +36,26 @@ async function fixture() {
   await client.plugin.setDiagnosticSharing(true);
   await waitUntil(() => client.plugin.operationAvailability() === 'available');
   client.plugin.syncQueued = false;
-  return { ...client, posted };
+  // A finished attempt reaches the plugin only through these two entry points, so recording them
+  // lets a case await the plugin's own decision and any delivery it starts.
+  let sinkCalls = 0;
+  const flushes: Array<Promise<void>> = [];
+  const recordSyncTiming = client.plugin.recordSyncTiming as (...args: unknown[]) => unknown;
+  client.plugin.recordSyncTiming = function (this: unknown, ...args: unknown[]) {
+    sinkCalls += 1;
+    return recordSyncTiming.apply(this, args);
+  };
+  const flushSyncTiming = client.plugin.flushSyncTiming as (...args: unknown[]) => Promise<void>;
+  client.plugin.flushSyncTiming = function (this: unknown, ...args: unknown[]) {
+    const started = flushSyncTiming.apply(this, args);
+    flushes.push(started);
+    return started;
+  };
+  const timing = {
+    get sinkCalls() { return sinkCalls; },
+    async drain() { await Promise.all(flushes.splice(0)); }
+  };
+  return { ...client, posted, timing };
 }
 
 describe('sync timing delivery points', () => {
@@ -78,13 +97,27 @@ describe('sync timing delivery points', () => {
   });
 
   it('records nothing for a user attempt that applied and uploaded nothing', async () => {
-    const { plugin, posted } = await fixture();
+    const { plugin, core, posted, timing } = await fixture();
 
+    const sinksBefore = timing.sinkCalls;
     expect(plugin.beginSync('Sync now', 'user')).toBe(true);
     plugin.endSync(true);
-
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    // The sink is told synchronously that an unremarkable user attempt is not a record: it is
+    // never batched and no delivery starts for it.
+    expect(timing.sinkCalls).toBe(sinksBefore + 1);
+    await timing.drain();
+    expect(plugin.pendingSyncTiming).toEqual([]);
     expect(posted).toHaveLength(0);
+    // The next attempt that is worth a record is delivered on its own: the no-op attempt is not
+    // in its batch.
+    expect(plugin.beginSync('Background sync', 'interval')).toBe(true);
+    core.noteSyncTimingApplyMode('ref_only');
+    plugin.endSync(true);
+    await waitUntil(() => plugin.pendingSyncTiming.length === 1);
+    await plugin.flushSyncTiming();
+    expect(posted).toHaveLength(1);
+    expect(posted[0]!.attempts).toHaveLength(1);
+    expect(posted[0]!.attempts[0]).toMatchObject({ trigger: 'interval', apply_mode: 'ref_only' });
     expect(plugin.pendingSyncTiming).toEqual([]);
   });
 });
