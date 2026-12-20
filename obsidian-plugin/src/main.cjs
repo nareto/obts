@@ -4800,7 +4800,8 @@ class ObtsObsidianClient {
     const frozenSuccessor = frozen?.outcome === null && frozen.rename_pairs?.some((pair) => pair.destination_path === source);
     const conflictedSuccessor = frozen?.outcome === "conflicted" && frozen.rename_pairs?.some((pair) => pair.destination_path === source);
     const pendingPredecessor = initialSaved.rename_pairs.find((pair) => pair.destination_path === source);
-    let base = (frozenSuccessor || conflictedSuccessor) && frozen.commit ? frozen.commit : pendingPredecessor?.base || state.local_main;
+    let base = (frozenSuccessor || conflictedSuccessor) && frozen.commit ? frozen.commit
+      : pendingPredecessor?.base || await this.ownAcceptedHead(state, initialSaved);
     if (!base || !await this.commitExists(base)) return await unpaired();
     if (!frozenSuccessor && !conflictedSuccessor) {
       const candidates = [
@@ -4864,6 +4865,17 @@ class ObtsObsidianClient {
     });
     if (overlapping) return await unpaired();
     await this.recordLocalChangeHint([source, destination]);
+  }
+
+  // OBTS-SYNC-RENAME-001: between the server's acceptance of the device's own
+  // commit P and the apply that moves local_main there, P is the newest commit
+  // the device's files derive from. Only the settled acceptance record proves
+  // the server kept P; a queued commit means P is not the head yet.
+  async ownAcceptedHead(state, saved) {
+    const head = state.local_head;
+    if (!head || !state.local_main || head === state.local_main || saved.accepted_proposal?.commit !== head) return state.local_main;
+    if ((await this.readQueue()).pending_commit) return state.local_main;
+    return await this.isAncestor(state.local_main, head) ? head : state.local_main;
   }
 
   // Rename lineage is best-effort. Unprovable unfrozen pairs become ordinary

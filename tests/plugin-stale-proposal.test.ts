@@ -740,6 +740,115 @@ it('authors a rename continued during an own-edit upload from the accepted propo
   expect(await readFile(join(f.dir, 'renamed.md'), 'utf8')).toBe(`${proposalText}\ncontinued formatting\n`);
 });
 
+describe('rename recorded during the apply of an accepted own commit', () => {
+  const continued = LOCAL.replace('local', 'local continued');
+
+  // Upload P, then start its apply and rename the note after the pre-apply
+  // authoring base was chosen, before the apply moves the refs.
+  async function renameDuringOwnApply(beforeApply: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void> = async () => undefined) {
+    const f = await fixture();
+    await f.core.adapter.write('note.md', LOCAL);
+    const p = await f.core.createLocalCommit('ordinary own-edit proposal');
+    await f.core.writeQueue({ pending_commit: p, expected_device_ref: f.m0, status: 'queued_local', attempts: 0 });
+    expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('merged');
+    const accepted = await f.plugin.readState();
+    expect(accepted).toMatchObject({ local_head: p, server_device_ref: p, local_main: f.m0 });
+    await beforeApply(f);
+    const preApply = f.core.preApplyAuthoringBase.bind(f.core);
+    let pairAtRecord: any;
+    f.core.preApplyAuthoringBase = async (...args: any[]) => {
+      const base = await preApply(...args);
+      if (!pairAtRecord) {
+        await f.core.adapter.rename('note.md', 'renamed.md');
+        await f.core.adapter.write('renamed.md', continued);
+        await f.core.recordLocalRenameHint('note.md', 'renamed.md');
+        pairAtRecord = (await f.provenance()).rename_pairs[0];
+      }
+      return base;
+    };
+    await f.core.pullAndApply(true);
+    expect(pairAtRecord).toMatchObject({ source_path: 'note.md', destination_path: 'renamed.md' });
+    return { ...f, p, pairAtRecord };
+  }
+
+  it('takes the accepted own commit as the pair base and merges the next upload', async () => {
+    const f = await renameDuringOwnApply();
+    expect(f.pairAtRecord.base).toBe(f.p);
+    const state = await f.plugin.readState();
+    expect(state.local_main).toBe(f.p);
+    expect(await f.core.queueStaleCohort(state.local_main, state.server_device_ref)).toBe(true);
+    const q = await f.plugin.readQueue();
+    expect(q.pending_proposal_base).toBe(f.p);
+    expect((await f.core.uploadQueuedCommit(q)).status).toBe('merged');
+    await expect(f.canonical('note.md')).rejects.toThrow();
+    expect(await f.canonical('renamed.md')).toBe(continued);
+    expect(await readFile(join(f.dir, 'renamed.md'), 'utf8')).toBe(continued);
+  });
+
+  it.each(['disjoint', 'overlap'] as const)('keeps another device\'s %s source edit made after the apply', async (kind) => {
+    const f = await renameDuringOwnApply();
+    const state = await f.plugin.readState();
+    expect(await f.core.queueStaleCohort(state.local_main, state.server_device_ref)).toBe(true);
+    const q = await f.plugin.readQueue();
+    const remoteText = kind === 'disjoint' ? LOCAL.replace('first', 'remote first') : LOCAL.replace('local', 'remote local');
+    const remote = await f.remote(remoteText);
+    const result = await f.core.uploadQueuedCommit(q);
+    expect(await readFile(join(f.dir, 'renamed.md'), 'utf8')).toBe(continued);
+    if (kind === 'disjoint') {
+      expect(result.status).toBe('merged');
+      expect(await f.canonical('renamed.md')).toBe(LOCAL.replace('first', 'remote first').replace('local', 'local continued'));
+      await expect(f.canonical('note.md')).rejects.toThrow();
+    } else {
+      expect(result.status).toBe('conflicted');
+      expect(await f.server.git.getRef(f.vaultId, 'refs/heads/main')).toBe(remote);
+      expect(await f.canonical('note.md')).toBe(remoteText);
+    }
+  });
+
+  it('keeps another device\'s source edit that the running apply carries', async () => {
+    const remoteText = LOCAL.replace('first', 'remote first');
+    const f = await renameDuringOwnApply(async (fx) => { await fx.remote(remoteText); });
+    let result: any = null;
+    for (let attempt = 0; attempt < 3 && !['Synced', 'Conflict resolution needed'].includes(result?.status); attempt += 1) {
+      result = await f.plugin.syncOnce();
+    }
+    expect(f.pairAtRecord.base).toBe(f.p);
+    expect(await readFile(join(f.dir, 'renamed.md'), 'utf8')).toContain('local continued');
+    if (result.status === 'Synced') {
+      expect(await f.canonical('renamed.md')).toBe(LOCAL.replace('first', 'remote first').replace('local', 'local continued'));
+      await expect(f.canonical('note.md')).rejects.toThrow();
+    } else {
+      expect(result.status).toBe('Conflict resolution needed');
+      expect(await f.canonical('note.md')).toBe(remoteText);
+    }
+  });
+
+  it('keeps the pre-upload main as the base while the own commit is still queued', async () => {
+    const f = await fixture();
+    await f.core.adapter.write('note.md', LOCAL);
+    const p = await f.core.createLocalCommit('queued own-edit proposal');
+    await f.core.writeQueue({ pending_commit: p, expected_device_ref: f.m0, status: 'queued_local', attempts: 0 });
+    await f.core.writeState({ ...await f.plugin.readState(), local_head: p });
+    await f.core.adapter.rename('note.md', 'renamed.md');
+    await f.core.recordLocalRenameHint('note.md', 'renamed.md');
+    expect((await f.provenance()).rename_pairs[0].base).toBe(f.m0);
+  });
+
+  it('lowers the pair base to an older horizon left on the source by an OBTS write', async () => {
+    const f = await fixture();
+    await f.core.adapter.write('note.md', LOCAL);
+    const p = await f.core.createLocalCommit('ordinary own-edit proposal');
+    await f.core.writeQueue({ pending_commit: p, expected_device_ref: f.m0, status: 'queued_local', attempts: 0 });
+    expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('merged');
+    await f.core.mutateStaleProvenance(async (saved: any) => {
+      saved.horizons.push({ apply_id: 'apply_rollback', base: f.m0, touched: ['note.md'], expiry: Date.now() + HORIZON_LIVE_MS });
+    });
+    await f.core.adapter.rename('note.md', 'renamed.md');
+    await f.core.recordLocalRenameHint('note.md', 'renamed.md');
+    expect((await f.provenance()).rename_pairs[0].base).toBe(f.m0);
+  });
+});
+
 it.each([
   ['source obligation', (saved: any, pair: any, f: any) => { saved.obligations[pair.source_path] = { base: f.m0, generation: 0, signature: 'uncaptured' }; }],
   ['destination horizon', (saved: any, pair: any, f: any) => { saved.horizons.push({ apply_id: 'apply_test', base: f.m0, touched: [pair.destination_path], expiry: Date.now() + 60_000 }); }],

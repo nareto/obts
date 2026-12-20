@@ -1,7 +1,7 @@
 schema_version: 1
-revision: 90
+revision: 91
 status: current
-updated: 2026-12-15
+updated: 2026-12-20
 authoritative_artifacts:
   - architecture/manifest.yaml
   - architecture/README.md
@@ -175,7 +175,7 @@ formal_models:
     architecture_revision: 46
     checks: architecture/models/formal/configs/fm014-atomic-rename.cfg
     companion_path: architecture/models/formal/OBTSRenameAuthoring.tla
-    companion_architecture_revision: 62
+    companion_architecture_revision: 91
     fallback_companion_path: architecture/models/formal/OBTSRenameFallback.tla
     fallback_companion_architecture_revision: 56
     refines:
