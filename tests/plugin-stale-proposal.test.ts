@@ -1333,6 +1333,133 @@ it.each(['outcome', 'main', 'captures', 'replacement'] as const)('rejects a wron
   expect((await next.plugin.readState()).last_error_code).toBe('stale_provenance_corrupt');
 });
 
+// OBTS-SYNC-RENAME-001: a destination folder that P and its target do not
+// contain yet is free, not a hierarchy issue, so the pair still advances to P.
+describe('rename or move into a folder the accepted own commit does not contain', () => {
+  const continued = LOCAL.replace('local', 'local continued');
+
+  // The single-writer torture seeds: the move is recorded while the device's
+  // own ordinary commit P uploads, and the server merges P with another
+  // device's unrelated change, so the target is a merge that carries P's source.
+  async function moveWhileOwnCommitUploads(destination: string, alsoInP: Record<string, string> = {}) {
+    const f = await fixture();
+    await f.core.adapter.write('note.md', LOCAL);
+    for (const [path, text] of Object.entries(alsoInP)) await f.core.adapter.write(path, text);
+    const p = await f.core.createLocalCommit('ordinary proposal before the move');
+    await f.core.writeQueue({ pending_commit: p, pending_proposal_base: null, expected_device_ref: f.m0, status: 'queued_local', attempts: 0 });
+    await f.core.writeState({ ...await f.plugin.readState(), local_head: p });
+    await f.core.adapter.rename('note.md', destination);
+    await f.core.adapter.write(destination, continued);
+    await f.core.recordLocalRenameHint('note.md', destination);
+    expect((await f.provenance()).rename_pairs[0]).toMatchObject({ source_path: 'note.md', destination_path: destination, base: f.m0 });
+    await f.remote(BASE, { 'untouched.md': 'remote unrelated edit\n' });
+    expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('merged');
+    return { ...f, p };
+  }
+
+  it.each([
+    ['a move', 'folder/note.md'],
+    ['a rename and a move', 'folder/renamed.md'],
+    ['a move two folders deep', 'folder/sub/note.md']
+  ] as const)('advances the pair base and merges %s recorded while the own commit uploads', async (_kind, destination) => {
+    const f = await moveWhileOwnCommitUploads(destination);
+    await f.core.pullAndApply(true);
+    expect((await f.provenance()).rename_pairs).toEqual([]);
+    const q = await f.plugin.readQueue();
+    const result = await f.core.uploadQueuedCommit(q);
+    expect({ base: q.pending_proposal_base, status: result.status }).toEqual({ base: f.p, status: 'merged' });
+    expect(await f.canonical(destination)).toBe(continued);
+    await expect(f.canonical('note.md')).rejects.toThrow();
+    expect(await f.canonical('untouched.md')).toBe('remote unrelated edit\n');
+    expect(await readFile(join(f.dir, destination), 'utf8')).toBe(continued);
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+  });
+
+  it('advances the pair base in the pre-apply upgrade, not only through a later capture', async () => {
+    const f = await moveWhileOwnCommitUploads('folder/note.md');
+    const target = await f.server.git.getRef(f.vaultId, 'refs/heads/main');
+    const pulled = await f.core.pull((await f.plugin.readState()).vault_id, (await f.plugin.readState()).device_id,
+      await f.core.readDeviceToken(), f.m0, 'latest', 0);
+    await f.core.importPack(pulled.packfile);
+    expect(await f.core.preApplyAuthoringBase(await f.plugin.readState(), target)).toBe(f.p);
+    expect((await f.provenance()).rename_pairs[0].base).toBe(f.p);
+  });
+
+  it('keeps the pair base when P has a folder whose name differs from the destination folder only by case', async () => {
+    const f = await moveWhileOwnCommitUploads('folder/note.md', { 'Folder/other.md': 'other\n' });
+    expect(await f.core.preApplyAuthoringBase(await f.plugin.readState(), f.p)).toBe(f.p);
+    expect((await f.provenance()).rename_pairs[0].base).toBe(f.m0);
+  });
+
+  it('keeps the pair base when P has a file where the destination folder would be', async () => {
+    const f = await moveWhileOwnCommitUploads('folder/note.md');
+    const entry = f.core.readTreePathEntry.bind(f.core);
+    // Exercise the hierarchy guard without changing an immutable commit.
+    f.core.readTreePathEntry = async (commit: string, path: string) =>
+      entry(commit, path === 'folder/note.md' ? 'untouched.md/note.md' : path);
+    expect(await f.core.preApplyAuthoringBase(await f.plugin.readState(), f.p)).toBe(f.p);
+    expect((await f.provenance()).rename_pairs[0].base).toBe(f.m0);
+  });
+
+  it('keeps the pair base while a horizon an apply left on the source is live', async () => {
+    const f = await moveWhileOwnCommitUploads('folder/note.md');
+    await f.core.mutateStaleProvenance(async (saved: any) => {
+      saved.horizons.push({ apply_id: 'apply_source', base: f.m0, touched: ['note.md'], expiry: Date.now() + HORIZON_LIVE_MS });
+    });
+    await f.core.preApplyAuthoringBase(await f.plugin.readState(), f.p);
+    expect((await f.provenance()).rename_pairs[0].base).toBe(f.m0);
+  });
+
+  // Rule 2 control: another device's change to the source after the pair base
+  // ends in a merge or a protected conflict, never in silent loss.
+  it.each(['disjoint', 'overlap'] as const)('keeps another device\'s %s source edit made after the own commit was applied', async (kind) => {
+    const f = await moveWhileOwnCommitUploads('folder/note.md');
+    await f.core.pullAndApply(true);
+    const q = await f.plugin.readQueue();
+    expect(q.pending_proposal_base).toBe(f.p);
+    const remoteText = kind === 'disjoint' ? LOCAL.replace('first', 'remote first') : LOCAL.replace('local', 'remote local');
+    const remote = await f.remote(remoteText);
+    const result = await f.core.uploadQueuedCommit(q);
+    expect(await readFile(join(f.dir, 'folder/note.md'), 'utf8')).toBe(continued);
+    if (kind === 'disjoint') {
+      expect(result.status).toBe('merged');
+      expect(await f.canonical('folder/note.md')).toBe(LOCAL.replace('first', 'remote first').replace('local', 'local continued'));
+      await expect(f.canonical('note.md')).rejects.toThrow();
+    } else {
+      expect(result.status).toBe('conflicted');
+      expect(await f.server.git.getRef(f.vaultId, 'refs/heads/main')).toBe(remote);
+      expect(await f.canonical()).toBe(remoteText);
+    }
+  });
+
+  // Rule 2 control: an editor that still shows the pre-apply bytes saves them
+  // after an apply wrote the note; moved into a new folder, they are still
+  // proposed at the pre-apply base, so the applied change is not overwritten.
+  it('still proposes a stale editor save moved into a new folder at the pre-apply base', async () => {
+    const f = await fixture();
+    const remote = await f.remote();
+    await f.core.pullAndApply(true);
+    const stale = BASE.replace('last', 'typed in a stale view');
+    await f.core.adapter.write('note.md', stale);
+    await f.core.adapter.rename('note.md', 'folder/note.md');
+    await f.core.recordLocalRenameHint('note.md', 'folder/note.md');
+    expect((await f.provenance()).rename_pairs[0].base).toBe(f.m0);
+    await expire(f.core);
+    const q = await f.plugin.readQueue();
+    expect(q.pending_proposal_base).toBe(f.m0);
+    const result = await f.core.uploadQueuedCommit(q);
+    expect(await readFile(join(f.dir, 'folder/note.md'), 'utf8')).toBe(stale);
+    if (result.status === 'merged') {
+      expect(await f.canonical('folder/note.md')).toBe(REMOTE.replace('last', 'typed in a stale view'));
+      await expect(f.canonical('note.md')).rejects.toThrow();
+    } else {
+      expect(result.status).toBe('conflicted');
+      expect(await f.server.git.getRef(f.vaultId, 'refs/heads/main')).toBe(remote);
+      expect(await f.canonical()).toBe(REMOTE);
+    }
+  });
+});
+
 describe('provenance publication and rebuild seams', () => {
   it('R2 rebuild now preserves remote content', async () => {
     const f = await fixture();

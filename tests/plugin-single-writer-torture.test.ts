@@ -1008,7 +1008,9 @@ const suiteCoverage: Record<string, number> = {};
 
 /**
  * Minimal sequences the shrinker found (seeds 7 and 5, 28 steps). Both end in a server conflict
- * on the writer's own note during quiescence, with no other device involved.
+ * on the writer's own note during quiescence, with no other device involved. Seeds 35 and 15 (4 and
+ * 6 steps) move a note into a new folder after an edit during the writer's own upload; in seed 35
+ * the other device writes only its own note.
  */
 const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = [
   {
@@ -1034,6 +1036,31 @@ const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = 
       { op: 'sync', mode: 'hinted', inject: { point: 'pre-upload', steps: [{ op: 'insert', note: 'N0', frag: 'w5x002', line: 0.9916433887556195, pos: 0.2454725073184818, newLine: true, via: 'disk' }] } },
       { op: 'move', note: 'N0', folder: '' },
       { op: 'replace', note: 'N0', frag: 'w5x002', by: 'w5x004', via: 'disk' }
+    ]
+  },
+  {
+    name: 'an editor edit during an own upload, then a move into a new folder and an edit: the rename pair keeps the pre-upload base',
+    seed: 35,
+    steps: [
+      { op: 'create', note: 'N0', folder: '', name: 'n0', frag: 'w35x000' },
+      { op: 'sync', mode: 'full', inject: { point: 'pre-upload', steps: [
+        { op: 'other', frag: 'o35x013' },
+        { op: 'insert', note: 'N0', frag: 'w35x014', line: 0.2942034536972642, pos: 0.747018096037209, newLine: true, via: 'editor' }
+      ] } },
+      { op: 'move', note: 'N0', folder: 'f1' },
+      { op: 'insert', note: 'N0', frag: 'w35x020', line: 0.2223504229914397, pos: 0.8885818847920746, newLine: false, via: 'editor' }
+    ]
+  },
+  {
+    name: 'a tag removed during an own upload, then an edit and a move into a new folder: the rename pair keeps the pre-upload base',
+    seed: 15,
+    steps: [
+      { op: 'create', note: 'N0', folder: '', name: 'n0', frag: 'w15x000' },
+      { op: 'sync', mode: 'hinted' },
+      { op: 'tagAdd', note: 'N0', tag: 't15x001' },
+      { op: 'sync', mode: 'hinted', inject: { point: 'upload-merge', steps: [{ op: 'tagRemove', note: 'N0', tag: 't15x001' }] } },
+      { op: 'replace', note: 'N0', frag: 'w15x000', by: 'w15x012', via: 'disk' },
+      { op: 'move', note: 'N0', folder: 'f1' }
     ]
   }
 ];

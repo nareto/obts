@@ -24238,7 +24238,7 @@ var {
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.7";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.8";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -30788,12 +30788,14 @@ var ObtsObsidianClient = class {
     return p;
   }
   // P and the acknowledged target both hold the pair's identical regular-file
-  // source and no destination, with every endpoint ancestor a plain tree.
+  // source and no destination, with every endpoint ancestor a plain tree. A
+  // destination folder the commit does not contain yet is free: the rename
+  // creates it (OBTS-SYNC-RENAME-001).
   async acceptedRenamePairCarried(p, targetMain, pair) {
     const shape = async (commit2) => {
       const source = await this.readTreePathEntry(commit2, pair.source_path);
       const destination = await this.readTreePathEntry(commit2, pair.destination_path);
-      const valid = source.entry?.type === "blob" && /^100(?:644|755)$/u.test(source.entry.mode) && source.ancestorsAreTrees && !source.caseVariant && !destination.entry && destination.ancestorsAreTrees && !destination.caseVariant;
+      const valid = source.entry?.type === "blob" && /^100(?:644|755)$/u.test(source.entry.mode) && source.ancestorsAreTrees && !source.caseVariant && !destination.entry && (destination.ancestorsAreTrees && !destination.caseVariant || destination.ancestorAbsent);
       return valid ? `${source.entry.mode}:${source.entry.oid}` : null;
     };
     const accepted = await shape(p);
@@ -34050,18 +34052,19 @@ var ObtsObsidianClient = class {
   }
   // The entry at filePath, whether every ancestor is a directory there, and
   // whether a sibling differs from the final name only by case.
+  // ancestorAbsent: an ancestor folder is missing outright, with no entry that
+  // differs from it only by case, so the path is free to create.
   async readTreePathEntry(commit2, filePath) {
     let treeOid = await this.readCommitTreeOid(commit2);
     const segments = filePath.split("/");
     for (const [index2, segment] of segments.entries()) {
       const entries = await this.readTreeEntries(treeOid);
       const entry = entries.find((candidate) => candidate.path === segment) || null;
-      if (index2 === segments.length - 1) {
-        const folded = segment.toLowerCase();
-        const caseVariant = entries.some((candidate) => candidate.path !== segment && candidate.path.toLowerCase() === folded);
-        return { ancestorsAreTrees: true, entry, caseVariant };
-      }
-      if (!entry || entry.type !== "tree") return { ancestorsAreTrees: false, entry: null, caseVariant: false };
+      const folded = segment.toLowerCase();
+      const caseVariant = entries.some((candidate) => candidate.path !== segment && candidate.path.toLowerCase() === folded);
+      if (index2 === segments.length - 1) return { ancestorsAreTrees: true, entry, caseVariant };
+      if (!entry) return { ancestorsAreTrees: false, ancestorAbsent: !caseVariant, entry: null, caseVariant: false };
+      if (entry.type !== "tree") return { ancestorsAreTrees: false, entry: null, caseVariant: false };
       treeOid = entry.oid;
     }
     return { ancestorsAreTrees: false, entry: null, caseVariant: false };

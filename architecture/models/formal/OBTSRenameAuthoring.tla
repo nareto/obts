@@ -1,7 +1,7 @@
 ---- MODULE OBTSRenameAuthoring ----
 EXTENDS Naturals, FiniteSets, TLC
 
-\* OBTS-FM-014 companion, architecture revisions 52, 62, 91 and 95. Symbolic guards, evidence, and three-path trees.
+\* OBTS-FM-014 companion, architecture revisions 52, 62, 91, 95 and 96. Symbolic guards, evidence, and three-path trees.
 \* Revision 62: the accepted proposal may be ordinary or stale, and target C may be P itself
 \* ("verbatim") or a merge/resolution that carries P's endpoints ("stale-merged"); the guard is
 \* endpoint equality between P and C, not C = P with a null recorded base.
@@ -15,6 +15,9 @@ EXTENDS Naturals, FiniteSets, TLC
 \* P's cohort ends that doubt unless the source was re-based after P's capture (a live horizon
 \* or a reclassified obligation, after which a stale save may hold bytes older than P); a
 \* settled source lets the pair advance from R to P.
+\* Revision 96: a rename or move into a folder that P and C do not contain yet has a free
+\* destination, not a hierarchy issue; the pair advances like one into an existing folder. The
+\* mutant keeps the old refusal: the pair stays at K and the single writer conflicts with P.
 CONSTANT Mutation
 Paths == {"source", "destination", "unrelated"}
 Blockers == {"obligation-source", "obligation-destination", "horizon-source",
@@ -40,14 +43,21 @@ VARIABLES phase, liveQueueIdentity, localHeadP, pAncestor, pNotCanonical,
   endpointBlockers, touchedHorizon, unrelatedEvidence, crashed, restarted,
   canonicalTree, proposalTree, conflictSnapshot, remoteAdvanced, remoteKind,
   integrationResult, acceptedAtEvent, renamedDuringApply,
-  renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled
+  renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+  destinationParent, renamedBeforeAcceptance
 vars == <<phase, liveQueueIdentity, localHeadP, pAncestor, pNotCanonical,
   targetEndpointsMatchP, acceptKind, intentConsistent, pairBase, frozen, frozenBase,
   pinnedBases, durableBase, sourceRegular, destinationFree, hierarchyClear,
   endpointBlockers, touchedHorizon, unrelatedEvidence, crashed, restarted,
   canonicalTree, proposalTree, conflictSnapshot, remoteAdvanced, remoteKind,
   integrationResult, acceptedAtEvent, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
+
+\* The destination's parent folder in P and C: an existing folder, or one the
+\* rename creates ("new"). Only the mutant counts a new folder as a hierarchy issue.
+ParentClear(parent) == parent = "existing"
+  \/ (parent = "new" /\ Mutation # "mutant-new-folder-is-hierarchy-issue")
 
 Init ==
   /\ phase = "pending"
@@ -65,6 +75,7 @@ Init ==
   /\ renamedDuringApply = FALSE
   /\ renamedDuringStaleUpload = FALSE /\ rebasedAfterCapture = FALSE
   /\ ownCohortSettled = FALSE
+  /\ destinationParent = "existing" /\ renamedBeforeAcceptance = FALSE
 
 AcceptProposal ==
   /\ phase = "pending" /\ Mutation # "reach-accepted-after-rename"
@@ -78,11 +89,15 @@ AcceptProposal ==
   /\ UNCHANGED <<pairBase, frozen, frozenBase, pinnedBases, durableBase,
     endpointBlockers, touchedHorizon, unrelatedEvidence, crashed, restarted,
     proposalTree, remoteAdvanced, remoteKind, integrationResult, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
+\* The rename may move the note into a folder P does not contain yet.
 RecordRenameBeforeAcceptance ==
   /\ phase = "pending" /\ sourceRegular' = "regular"
-  /\ destinationFree' = TRUE /\ hierarchyClear' = TRUE
+  /\ destinationParent' \in {"existing", "new"}
+  /\ destinationFree' = TRUE /\ hierarchyClear' = ParentClear(destinationParent')
+  /\ renamedBeforeAcceptance' = TRUE
   /\ phase' = "rename-recorded"
   /\ UNCHANGED <<liveQueueIdentity, localHeadP, pAncestor, pNotCanonical,
     targetEndpointsMatchP, acceptKind, intentConsistent, pairBase, frozen, frozenBase,
@@ -117,7 +132,8 @@ AcceptBeforeRename ==
   /\ UNCHANGED <<pairBase, frozen, frozenBase, pinnedBases, durableBase,
     endpointBlockers, touchedHorizon, unrelatedEvidence, crashed, restarted,
     proposalTree, integrationResult, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 \* An OBTS write of bytes older than P into the source (a rollback) leaves
 \* endpoint evidence at K before it writes; the file the user then renames
@@ -131,7 +147,8 @@ ObtsRollsBackSource ==
     endpointBlockers, unrelatedEvidence, crashed, restarted, canonicalTree,
     conflictSnapshot, remoteAdvanced, remoteKind, integrationResult, acceptedAtEvent,
     renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 \* The rename recorded during the apply takes the own accepted head P, lowered
 \* to K by overlapping OBTS-write evidence. The mutants keep today's K
@@ -150,7 +167,8 @@ RecordRenameDuringApply ==
     sourceRegular, destinationFree, hierarchyClear, endpointBlockers, touchedHorizon,
     unrelatedEvidence, crashed, restarted, canonicalTree, proposalTree,
     conflictSnapshot, remoteAdvanced, remoteKind, integrationResult, acceptedAtEvent,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 AcceptAfterRename ==
   /\ phase = "rename-recorded"
@@ -164,7 +182,8 @@ AcceptAfterRename ==
     frozen, frozenBase, pinnedBases, durableBase, endpointBlockers,
     touchedHorizon, unrelatedEvidence, crashed, restarted, proposalTree,
     remoteAdvanced, remoteKind, integrationResult, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 InvalidateSelectedGuard ==
   /\ phase = "accepted"
@@ -192,7 +211,8 @@ InvalidateSelectedGuard ==
     endpointBlockers, touchedHorizon, unrelatedEvidence, crashed, restarted,
     canonicalTree, proposalTree, conflictSnapshot, remoteAdvanced, remoteKind,
     integrationResult, acceptedAtEvent, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 AddEndpointEvidence ==
   /\ phase = "accepted"
@@ -205,7 +225,8 @@ AddEndpointEvidence ==
     touchedHorizon, unrelatedEvidence, crashed, restarted, canonicalTree,
     proposalTree, conflictSnapshot, remoteAdvanced, remoteKind, integrationResult,
     acceptedAtEvent, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 AddTouchedHorizon ==
   /\ phase = "accepted" /\ Mutation = "case-touched-horizon"
@@ -217,7 +238,8 @@ AddTouchedHorizon ==
     endpointBlockers, unrelatedEvidence, crashed, restarted, canonicalTree,
     proposalTree, conflictSnapshot, remoteAdvanced, remoteKind, integrationResult,
     acceptedAtEvent, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 AuthoringGuard == liveQueueIdentity /\ localHeadP /\ pAncestor /\ pNotCanonical
   /\ targetEndpointsMatchP /\ intentConsistent
@@ -246,7 +268,8 @@ RecordRenameDuringStaleUpload ==
     sourceRegular, destinationFree, hierarchyClear, endpointBlockers, touchedHorizon,
     unrelatedEvidence, crashed, restarted, canonicalTree, proposalTree,
     conflictSnapshot, remoteAdvanced, remoteKind, integrationResult, acceptedAtEvent,
-    renamedDuringApply, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringApply, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 \* After P's capture an OBTS write re-based the source (a live horizon, or an
 \* obligation reclassified since the capture) and an editor still showing older
@@ -259,7 +282,8 @@ StaleSaveAfterCapture ==
     pinnedBases, durableBase, sourceRegular, destinationFree, hierarchyClear,
     endpointBlockers, touchedHorizon, unrelatedEvidence, crashed, restarted,
     canonicalTree, conflictSnapshot, remoteAdvanced, remoteKind, integrationResult,
-    acceptedAtEvent, renamedDuringApply, renamedDuringStaleUpload, ownCohortSettled>>
+    acceptedAtEvent, renamedDuringApply, renamedDuringStaleUpload, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 \* The server accepts P durably. Target C carries P's source unless another
 \* device changed it ("remote-source").
@@ -277,7 +301,8 @@ AcceptStaleUpload ==
   /\ UNCHANGED <<pairBase, frozen, frozenBase, pinnedBases, durableBase,
     endpointBlockers, touchedHorizon, unrelatedEvidence, crashed, restarted,
     proposalTree, integrationResult, renamedDuringApply, renamedDuringStaleUpload,
-    rebasedAfterCapture, ownCohortSettled>>
+    rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 \* preApply: P's cohort path (the source) settles only where C carries P's
 \* bytes and nothing re-based it after P's capture; a pair at R whose source
@@ -300,7 +325,22 @@ SettleStaleCohortAndAdvance ==
     sourceRegular, destinationFree, hierarchyClear, endpointBlockers, touchedHorizon,
     unrelatedEvidence, crashed, restarted, canonicalTree, proposalTree,
     conflictSnapshot, remoteAdvanced, remoteKind, integrationResult, acceptedAtEvent,
-    renamedDuringApply, renamedDuringStaleUpload, rebasedAfterCapture>>
+    renamedDuringApply, renamedDuringStaleUpload, rebasedAfterCapture,
+    destinationParent, renamedBeforeAcceptance>>
+
+\* preApply refuses the advance (only the mutant reaches this with a single
+\* writer): the pair keeps K and the next proposal integrates at K.
+KeepPairBaseAfterRename ==
+  /\ phase = "accepted-after-rename" /\ ~MayRebase
+  /\ phase' = "kept-after-rename"
+  /\ UNCHANGED <<liveQueueIdentity, localHeadP, pAncestor, pNotCanonical,
+    targetEndpointsMatchP, acceptKind, intentConsistent, pairBase, frozen, frozenBase,
+    pinnedBases, durableBase, sourceRegular, destinationFree, hierarchyClear,
+    endpointBlockers, touchedHorizon, unrelatedEvidence, crashed, restarted,
+    canonicalTree, proposalTree, conflictSnapshot, remoteAdvanced, remoteKind,
+    integrationResult, acceptedAtEvent, renamedDuringApply,
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 PinNewBase ==
   /\ phase \in {"accepted", "accepted-after-rename", "evidence-blocked",
@@ -321,7 +361,8 @@ PinNewBase ==
     touchedHorizon, unrelatedEvidence, crashed, restarted, canonicalTree,
     proposalTree, conflictSnapshot, remoteAdvanced, remoteKind, integrationResult,
     acceptedAtEvent, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 PersistNewBase ==
   /\ phase = "base-pinned" /\ P \in pinnedBases
@@ -337,7 +378,8 @@ PersistNewBase ==
     sourceRegular, destinationFree, hierarchyClear, endpointBlockers,
     touchedHorizon, crashed, restarted, canonicalTree, proposalTree,
     conflictSnapshot, remoteAdvanced, remoteKind, integrationResult, acceptedAtEvent, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 FreezePair ==
   /\ phase \in {"accepted", "accepted-after-rename"}
@@ -348,7 +390,8 @@ FreezePair ==
     touchedHorizon, unrelatedEvidence, crashed, restarted, canonicalTree,
     proposalTree, conflictSnapshot, remoteAdvanced, remoteKind, integrationResult,
     acceptedAtEvent, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 RebindFrozenMutant ==
   /\ Mutation = "mutant-rebind-frozen" /\ phase = "frozen"
@@ -360,7 +403,8 @@ RebindFrozenMutant ==
     touchedHorizon, unrelatedEvidence, crashed, restarted, canonicalTree,
     proposalTree, conflictSnapshot, remoteAdvanced, remoteKind, integrationResult,
     acceptedAtEvent, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 Crash ==
   /\ phase \in {"base-pinned", "rebased", "frozen"} /\ ~crashed
@@ -371,7 +415,8 @@ Crash ==
     endpointBlockers, touchedHorizon, unrelatedEvidence, restarted, canonicalTree,
     proposalTree, conflictSnapshot, remoteAdvanced, remoteKind, integrationResult,
     acceptedAtEvent, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 Restart ==
   /\ crashed /\ ~restarted
@@ -382,7 +427,8 @@ Restart ==
     endpointBlockers, touchedHorizon, unrelatedEvidence, crashed, canonicalTree,
     proposalTree, conflictSnapshot, remoteAdvanced, remoteKind, integrationResult,
     acceptedAtEvent, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 BaseForProposal == IF pairBase = P THEN PTree ELSE KTree
 PairConflict == \E p \in {"source", "destination"}:
@@ -399,7 +445,8 @@ RemoteAdvanceDisjoint ==
     pinnedBases, durableBase, sourceRegular, destinationFree, hierarchyClear,
     endpointBlockers, touchedHorizon, unrelatedEvidence, crashed, restarted,
     proposalTree, integrationResult, acceptedAtEvent, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 RemoteAdvanceOverlap ==
   /\ phase \in {"rebased", "restarted"} /\ ~remoteAdvanced
@@ -410,10 +457,12 @@ RemoteAdvanceOverlap ==
     pinnedBases, durableBase, sourceRegular, destinationFree, hierarchyClear,
     endpointBlockers, touchedHorizon, unrelatedEvidence, crashed, restarted,
     proposalTree, integrationResult, acceptedAtEvent, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 IntegrateProposal ==
-  /\ phase \in {"rebased", "restarted", "remote-advanced", "recorded-at-k", "stale-kept"}
+  /\ phase \in {"rebased", "restarted", "remote-advanced", "recorded-at-k", "stale-kept",
+    "kept-after-rename"}
   /\ integrationResult = "pending"
   /\ IF PairConflict
        THEN /\ integrationResult' = "conflict"
@@ -431,7 +480,8 @@ IntegrateProposal ==
     pinnedBases, durableBase, sourceRegular, destinationFree, hierarchyClear,
     endpointBlockers, touchedHorizon, unrelatedEvidence, crashed, restarted,
     proposalTree, conflictSnapshot, remoteAdvanced, remoteKind, acceptedAtEvent, renamedDuringApply,
-    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled>>
+    renamedDuringStaleUpload, rebasedAfterCapture, ownCohortSettled,
+    destinationParent, renamedBeforeAcceptance>>
 
 Next == AcceptProposal \/ RecordRenameBeforeAcceptance \/ AcceptAfterRename
   \/ InvalidateSelectedGuard \/ AddEndpointEvidence \/ AddTouchedHorizon
@@ -440,6 +490,7 @@ Next == AcceptProposal \/ RecordRenameBeforeAcceptance \/ AcceptAfterRename
   \/ RemoteAdvanceOverlap \/ IntegrateProposal \/ AcceptBeforeRename
   \/ ObtsRollsBackSource \/ RecordRenameDuringApply \/ RecordRenameDuringStaleUpload
   \/ StaleSaveAfterCapture \/ AcceptStaleUpload \/ SettleStaleCohortAndAdvance
+  \/ KeepPairBaseAfterRename
   \/ UNCHANGED vars
 
 OwnHeadAccepted == liveQueueIdentity /\ localHeadP /\ pAncestor /\ pNotCanonical
@@ -458,10 +509,14 @@ RemoteUnrelatedSurvivesMerge == integrationResult = "merged" /\ remoteKind = "di
   => canonicalTree["unrelated"] = "remote"
 CanonicalUnchangedOnConflict == integrationResult = "conflict"
   => canonicalTree = conflictSnapshot
-\* Rule 1: a rename recorded during the apply of the device's own accepted
-\* commit, or during the upload of its stale cohort, with no other writer and
-\* no OBTS write of other bytes, never conflicts.
-SingleWriterRenameNeverConflicts == (renamedDuringApply \/ renamedDuringStaleUpload)
+\* Rule 1: a rename recorded while the device's own commit P uploads (into an
+\* existing or a new folder), during the apply of P, or during the upload of
+\* its stale cohort, with no other writer and no OBTS write of other bytes,
+\* never conflicts. A crash before the advanced base is durable restores K for
+\* the upload-time rename; the model does not re-run the pre-apply upgrade after
+\* restart, which the next apply of P does, so that path is checked crash-free.
+SingleWriterRenameNeverConflicts ==
+  (renamedDuringApply \/ renamedDuringStaleUpload \/ (renamedBeforeAcceptance /\ ~crashed))
   /\ ~remoteAdvanced /\ touchedHorizon = {} /\ ~rebasedAfterCapture
   => integrationResult # "conflict"
 \* Rule 2: rolled-back bytes (an OBTS rollback or a stale save after P's
@@ -534,6 +589,12 @@ WitnessNotReached ==
         /\ integrationResult = "conflict")
     [] Mutation = "reach-stale-upload-rename-rebased-conflict" ->
       ~(renamedDuringStaleUpload /\ rebasedAfterCapture /\ pairBase = R
+        /\ integrationResult = "conflict")
+    [] Mutation = "reach-new-folder-rename-merge" ->
+      ~(renamedBeforeAcceptance /\ destinationParent = "new" /\ ~remoteAdvanced
+        /\ pairBase = P /\ integrationResult = "merged")
+    [] Mutation = "reach-new-folder-rename-remote-overlap-conflict" ->
+      ~(renamedBeforeAcceptance /\ destinationParent = "new" /\ remoteKind = "overlap"
         /\ integrationResult = "conflict")
     [] OTHER -> TRUE
 Spec == Init /\ [][Next]_vars
