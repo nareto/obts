@@ -7611,10 +7611,14 @@ class ObtsObsidianClient {
       }
       const alreadyMaterialized = new Set(journal.affected_paths.filter((p) =>
         this.fingerprintMatchesTarget(journal.preflight_fingerprints[p], targetEntries.get(p))));
+      // OBTS-SYNC-STALE-001: a directory intent the pre-apply folders already
+      // satisfy, such as the echo of this device's own accepted folder change,
+      // changes nothing on disk and must not make the notes below it stale.
       journal.touched_paths = [...new Set([
         ...journal.affected_paths.filter((p) => !alreadyMaterialized.has(p)),
         ...(catchupExpectedTree ? journal.deferred_local_paths : []),
-        ...compactedDirectoryIntents.map((intent) => intent.path),
+        ...compactedDirectoryIntents.filter((intent) => intent.op === "delete"
+          ? preApplyDirectories.has(intent.path) : !preApplyDirectories.has(intent.path)).map((intent) => intent.path),
         ...[...(scope ? scope.directories : targetMaterializedDirectories)].filter((dir) => !preApplyDirectories.has(dir))
       ])].sort();
       await writeJson(this.fsp, this.applyJournalPath, journal);

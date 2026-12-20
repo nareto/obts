@@ -23988,7 +23988,7 @@ var {
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.4";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.5";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -30769,7 +30769,7 @@ var ObtsObsidianClient = class {
       journal.touched_paths = [.../* @__PURE__ */ new Set([
         ...journal.affected_paths.filter((p) => !alreadyMaterialized.has(p)),
         ...catchupExpectedTree ? journal.deferred_local_paths : [],
-        ...compactedDirectoryIntents.map((intent) => intent.path),
+        ...compactedDirectoryIntents.filter((intent) => intent.op === "delete" ? preApplyDirectories.has(intent.path) : !preApplyDirectories.has(intent.path)).map((intent) => intent.path),
         ...[...scope ? scope.directories : targetMaterializedDirectories].filter((dir) => !preApplyDirectories.has(dir))
       ])].sort();
       await writeJson(this.fsp, this.applyJournalPath, journal);

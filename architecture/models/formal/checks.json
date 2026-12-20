@@ -3002,6 +3002,87 @@
       }
     },
     {
+      "id": "fm001-stale-footprint",
+      "model": "OBTSStaleProposal",
+      "config": "configs/stale-footprint.cfg",
+      "kind": "positive-safety",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "baseline": {
+        "generated": 14,
+        "distinct": 5,
+        "depth": 2,
+        "minGenerated": 11,
+        "minDistinct": 4,
+        "minDepth": 1
+      }
+    },
+    {
+      "id": "fm001-stale-reach-footprint-own-echo",
+      "model": "OBTSStaleProposal",
+      "config": "configs/stale-reach-footprint-own-echo.cfg",
+      "kind": "reachability",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "NoOwnEchoFootprint",
+      "requiredWitness": "ApplyOwnAcceptedFootprint",
+      "minimumTraceDepth": 2,
+      "baseline": {
+        "generated": 5,
+        "distinct": 4,
+        "depth": 2,
+        "minGenerated": 3,
+        "minDistinct": 2,
+        "minDepth": 1
+      }
+    },
+    {
+      "id": "fm001-stale-negative-footprint-satisfied-intent",
+      "model": "OBTSStaleProposal",
+      "config": "configs/stale-negative-footprint-satisfied-intent.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "FootprintOwnEchoNoFalseConflict",
+      "requiredWitness": "ApplyOwnAcceptedFootprint",
+      "minimumTraceDepth": 2,
+      "baseline": {
+        "generated": 5,
+        "distinct": 4,
+        "depth": 2,
+        "minGenerated": 3,
+        "minDistinct": 2,
+        "minDepth": 1
+      }
+    },
+    {
+      "id": "fm001-stale-negative-footprint-write-untouched",
+      "model": "OBTSStaleProposal",
+      "config": "configs/stale-negative-footprint-write-untouched.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "FootprintForeignWriteNotLost",
+      "requiredWitness": "ApplyOwnAcceptedFootprint",
+      "minimumTraceDepth": 2,
+      "baseline": {
+        "generated": 4,
+        "distinct": 3,
+        "depth": 2,
+        "minGenerated": 3,
+        "minDistinct": 2,
+        "minDepth": 1
+      }
+    },
+    {
       "id": "fm001-stale-negative-noop-retire-first",
       "model": "OBTSStaleProposal",
       "config": "configs/stale-negative-noop-retire-first.cfg",

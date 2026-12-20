@@ -2606,6 +2606,101 @@ it.each(['recorded_main', 'terminal_main', 'queued_replacement'] as const)('reje
 });
 
 // F5 must classify from the original protected refs, before publishing repair pins.
+// OBTS-SYNC-STALE-001 touched footprint: the pull manifest echoes the device's
+// own accepted folder change as directory intents for folders that are already
+// on disk. The apply changes nothing there, so a note edited below them during
+// the pull is ordinary work on the accepted commit, not a stale cohort.
+describe('an edit during the pull of the device\'s own accepted folder change', () => {
+  const NOTE = 'w/n.md';
+  async function ownFolderFixture() {
+    const f = await fixture();
+    await f.core.adapter.mkdir('w');
+    await f.core.adapter.write(NOTE, BASE);
+    await f.plugin.recordLocalChangeHint([NOTE]);
+    expect((await f.plugin.syncOnce()).status).toBe('Synced');
+    return f;
+  }
+  function editAfterPull(f: Awaited<ReturnType<typeof fixture>>, edit: () => Promise<void>) {
+    const pull = f.core.pull.bind(f.core);
+    let fired = false;
+    f.core.pull = async (...args: any[]) => {
+      const result = await pull(...args);
+      if (!fired) {
+        fired = true;
+        await edit();
+      }
+      return result;
+    };
+    return () => fired;
+  }
+  async function syncUntilSettled(f: Awaited<ReturnType<typeof fixture>>) {
+    let status = '';
+    for (let attempt = 0; attempt < 6 && !['Synced', 'Conflict resolution needed'].includes(status); attempt += 1) {
+      status = (await f.plugin.syncOnce()).status;
+    }
+    return status;
+  }
+
+  it('proposes the edit and the next one on top of the own accepted commit without a conflict', async () => {
+    const f = await ownFolderFixture();
+    await f.core.adapter.mkdir('w/f1');
+    await f.plugin.recordLocalChangeHint(['w/f1']);
+    const tagged = `${BASE}#tag\n`;
+    const fired = editAfterPull(f, async () => {
+      await f.core.adapter.write(NOTE, tagged);
+      await f.plugin.recordLocalChangeHint([NOTE]);
+    });
+    const uploaded: any[] = [];
+    const upload = f.core.uploadQueuedCommit.bind(f.core);
+    f.core.uploadQueuedCommit = async (queue: any, ...rest: any[]) => { uploaded.push(queue); return upload(queue, ...rest); };
+    await f.plugin.syncOnce();
+    expect(fired()).toBe(true);
+    const saved = await f.provenance();
+    expect(saved.obligations[NOTE]).toBeUndefined();
+    expect(saved.horizons.filter((h: any) => h.touched.some((p: string) => p === 'w' || p === NOTE))).toEqual([]);
+    // Same region as the edit made during the pull: an older base would conflict.
+    const typed = `${tagged}typed after the tag\n`;
+    await f.core.adapter.write(NOTE, typed);
+    await f.plugin.recordLocalChangeHint([NOTE]);
+    expect(await syncUntilSettled(f)).toBe('Synced');
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+    expect(uploaded.length).toBeGreaterThan(1);
+    expect(uploaded.every((queue) => !queue.pending_proposal_base)).toBe(true);
+    expect(await f.canonical(NOTE)).toBe(typed);
+    expect(await readFile(join(f.dir, NOTE), 'utf8')).toBe(typed);
+  });
+
+  // Control (rule 2): when the apply writes another device's change into the
+  // note, an edit during the pull is still a stale cohort at the pre-apply base,
+  // and the other device's text ends in a merge or a protected conflict.
+  it('still proposes an edit during the pull at the pre-apply base when the apply writes another device\'s change into the note', async () => {
+    const f = await ownFolderFixture();
+    const m1 = (await f.plugin.readState()).local_main!;
+    const prior = (await f.server.git.getRef(f.vaultId, 'refs/heads/main'))!;
+    const tree = await f.server.git.createTreeFromCommitWithChanges({ vaultId: f.vaultId, sourceCommit: prior,
+      writes: new Map([[NOTE, Buffer.from(REMOTE)], ['w/g/other.md', Buffer.from('other\n')]]), deletes: [] });
+    const c = await f.server.git.createMainCommitFromTree({ vaultId: f.vaultId, tree, parentMain: prior, subject: 'remote fixture', body: '', actor: 'fixture' });
+    await f.server.git.updateRef(f.vaultId, 'refs/heads/main', c, prior);
+    await f.server.store.mutate((db) => { db.vaults.find((v) => v.vault_id === f.vaultId)!.current_main = c; });
+    const typed = LOCAL;
+    const fired = editAfterPull(f, async () => {
+      await f.core.adapter.write(NOTE, typed);
+      await f.plugin.recordLocalChangeHint([NOTE]);
+    });
+    await f.core.pullAndApply(true);
+    expect(fired()).toBe(true);
+    expect(await readFile(join(f.dir, NOTE), 'utf8')).toBe(typed);
+    const q = await f.plugin.readQueue();
+    expect(q.pending_proposal_base).toBe(m1);
+    const result = await f.core.uploadQueuedCommit(q);
+    if (result.status === 'merged') expect(await f.canonical(NOTE)).toBe(MERGED);
+    else {
+      expect(result.status).toBe('conflicted');
+      expect(await f.canonical(NOTE)).toBe(REMOTE);
+    }
+  });
+});
+
 describe('corrupt held-P provenance repair', () => {
   it.each([false, true])('keeps an independent older obligation conservative; corrupt=%s', async (corrupt) => {
     const f = await ordinaryHeldFixture();

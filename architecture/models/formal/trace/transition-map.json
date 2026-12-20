@@ -3048,6 +3048,19 @@
             "tests/plugin-stale-proposal.test.ts:588"
           ]
         },
+        "ApplyOwnAcceptedFootprint": {
+          "contracts": [
+            "OBTS-SAF-002",
+            "OBTS-SYNC-STALE-001",
+            "OBTS-SYNC-BASE-001"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:7612-7624"
+          ],
+          "tests": [
+            "tests/plugin-stale-proposal.test.ts:2613-2701"
+          ]
+        },
         "HoldPDerived": {
           "contracts": [
             "OBTS-SYNC-STALE-001",

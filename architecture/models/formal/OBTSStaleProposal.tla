@@ -2,7 +2,7 @@
 EXTENDS Naturals, FiniteSets, TLC
 
 (***************************************************************************
-FM001/FM002 focused provenance companion, architecture revisions 36, 62 and 92.
+FM001/FM002 focused provenance companion, architecture revisions 36, 62, 92 and 93.
 Refines OBTS-SAF-002, OBTS-SAF-005, OBTS-SYNC-STALE-001,
 OBTS-SYNC-BASE-001, OBTS-SYNC-IMM-001, OBTS-PER-STALE-001. Four paths:
 p touched/stale, q inherited/known fresh revert, u untouched/fresh,
@@ -24,7 +24,7 @@ No fair delivery/liveness or actual implementation conformance is claimed.
 CONSTANTS Scenario, WrongBase, ClearAtCleanup, NullRetry, MixFresh,
           OlderBaseDiff, AllOrNothingIdentity, RebindRetry, ReplaceOldBase
 ASSUME Scenario \in {"disjoint", "overlap", "binary", "delete", "identical",
-                   "mixed-binary", "mixed-delete", "later-apply", "handover", "ack", "noop", "held", "held-repair"}
+                   "mixed-binary", "mixed-delete", "later-apply", "handover", "ack", "noop", "held", "held-repair", "footprint"}
 ASSUME WrongBase \in BOOLEAN /\ ClearAtCleanup \in BOOLEAN
 ASSUME NullRetry \in BOOLEAN /\ MixFresh \in BOOLEAN
 ASSUME OlderBaseDiff \in BOOLEAN /\ AllOrNothingIdentity \in BOOLEAN
@@ -67,9 +67,10 @@ Init == r = [stage |-> IF Scenario = "handover" THEN "result" ELSE IF Scenario =
   deviceRef |-> 0, lastRetryOutcome |-> "none", rejectedState |-> <<>>,
   postRestartRetry |-> FALSE, postRestartIntegrated |-> FALSE, restartCommit |-> 0,
   authored |-> {}, identities |-> {}, divergent |-> {}, integrationBefore |-> [x \in Paths |-> Value("absent", {})],
-  laterApplied |-> FALSE, laterProposal |-> FALSE, newerBaseP |-> {}, ackKind |-> None, ackBase |-> None, retirementBase |-> None, heldKind |-> None, heldBase |-> None, heldFallback |-> M0, heldIdentity |-> "P", heldOlder |-> FALSE, heldResult |-> None, heldAssociation |-> TRUE, heldPin |-> None, heldRepaired |-> FALSE, heldRecordedMain |-> M0]
+  laterApplied |-> FALSE, laterProposal |-> FALSE, newerBaseP |-> {}, ackKind |-> None, ackBase |-> None, retirementBase |-> None, heldKind |-> None, heldBase |-> None, heldFallback |-> M0, heldIdentity |-> "P", heldOlder |-> FALSE, heldResult |-> None, heldAssociation |-> TRUE, heldPin |-> None, heldRepaired |-> FALSE, heldRecordedMain |-> M0,
+  fpKind |-> None, fpLive |-> FALSE]
 
-Run == r.running /\ Scenario \notin {"handover", "ack", "noop", "held", "held-repair"}
+Run == r.running /\ Scenario \notin {"handover", "ack", "noop", "held", "held-repair", "footprint"}
 Save(kind) ==
   /\ Run /\ r.generation = 0
   /\ (r.journal \/ r.horizon) /\ "p" \in r.touched
@@ -297,6 +298,43 @@ AcknowledgeProposal ==
       !.mainQ = IF kind = "stale-remote-q" THEN AckQResult ELSE @,
       !.proposalQ = IF kind = "stale-remote-q" THEN {} ELSE @,
       !.pendingConflict = kind = "stale-remote-q" /\ AckQConflict]
+\* Revision 93 footprint projection. The apply of the device's own accepted
+\* commit P authors from M0 = P. A note p lies in folder d. "own-echo": the
+\* target's directory intent for d is the echo of the device's own accepted
+\* folder change, which the pre-apply visible state already satisfies, and C
+\* carries P's bytes on p, so the apply changes nothing on d or p. The user's
+\* edit of p during the pull derives from P. "foreign-write": the apply writes
+\* another device's bytes into p while an editor still shows P's bytes, and the
+\* edit is that editor's late save. A path in S (touched) is captured as a stale
+\* cohort at M0 = P; otherwise it is ordinary work on C. After that first
+\* proposal is accepted the user edits p again; while the apply's horizon over
+\* d or p is still live it blocks settlement and keeps the obligation at P
+\* (fpLive). OlderBaseDiff models the pre-revision-93 rule that puts every
+\* directory intent in S; ReplaceOldBase drops a written path from S.
+\* Same-line values: P[p]="typed", C[p]="server" when another device changed p.
+FpKinds == {"own-echo", "foreign-write"}
+FpTouched == (r.fpKind = "foreign-write" /\ ~ReplaceOldBase) \/ (r.fpKind = "own-echo" /\ OlderBaseDiff)
+FpOutcome(main, base, device) ==
+  LET conflict == main # base /\ device # base /\ main # device
+  IN [conflict |-> conflict,
+      result |-> IF conflict THEN main ELSE IF main = base THEN device ELSE main]
+FpFirst ==
+  LET main == IF r.fpKind = "foreign-write" THEN "server" ELSE "typed"
+      device == IF r.fpKind = "foreign-write" THEN "late" ELSE "continued"
+  IN FpOutcome(main, IF FpTouched THEN "typed" ELSE main, device)
+FpSecond ==
+  FpOutcome(FpFirst.result, IF FpTouched /\ r.fpLive THEN "typed" ELSE FpFirst.result, "continued-2")
+ApplyOwnAcceptedFootprint ==
+  /\ r.running /\ Scenario = "footprint" /\ r.stage = "plan"
+  /\ \E kind \in FpKinds, live \in BOOLEAN :
+    r' = [r EXCEPT !.stage = "done", !.fpKind = kind, !.fpLive = live]
+FootprintOwnEchoNoFalseConflict == Scenario = "footprint" /\ r.stage = "done" /\ r.fpKind = "own-echo" =>
+  ~FpFirst.conflict /\ ~FpSecond.conflict /\ FpSecond.result = "continued-2"
+\* The late save of a stale editor never replaces the other device's bytes
+\* that the apply wrote: it is proposed at M0 and surfaces a conflict.
+FootprintForeignWriteNotLost == Scenario = "footprint" /\ r.stage = "done" /\ r.fpKind = "foreign-write" =>
+  FpFirst.conflict /\ FpFirst.result = "server"
+NoOwnEchoFootprint == ~(Scenario = "footprint" /\ r.stage = "done" /\ r.fpKind = "own-echo" /\ r.fpLive)
 \* Rebuild holds a later same-line edit on P's recorded footprint. Independent
 \* older evidence cannot be upgraded. Durable identity/fallback survive a crash.
 PrepareOriginalPins ==
@@ -410,6 +448,7 @@ Next == PreMutationSave \/ GateQueuedSave \/ PostApplyFlush \/ ApplyMutation
   \/ RejectDifferentRetryBase \/ IntegrateThreeWay \/ ApplySettledContent \/ HandoverPendingConflict \/ LaterApplyDefersSticky \/ RecaptureLatestSticky
   \/ SettleFreshSequentially \/ Finish \/ Crash \/ Restart
   \/ RetirementPublication \/ LateRetirementSave \/ NoopSettlement \/ AcknowledgeProposal
+  \/ ApplyOwnAcceptedFootprint
   \/ PrepareOriginalPins \/ AdvanceHeldCanonical \/ CorruptCompanion \/ RepairCompanion \/ HeldCrash \/ HoldPDerived \/ ReplaceHeldP \/ SettleHeldP \/ ProposeHeldP
   \/ (r.stage \in {"ready", "done"} /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
@@ -505,6 +544,7 @@ CompanionActions == {
   "LateRetirementSave",
   "NoopSettlement",
   "AcknowledgeProposal",
+  "ApplyOwnAcceptedFootprint",
   "PrepareOriginalPins",
   "AdvanceHeldCanonical",
   "CorruptCompanion",
