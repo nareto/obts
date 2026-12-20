@@ -3818,6 +3818,128 @@
           ]
         }
       }
+    },
+    "OBTSFolderApply": {
+      "rootModule": "OBTSFolderApply.tla",
+      "architectureRevision": 97,
+      "implementationStatus": "plugin apply keeps a folder the user removed (pending delete intent or last observation) out of materialization and the touched footprint; static action-to-code map, not runtime trace conformance",
+      "actions": {
+        "UserDeleteFolder": {
+          "contracts": [
+            "OBTS-SYNC-DIR-002"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:13536-13586"
+          ],
+          "tests": [
+            "tests/plugin-folder-delete-apply.test.ts:93-122",
+            "tests/plugin-folder-delete-apply.test.ts:124-141"
+          ]
+        },
+        "UserCreateFolder": {
+          "contracts": [
+            "OBTS-SYNC-DIR-002"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:13536-13586"
+          ],
+          "tests": [
+            "tests/plugin-folder-delete-apply.test.ts:145-157"
+          ]
+        },
+        "Capture": {
+          "contracts": [
+            "OBTS-SYNC-DIR-002"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:13536-13586"
+          ],
+          "tests": [
+            "tests/plugin-folder-delete-apply.test.ts:124-141"
+          ]
+        },
+        "ProposeWithIntent": {
+          "contracts": [
+            "OBTS-SYNC-DIR-002"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:4951-4954",
+            "obsidian-plugin/src/main.cjs:5015-5017"
+          ],
+          "tests": [
+            "tests/plugin-folder-delete-apply.test.ts:93-122",
+            "tests/plugin-folder-delete-apply.test.ts:124-141"
+          ]
+        },
+        "ProposeExplicitBase": {
+          "contracts": [
+            "OBTS-SYNC-DIR-002",
+            "OBTS-SYNC-STALE-001"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:4951-4954"
+          ],
+          "tests": [
+            "tests/plugin-folder-delete-apply.test.ts:93-122"
+          ]
+        },
+        "OtherAddsNote": {
+          "contracts": [
+            "OBTS-SYNC-DIR-002",
+            "OBTS-SAF-002"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:14005-14047"
+          ],
+          "tests": [
+            "tests/plugin-folder-delete-apply.test.ts:169-181"
+          ]
+        },
+        "OtherCreatesFolder": {
+          "contracts": [
+            "OBTS-SYNC-DIR-002"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:14005-14047"
+          ],
+          "tests": [
+            "tests/plugin-folder-delete-apply.test.ts:159-167"
+          ]
+        },
+        "OtherDeletesFolder": {
+          "contracts": [
+            "OBTS-SYNC-DIR-002",
+            "OBTS-SAF-006"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:14005-14047"
+          ],
+          "tests": [
+            "tests/plugin-folder-delete-apply.test.ts:145-157"
+          ]
+        },
+        "Apply": {
+          "contracts": [
+            "OBTS-SYNC-DIR-002",
+            "OBTS-SAF-006",
+            "OBTS-SYNC-STALE-001"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:7579-7592",
+            "obsidian-plugin/src/main.cjs:7780-7788",
+            "obsidian-plugin/src/main.cjs:13993-14003",
+            "obsidian-plugin/src/main.cjs:14005-14047",
+            "obsidian-plugin/src/main.cjs:13923-13959"
+          ],
+          "tests": [
+            "tests/plugin-folder-delete-apply.test.ts:93-122",
+            "tests/plugin-folder-delete-apply.test.ts:124-141",
+            "tests/plugin-folder-delete-apply.test.ts:145-157",
+            "tests/plugin-folder-delete-apply.test.ts:159-167",
+            "tests/plugin-folder-delete-apply.test.ts:169-181"
+          ]
+        }
+      }
     }
   }
 }

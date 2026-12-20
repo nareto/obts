@@ -1,5 +1,5 @@
 schema_version: 1
-revision: 96
+revision: 97
 status: current
 updated: 2026-12-20
 authoritative_artifacts:
@@ -46,6 +46,8 @@ formal_models:
     main_advance_architecture_revision: 48
     directory_checkpoint_path: architecture/models/formal/OBTSDirectoryCheckpoint.tla
     directory_checkpoint_architecture_revision: 63
+    folder_apply_path: architecture/models/formal/OBTSFolderApply.tla
+    folder_apply_architecture_revision: 97
     checks: architecture/models/formal/checks.json
     transition_map: architecture/models/formal/trace/transition-map.json
     trace_schema: architecture/models/formal/trace/trace-schema.json
@@ -65,6 +67,7 @@ formal_models:
       - OBTS-PER-OP-001
       - OBTS-BRG-PROJ-001
       - OBTS-SYNC-DIR-001
+      - OBTS-SYNC-DIR-002
   - id: OBTS-FM-003
     status: accepted
     path: architecture/models/formal/OBTSBridgeBoundedBody.tla

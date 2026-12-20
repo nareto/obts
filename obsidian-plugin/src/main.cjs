@@ -7497,6 +7497,7 @@ class ObtsObsidianClient {
       preflight_fingerprints: {},
       directory_intents: compactedDirectoryIntents,
       explicit_directories: explicitDirectorySet,
+      locally_deleted_directories: [],
       pre_apply_directories: [],
       pre_apply_directory_ctimes: {},
       confirmed_directory_roots: confirmedDirectoryRecovery ? confirmedDirectoryRecovery.roots : [],
@@ -7578,6 +7579,10 @@ class ObtsObsidianClient {
       const preApplyDirectories = new Set(localVaultInventory.directories);
       journal.pre_apply_directories = [...preApplyDirectories].sort();
       journal.pre_apply_directory_ctimes = await this.captureDirectoryCreationTimes(journal.pre_apply_directories);
+      if (requireCleanVisibleState && !scope) {
+        journal.locally_deleted_directories = await this.locallyDeletedTargetDirectories(explicitDirectorySet, preApplyDirectories);
+      }
+      const locallyDeleted = new Set(journal.locally_deleted_directories);
       for (const conflictPath of materializationConflictFiles(new Set([...targetFiles, ...affected]), localVaultFiles)) {
         if (localOnly.has(conflictPath)) {
           throw new ObtsBlockedError("local_only_collision", "Target file collides with retained local-only content.");
@@ -7669,8 +7674,8 @@ class ObtsObsidianClient {
         ...journal.affected_paths.filter((p) => !alreadyMaterialized.has(p)),
         ...(catchupExpectedTree ? journal.deferred_local_paths : []),
         ...compactedDirectoryIntents.filter((intent) => intent.op === "delete"
-          ? preApplyDirectories.has(intent.path) : !preApplyDirectories.has(intent.path)).map((intent) => intent.path),
-        ...[...(scope ? scope.directories : targetMaterializedDirectories)].filter((dir) => !preApplyDirectories.has(dir))
+          ? preApplyDirectories.has(intent.path) : !preApplyDirectories.has(intent.path) && !locallyDeleted.has(intent.path)).map((intent) => intent.path),
+        ...[...(scope ? scope.directories : targetMaterializedDirectories)].filter((dir) => !preApplyDirectories.has(dir) && !locallyDeleted.has(dir))
       ])].sort();
       await writeJson(this.fsp, this.applyJournalPath, journal);
       await this.retainApplyProvenance(journal);
@@ -7774,7 +7779,7 @@ class ObtsObsidianClient {
         : preApplyDirectories;
       const residualTombstoneDirectories = scope ? new Set() : await this.applyDirectoryChanges(
         compactedDirectoryIntents,
-        explicitDirectorySet,
+        directoriesToMaterialize(journal),
         preApplyDirectories,
         confirmedDirectoryCtimes,
         removableDirectories,
@@ -8077,7 +8082,7 @@ class ObtsObsidianClient {
       this.plugin.setInitializationStage("Restoring interrupted directory changes", "recovery_file_apply");
       const residualTombstoneDirectories = await this.applyDirectoryChanges(
         journal.directory_intents || [],
-        journal.explicit_directories || [],
+        directoriesToMaterialize(journal),
         new Set(journal.pre_apply_directories || []),
         journal.confirmed_directory_inventory
           ? Object.fromEntries(journal.confirmed_directory_inventory.directories.map((entry) => [entry.path, entry.creation_time]))
@@ -8269,7 +8274,7 @@ class ObtsObsidianClient {
       );
       const residualTombstoneDirectories = await this.applyDirectoryChanges(
         journal.directory_intents || [],
-        journal.explicit_directories || [],
+        directoriesToMaterialize(journal),
         new Set(journal.pre_apply_directories || []),
         journal.confirmed_directory_inventory
           ? Object.fromEntries(journal.confirmed_directory_inventory.directories.map((entry) => [entry.path, entry.creation_time]))
@@ -13985,6 +13990,18 @@ class ObtsObsidianClient {
     return false;
   }
 
+  // OBTS-SYNC-DIR-002: an explicit target directory that is absent before the
+  // apply and that this device's directory state shows the user removed (a
+  // pending delete intent covers it, or the last observation saw it) is a local
+  // deletion the server has not decided yet. The apply leaves it deleted.
+  async locallyDeletedTargetDirectories(explicitDirectories, preApplyDirectories) {
+    const directoryState = await this.readDirectoryState();
+    const observed = new Set(directoryState.observed_dirs);
+    const pendingDeletes = directoryState.pending_intents.filter((intent) => intent.op === "delete").map((intent) => intent.path);
+    return explicitDirectories.filter((dirPath) => !preApplyDirectories.has(dirPath) && (observed.has(dirPath) ||
+      pendingDeletes.some((deleted) => dirPath === deleted || dirPath.startsWith(`${deleted}/`)))).sort();
+  }
+
   async applyDirectoryChanges(
     directoryIntents,
     explicitDirectories,
@@ -17002,6 +17019,11 @@ function utcStamp() {
   return new Date().toISOString().replace(/[-:]/gu, "").replace(/\.\d+Z$/u, "Z");
 }
 
+function directoriesToMaterialize(journal) {
+  const locallyDeleted = new Set(journal.locally_deleted_directories || []);
+  return (journal.explicit_directories || []).filter((dirPath) => !locallyDeleted.has(dirPath));
+}
+
 function parseApplyJournal(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Apply journal is invalid.");
   const operations = new Set(["pull_apply", "initial_import", "replace_local_with_server", "rebuild_from_server"]);
@@ -17073,6 +17095,10 @@ function parseApplyJournal(value) {
       !(value.authoring_base === null || /^[0-9a-f]{40}$/u.test(value.authoring_base)) ||
       !Array.isArray(value.touched_paths) || value.touched_paths.some((p) => typeof p !== "string" || !isSafeJournalPath(p))
     )) ||
+    (value.locally_deleted_directories !== undefined && (
+      !Array.isArray(value.locally_deleted_directories) ||
+      value.locally_deleted_directories.some((p) => typeof p !== "string" || !isSafeJournalPath(p))
+    )) ||
     !isNullableString(value.recovery_bundle_id) ||
     !isNullableString(value.last_completed_step) ||
     !isNullableString(value.redacted_error_category)
@@ -17092,7 +17118,8 @@ function parseApplyJournal(value) {
     target_root_ignore_oid: null,
     local_only_paths: [],
     local_only_presence: {},
-    deferred_local_paths: []
+    deferred_local_paths: [],
+    locally_deleted_directories: []
   }, value);
 }
 

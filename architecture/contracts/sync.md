@@ -139,6 +139,12 @@ Event retention removes only a contiguous prefix of a vault's events. In the sam
 
 Clients materialize explicit directories and remove tombstones only according to `OBTS-SAF-006`. Historical state without directory intent cannot invent right-click folder deletion from a Git tree.
 
+### OBTS-SYNC-DIR-002: An Apply Never Undoes A Local Folder Deletion
+
+A folder the user deleted stays deleted on the device until the server has decided the deletion. Before an apply that preserves local changes writes anything, the device lists the target's explicit directories that are absent from the pre-apply visible state and that its own directory state shows the user removed: a pending local delete intent covers the folder, or the folder was present at the device's last directory observation and nothing recorded its removal. That list is durable in the apply journal, so a restarted apply makes the same choice. The apply does not create those folders and does not count them in its touched footprint, because it changes nothing there. The deletion remains local work: the apply's directory reconciliation records a delete intent for every expected folder that is absent, and the next proposal carries it. A proposal with an explicit base may leave a pending directory intent for a later proposal; the apply of that proposal's accepted commit, whose explicit directories still list the folder, is exactly such an apply.
+
+The device's directory state is the evidence; the target alone never is. A folder the device never observed and the target lists, such as another device's new folder, is created. A folder the user did not touch and another device deleted is removed under `OBTS-SAF-006`. A note the target places inside a folder the user deleted is still written, with its parent folder, because the apply never drops another device's note; the pending folder deletion then meets that note at the server, which classifies it under the ordinary directory policy. Nothing here removes a note: a folder deletion that the user made is only ever the deletion of an empty folder.
+
 ## Recovery And Rebuild
 
 Lost coordination metadata is repaired before rebuild when a valid device token and intact local Git journal can recover identity and ancestry. Visible filesystem differences are captured before any destructive server apply.

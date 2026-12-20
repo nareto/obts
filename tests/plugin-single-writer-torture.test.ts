@@ -711,7 +711,13 @@ class World {
         this.hints.push(core().recordLocalRenameHint(from, to).catch(() => undefined));
       },
       remove: async (path) => { await core().adapter.remove(path); hint([path]); },
-      mkdir: async (path) => { await core().adapter.mkdir(path); hint([path]); },
+      mkdir: async (path) => {
+        // A shrunk sequence may make a folder before any note made `w/`; the user's new folder creates its parent.
+        const parent = path.slice(0, path.lastIndexOf('/'));
+        if (parent && (await core().adapter.stat(parent))?.type !== 'folder') await core().adapter.mkdir(parent);
+        await core().adapter.mkdir(path);
+        hint([path]);
+      },
       rmdir: async (path) => { await core().adapter.rmdir(path); hint([path]); },
       other: async (frag) => {
         this.count('other-write');
@@ -802,9 +808,17 @@ class World {
     return await this.checkWriterFiles(step);
   }
 
-  /** OBTS must never write other bytes into the writer's files or create files there. */
+  /** Folders under `w/` the user has: the ones made and kept, and those of the notes. */
+  expectedFolders(): Set<string> {
+    return new Set([...this.model.folders, ...[...this.model.notes.values()].map((note) => note.folder)].filter(Boolean).map(Model.folderPath));
+  }
+
+  /** OBTS must never write other bytes into the writer's files or create files there, nor bring back a folder the user deleted. */
   async checkWriterFiles(step: number | 'settle'): Promise<Failure | null> {
     const listed = await listVault(this.writerDir, 'w');
+    const expectedFolders = this.expectedFolders();
+    const recreated = listed.dirs.filter((folder) => !expectedFolders.has(folder));
+    if (recreated.length) return { kind: 'folder_recreated', step, message: `writer folders the user deleted or never made exist: ${recreated.join(', ')}` };
     const expected = new Map([...this.model.notes.values()].map((note) => [this.model.pathOf(note), note]));
     for (const [path, note] of expected) {
       let disk: string | null = null;
@@ -882,7 +896,7 @@ class World {
     if (resurrected.length) return { kind: 'deleted_text_back', step: 'settle', message: `deleted fragments present on the server: ${resurrected.join(', ')}` };
     const files = await this.checkWriterFiles('settle');
     if (files) return files;
-    const expectedFolders = new Set([...this.model.folders, ...[...this.model.notes.values()].map((note) => note.folder)].filter(Boolean).map(Model.folderPath));
+    const expectedFolders = this.expectedFolders();
     const deviceFolders = new Set((await listVault(this.writerDir, 'w')).dirs);
     const folderDiff = [...new Set([...expectedFolders, ...deviceFolders])].filter((folder) => expectedFolders.has(folder) !== deviceFolders.has(folder));
     if (folderDiff.length) return { kind: 'folder_mismatch', step: 'settle', message: `writer folders differ from the user's: ${folderDiff.join(', ')}` };
@@ -1010,7 +1024,9 @@ const suiteCoverage: Record<string, number> = {};
  * Minimal sequences the shrinker found (seeds 7 and 5, 28 steps). Both end in a server conflict
  * on the writer's own note during quiescence, with no other device involved. Seeds 35 and 15 (4 and
  * 6 steps) move a note into a new folder after an edit during the writer's own upload; in seed 35
- * the other device writes only its own note.
+ * the other device writes only its own note. Seeds 116, 73 and 107 (2, 5 and 3 steps) delete a
+ * folder whose deletion is not yet on the server when an apply of the writer's own accepted commit
+ * still lists it; that apply used to create the folder again (OBTS-SYNC-DIR-002).
  */
 const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = [
   {
@@ -1061,6 +1077,34 @@ const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = 
       { op: 'sync', mode: 'hinted', inject: { point: 'upload-merge', steps: [{ op: 'tagRemove', note: 'N0', tag: 't15x001' }] } },
       { op: 'replace', note: 'N0', frag: 'w15x000', by: 'w15x012', via: 'disk' },
       { op: 'move', note: 'N0', folder: 'f1' }
+    ]
+  },
+  {
+    name: 'a folder deleted after the upload that creates it: the apply of the accepted commit leaves it deleted',
+    seed: 116,
+    steps: [
+      { op: 'mkdir', folder: 'f2' },
+      { op: 'sync', mode: 'hinted', inject: { point: 'after-upload', steps: [{ op: 'rmdir', folder: 'f2' }] } }
+    ]
+  },
+  {
+    name: 'a folder deleted, then a move: the rename pair proposal leaves the folder deletion pending and the apply of its accepted commit leaves the folder deleted',
+    seed: 73,
+    steps: [
+      { op: 'create', note: 'N0', folder: '', name: 'n0', frag: 'w73x000' },
+      { op: 'mkdir', folder: 'f3' },
+      { op: 'sync', mode: 'full' },
+      { op: 'rmdir', folder: 'f3' },
+      { op: 'move', note: 'N0', folder: 'f1' }
+    ]
+  },
+  {
+    name: 'a folder made during the snapshot and deleted before the upload of its creation: the apply of the accepted commit leaves it deleted',
+    seed: 107,
+    steps: [
+      { op: 'create', note: 'N0', folder: '', name: 'n0', frag: 'w107x000' },
+      { op: 'sync', mode: 'full', inject: { point: 'snapshot', steps: [{ op: 'mkdir', folder: 'f2' }] } },
+      { op: 'rmdir', folder: 'f2' }
     ]
   }
 ];

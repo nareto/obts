@@ -30902,6 +30902,7 @@ var ObtsObsidianClient = class {
         preflight_fingerprints: {},
         directory_intents: compactedDirectoryIntents,
         explicit_directories: explicitDirectorySet,
+        locally_deleted_directories: [],
         pre_apply_directories: [],
         pre_apply_directory_ctimes: {},
         confirmed_directory_roots: confirmedDirectoryRecovery ? confirmedDirectoryRecovery.roots : [],
@@ -30975,6 +30976,10 @@ var ObtsObsidianClient = class {
       const preApplyDirectories = new Set(localVaultInventory.directories);
       journal.pre_apply_directories = [...preApplyDirectories].sort();
       journal.pre_apply_directory_ctimes = await this.captureDirectoryCreationTimes(journal.pre_apply_directories);
+      if (requireCleanVisibleState && !scope) {
+        journal.locally_deleted_directories = await this.locallyDeletedTargetDirectories(explicitDirectorySet, preApplyDirectories);
+      }
+      const locallyDeleted = new Set(journal.locally_deleted_directories);
       for (const conflictPath of materializationConflictFiles(/* @__PURE__ */ new Set([...targetFiles, ...affected]), localVaultFiles)) {
         if (localOnly.has(conflictPath)) {
           throw new ObtsBlockedError("local_only_collision", "Target file collides with retained local-only content.");
@@ -31054,8 +31059,8 @@ var ObtsObsidianClient = class {
       journal.touched_paths = [.../* @__PURE__ */ new Set([
         ...journal.affected_paths.filter((p) => !alreadyMaterialized.has(p)),
         ...catchupExpectedTree ? journal.deferred_local_paths : [],
-        ...compactedDirectoryIntents.filter((intent) => intent.op === "delete" ? preApplyDirectories.has(intent.path) : !preApplyDirectories.has(intent.path)).map((intent) => intent.path),
-        ...[...scope ? scope.directories : targetMaterializedDirectories].filter((dir) => !preApplyDirectories.has(dir))
+        ...compactedDirectoryIntents.filter((intent) => intent.op === "delete" ? preApplyDirectories.has(intent.path) : !preApplyDirectories.has(intent.path) && !locallyDeleted.has(intent.path)).map((intent) => intent.path),
+        ...[...scope ? scope.directories : targetMaterializedDirectories].filter((dir) => !preApplyDirectories.has(dir) && !locallyDeleted.has(dir))
       ])].sort();
       await writeJson(this.fsp, this.applyJournalPath, journal);
       await this.retainApplyProvenance(journal);
@@ -31153,7 +31158,7 @@ var ObtsObsidianClient = class {
       const removableDirectories = confirmedDirectoryRecovery ? new Set(confirmedDirectoryRecovery.inventory.directories.map((entry) => entry.path)) : preApplyDirectories;
       const residualTombstoneDirectories = scope ? /* @__PURE__ */ new Set() : await this.applyDirectoryChanges(
         compactedDirectoryIntents,
-        explicitDirectorySet,
+        directoriesToMaterialize(journal),
         preApplyDirectories,
         confirmedDirectoryCtimes,
         removableDirectories,
@@ -31419,7 +31424,7 @@ var ObtsObsidianClient = class {
       this.plugin.setInitializationStage("Restoring interrupted directory changes", "recovery_file_apply");
       const residualTombstoneDirectories = await this.applyDirectoryChanges(
         journal.directory_intents || [],
-        journal.explicit_directories || [],
+        directoriesToMaterialize(journal),
         new Set(journal.pre_apply_directories || []),
         journal.confirmed_directory_inventory ? Object.fromEntries(journal.confirmed_directory_inventory.directories.map((entry) => [entry.path, entry.creation_time])) : journal.pre_apply_directory_ctimes || {},
         journal.confirmed_directory_inventory ? new Set(journal.confirmed_directory_inventory.directories.map((entry) => entry.path)) : new Set(journal.pre_apply_directories || []),
@@ -31598,7 +31603,7 @@ var ObtsObsidianClient = class {
       );
       const residualTombstoneDirectories = await this.applyDirectoryChanges(
         journal.directory_intents || [],
-        journal.explicit_directories || [],
+        directoriesToMaterialize(journal),
         new Set(journal.pre_apply_directories || []),
         journal.confirmed_directory_inventory ? Object.fromEntries(journal.confirmed_directory_inventory.directories.map((entry) => [entry.path, entry.creation_time])) : journal.pre_apply_directory_ctimes || {},
         journal.confirmed_directory_inventory ? new Set(journal.confirmed_directory_inventory.directories.map((entry) => entry.path)) : new Set(journal.pre_apply_directories || []),
@@ -36624,6 +36629,16 @@ var ObtsObsidianClient = class {
     }
     return false;
   }
+  // OBTS-SYNC-DIR-002: an explicit target directory that is absent before the
+  // apply and that this device's directory state shows the user removed (a
+  // pending delete intent covers it, or the last observation saw it) is a local
+  // deletion the server has not decided yet. The apply leaves it deleted.
+  async locallyDeletedTargetDirectories(explicitDirectories, preApplyDirectories) {
+    const directoryState = await this.readDirectoryState();
+    const observed = new Set(directoryState.observed_dirs);
+    const pendingDeletes = directoryState.pending_intents.filter((intent) => intent.op === "delete").map((intent) => intent.path);
+    return explicitDirectories.filter((dirPath) => !preApplyDirectories.has(dirPath) && (observed.has(dirPath) || pendingDeletes.some((deleted) => dirPath === deleted || dirPath.startsWith(`${deleted}/`)))).sort();
+  }
   async applyDirectoryChanges(directoryIntents, explicitDirectories, preApplyDirectories = /* @__PURE__ */ new Set(), preApplyDirectoryCtimes = {}, removableDirectories = preApplyDirectories, localOnlyPaths = [], targetMain = null) {
     const policy = targetMain ? (await this.targetApplyPolicy(targetMain)).policy : (await this.readRootIgnorePolicy()).policy;
     directoryIntents = compactDirectoryIntents(directoryIntents).filter((intent) => isSyncableVaultPath(intent.path) && !policy.ignores(intent.path, true));
@@ -38986,6 +39001,10 @@ function applyLockFileChanged(before, after) {
 function utcStamp() {
   return (/* @__PURE__ */ new Date()).toISOString().replace(/[-:]/gu, "").replace(/\.\d+Z$/u, "Z");
 }
+function directoriesToMaterialize(journal) {
+  const locallyDeleted = new Set(journal.locally_deleted_directories || []);
+  return (journal.explicit_directories || []).filter((dirPath) => !locallyDeleted.has(dirPath));
+}
 function parseApplyJournal(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Apply journal is invalid.");
   const operations = /* @__PURE__ */ new Set(["pull_apply", "initial_import", "replace_local_with_server", "rebuild_from_server"]);
@@ -39003,7 +39022,7 @@ function parseApplyJournal(value) {
   const targetFileSizes = value.target_file_sizes === void 0 ? {} : value.target_file_sizes;
   if (journalVersion !== 1 && journalVersion !== 2 && journalVersion !== 3 && journalVersion !== 4 && journalVersion !== 5 && journalVersion !== 6 && journalVersion !== 7 || !isApplyId(value.apply_id) || typeof value.operation_type !== "string" || !operations.has(value.operation_type) || typeof value.target_main !== "string" || !/^[0-9a-f]{40}$/u.test(value.target_main) || !isNullableString(value.expected_prior_local_main) || !isNullableString(value.expected_prior_local_device_ref) || typeof value.phase !== "string" || !phases.has(value.phase) || !Array.isArray(affectedPaths) || affectedPaths.some((filePath) => typeof filePath !== "string" || !isSafeJournalPath(filePath)) || new Set(affectedPaths).size !== affectedPaths.length || !preflight || typeof preflight !== "object" || Array.isArray(preflight) || affectedPaths.some((filePath) => !Object.hasOwn(preflight, filePath) || !isNullableSha256(preflight[filePath])) || journalVersion >= 2 && (!typedPreflight || typeof typedPreflight !== "object" || Array.isArray(typedPreflight) || affectedPaths.some((filePath) => !Object.hasOwn(typedPreflight, filePath) || !isPreflightFingerprint(typedPreflight[filePath]))) || journalVersion >= 3 && (!Array.isArray(directoryIntents) || directoryIntents.some(
     (intent) => !intent || typeof intent !== "object" || Array.isArray(intent) || intent.op !== "create" && intent.op !== "delete" || typeof intent.path !== "string" || !isSafeJournalPath(intent.path)
-  ) || !Array.isArray(explicitDirectories) || explicitDirectories.some((filePath) => typeof filePath !== "string" || !isSafeJournalPath(filePath)) || new Set(explicitDirectories).size !== explicitDirectories.length || !Array.isArray(preApplyDirectories) || preApplyDirectories.some((filePath) => typeof filePath !== "string" || !isSafeJournalPath(filePath)) || new Set(preApplyDirectories).size !== preApplyDirectories.length || !preApplyDirectoryCtimes || typeof preApplyDirectoryCtimes !== "object" || Array.isArray(preApplyDirectoryCtimes) || Object.keys(preApplyDirectoryCtimes).length !== preApplyDirectories.length || preApplyDirectories.some((filePath) => !Object.hasOwn(preApplyDirectoryCtimes, filePath) || !isNullableNonNegativeNumber(preApplyDirectoryCtimes[filePath])) || !Array.isArray(confirmedDirectoryRoots) || confirmedDirectoryRoots.some((filePath) => typeof filePath !== "string" || !isSafeJournalPath(filePath)) || new Set(confirmedDirectoryRoots).size !== confirmedDirectoryRoots.length || !(confirmedDirectoryInventory === null || isValidDirectoryRecoveryInventory(confirmedDirectoryInventory, confirmedDirectoryRoots)) || confirmedDirectoryInventory === null && confirmedDirectoryRoots.length > 0 || typeof value.preserve_local_changes !== "boolean" || !(value.event_seq === null || Number.isSafeInteger(value.event_seq) && value.event_seq >= 0)) || journalVersion >= 4 && !isTargetFileSizeMap(targetFileSizes) || journalVersion >= 5 && (!(value.target_root_ignore_oid === null || /^[0-9a-f]{40}$/u.test(value.target_root_ignore_oid)) || !Array.isArray(value.local_only_paths) || value.local_only_paths.some((filePath) => typeof filePath !== "string" || !isSafeJournalPath(filePath) || !isRecoverableApplyPath(filePath)) || !sameStringArray(value.local_only_paths, [...new Set(value.local_only_paths)].sort()) || !value.local_only_presence || typeof value.local_only_presence !== "object" || Array.isArray(value.local_only_presence) || !sameStringArray(Object.keys(value.local_only_presence).sort(), value.local_only_paths) || Object.values(value.local_only_presence).some((present) => typeof present !== "boolean") || value.local_only_paths.some((filePath) => affectedPaths.some((affected) => affected === filePath || affected.startsWith(`${filePath}/`) || filePath.startsWith(`${affected}/`)))) || journalVersion >= 6 && (!Array.isArray(value.deferred_local_paths) || value.deferred_local_paths.some((filePath) => typeof filePath !== "string" || !isSafeJournalPath(filePath) || !isRecoverableApplyPath(filePath)) || !sameStringArray(value.deferred_local_paths, [...new Set(value.deferred_local_paths)].sort())) || journalVersion >= 7 && (!(value.authoring_base === null || /^[0-9a-f]{40}$/u.test(value.authoring_base)) || !Array.isArray(value.touched_paths) || value.touched_paths.some((p) => typeof p !== "string" || !isSafeJournalPath(p))) || !isNullableString(value.recovery_bundle_id) || !isNullableString(value.last_completed_step) || !isNullableString(value.redacted_error_category)) {
+  ) || !Array.isArray(explicitDirectories) || explicitDirectories.some((filePath) => typeof filePath !== "string" || !isSafeJournalPath(filePath)) || new Set(explicitDirectories).size !== explicitDirectories.length || !Array.isArray(preApplyDirectories) || preApplyDirectories.some((filePath) => typeof filePath !== "string" || !isSafeJournalPath(filePath)) || new Set(preApplyDirectories).size !== preApplyDirectories.length || !preApplyDirectoryCtimes || typeof preApplyDirectoryCtimes !== "object" || Array.isArray(preApplyDirectoryCtimes) || Object.keys(preApplyDirectoryCtimes).length !== preApplyDirectories.length || preApplyDirectories.some((filePath) => !Object.hasOwn(preApplyDirectoryCtimes, filePath) || !isNullableNonNegativeNumber(preApplyDirectoryCtimes[filePath])) || !Array.isArray(confirmedDirectoryRoots) || confirmedDirectoryRoots.some((filePath) => typeof filePath !== "string" || !isSafeJournalPath(filePath)) || new Set(confirmedDirectoryRoots).size !== confirmedDirectoryRoots.length || !(confirmedDirectoryInventory === null || isValidDirectoryRecoveryInventory(confirmedDirectoryInventory, confirmedDirectoryRoots)) || confirmedDirectoryInventory === null && confirmedDirectoryRoots.length > 0 || typeof value.preserve_local_changes !== "boolean" || !(value.event_seq === null || Number.isSafeInteger(value.event_seq) && value.event_seq >= 0)) || journalVersion >= 4 && !isTargetFileSizeMap(targetFileSizes) || journalVersion >= 5 && (!(value.target_root_ignore_oid === null || /^[0-9a-f]{40}$/u.test(value.target_root_ignore_oid)) || !Array.isArray(value.local_only_paths) || value.local_only_paths.some((filePath) => typeof filePath !== "string" || !isSafeJournalPath(filePath) || !isRecoverableApplyPath(filePath)) || !sameStringArray(value.local_only_paths, [...new Set(value.local_only_paths)].sort()) || !value.local_only_presence || typeof value.local_only_presence !== "object" || Array.isArray(value.local_only_presence) || !sameStringArray(Object.keys(value.local_only_presence).sort(), value.local_only_paths) || Object.values(value.local_only_presence).some((present) => typeof present !== "boolean") || value.local_only_paths.some((filePath) => affectedPaths.some((affected) => affected === filePath || affected.startsWith(`${filePath}/`) || filePath.startsWith(`${affected}/`)))) || journalVersion >= 6 && (!Array.isArray(value.deferred_local_paths) || value.deferred_local_paths.some((filePath) => typeof filePath !== "string" || !isSafeJournalPath(filePath) || !isRecoverableApplyPath(filePath)) || !sameStringArray(value.deferred_local_paths, [...new Set(value.deferred_local_paths)].sort())) || journalVersion >= 7 && (!(value.authoring_base === null || /^[0-9a-f]{40}$/u.test(value.authoring_base)) || !Array.isArray(value.touched_paths) || value.touched_paths.some((p) => typeof p !== "string" || !isSafeJournalPath(p))) || value.locally_deleted_directories !== void 0 && (!Array.isArray(value.locally_deleted_directories) || value.locally_deleted_directories.some((p) => typeof p !== "string" || !isSafeJournalPath(p))) || !isNullableString(value.recovery_bundle_id) || !isNullableString(value.last_completed_step) || !isNullableString(value.redacted_error_category)) {
     throw new Error("Apply journal is invalid.");
   }
   return Object.assign({
@@ -39019,7 +39038,8 @@ function parseApplyJournal(value) {
     target_root_ignore_oid: null,
     local_only_paths: [],
     local_only_presence: {},
-    deferred_local_paths: []
+    deferred_local_paths: [],
+    locally_deleted_directories: []
   }, value);
 }
 function isTargetFileSizeMap(value) {
