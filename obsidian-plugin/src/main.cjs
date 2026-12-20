@@ -8754,7 +8754,8 @@ class ObtsObsidianClient {
       const drained = (await this.localChangedPathsFromTree(target, true)).snapshot;
       Object.assign(snapshot, drained);
     }
-    const directoryIntents = (await this.readDirectoryState()).pending_intents;
+    const directoryState = await this.readDirectoryState();
+    const directoryIntents = directoryState.pending_intents;
     const classify = (raw) => this.mutateStaleProvenance(async (current) => {
       const ancestry = new Map();
       const older = async (a, b) => {
@@ -8764,7 +8765,10 @@ class ObtsObsidianClient {
       };
       const changedFiles = [...new Set([...target.keys(), ...snapshot.entries.keys()])]
         .filter((p) => target.get(p) !== snapshot.entries.get(p)?.entry.oid);
-      const targetDirectories = new Set([...target.keys()].flatMap(directoryPrefixes));
+      // Canonical folders without tracked files exist only as directory state:
+      // every recorded empty folder is canonical unless its pending intent,
+      // which also blocks retirement below, says otherwise.
+      const targetDirectories = new Set([...[...target.keys()].flatMap(directoryPrefixes), ...directoryState.explicit_empty_dirs]);
       const differences = indexPaths(changedFiles.map((p) => [p, p]));
       const obligations = indexPaths(Object.entries(current.obligations));
       const horizons = indexPaths(current.horizons.flatMap((h) => h.touched.map((p) => [p, h])));

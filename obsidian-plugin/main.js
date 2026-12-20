@@ -23988,7 +23988,7 @@ var {
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.2";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.3";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -31817,7 +31817,8 @@ var ObtsObsidianClient = class {
       const drained = (await this.localChangedPathsFromTree(target, true)).snapshot;
       Object.assign(snapshot, drained);
     }
-    const directoryIntents = (await this.readDirectoryState()).pending_intents;
+    const directoryState = await this.readDirectoryState();
+    const directoryIntents = directoryState.pending_intents;
     const classify = (raw) => this.mutateStaleProvenance(async (current) => {
       const ancestry = /* @__PURE__ */ new Map();
       const older = async (a, b) => {
@@ -31826,7 +31827,7 @@ var ObtsObsidianClient = class {
         return ancestry.get(key);
       };
       const changedFiles = [.../* @__PURE__ */ new Set([...target.keys(), ...snapshot.entries.keys()])].filter((p) => target.get(p) !== snapshot.entries.get(p)?.entry.oid);
-      const targetDirectories = new Set([...target.keys()].flatMap(directoryPrefixes));
+      const targetDirectories = /* @__PURE__ */ new Set([...[...target.keys()].flatMap(directoryPrefixes), ...directoryState.explicit_empty_dirs]);
       const differences = indexPaths(changedFiles.map((p) => [p, p]));
       const obligations = indexPaths(Object.entries(current.obligations));
       const horizons = indexPaths(current.horizons.flatMap((h) => h.touched.map((p) => [p, h])));
