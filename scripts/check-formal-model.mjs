@@ -143,10 +143,10 @@ const requiredChecks = new Map([
   ['fm002-folder-apply-safety', 'positive-safety'],
   ['fm002-folder-apply-reach-kept-deletion', 'reachability'],
   ['fm002-folder-apply-negative-materialize-all', 'negative-control'],
-  ...['safety', 'safety-wide', 'clean-base-safety'].map((id) => [`fm002-delta-${id}`, 'positive-safety']),
+  ...['safety', 'safety-wide', 'clean-base-safety', 'catchup-safety'].map((id) => [`fm002-delta-${id}`, 'positive-safety']),
   ['fm002-delta-liveness', 'positive-liveness'],
-  ...['ref-only', 'deferred', 'untouched', 'inventory-rescue', 'own-deletion-deferred'].map((id) => [`fm002-delta-reach-${id}`, 'reachability']),
-  ...['ref-only-tree', 'trust-hints', 'skip-inventory', 'clean-local-main', 'clean-ignores-rebuild', 'clean-takes-rejected'].map((id) => [`fm002-delta-negative-${id}`, 'negative-control'])
+  ...['ref-only', 'deferred', 'untouched', 'inventory-rescue', 'own-deletion-deferred', 'catchup-deletion-deferred'].map((id) => [`fm002-delta-reach-${id}`, 'reachability']),
+  ...['ref-only-tree', 'trust-hints', 'skip-inventory', 'clean-local-main', 'clean-ignores-rebuild', 'clean-takes-rejected', 'catchup-drops-own'].map((id) => [`fm002-delta-negative-${id}`, 'negative-control'])
 ]);
 
 try {

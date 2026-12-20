@@ -3946,3 +3946,247 @@ describe('durable atomic rename proposals after stale conflict resolution', () =
     expect((await f.plugin.readState()).last_error_code).toBeNull();
   });
 });
+
+// OBTS-SYNC-ACK-001: an own accepted commit P stays the clean reference of its
+// paths across a catch-up pass whose target (another device's earlier commit,
+// retained from a pull) does not contain P.
+describe('own accepted commit carried across a catch-up pass', () => {
+  const OWN = 'own text\n';
+  async function ownAcceptedDuringCatchup(during: 'delete' | 'rename' | 'edit' | 'none', remoteOnOwnAfter = false, staleEditor = false) {
+    const f = await fixture();
+    const otherDir = join(f.root, 'other');
+    await mkdir(otherDir);
+    const other = new ObtsPluginClient(otherDir, { serverUrl: f.url, deviceName: 'stale-other' });
+    await f.pair(other);
+    await other.syncOnce({ fullAudit: true });
+    // P adds own.md; its upload fails once, so P stays queued.
+    await writeFile(join(f.dir, 'own.md'), OWN);
+    await f.core.recordLocalChangeHint(['own.md']);
+    const upload = f.core.uploadQueuedCommit.bind(f.core);
+    f.core.uploadQueuedCommit = async () => { throw Object.assign(new Error('offline'), { code: 'network_error' }); };
+    await f.plugin.syncOnce().catch(() => undefined);
+    f.core.uploadQueuedCommit = upload;
+    const p = (await f.core.readQueue()).pending_commit;
+    expect(p).toBeTruthy();
+    // Another device's commit arrives; the poll pulls it but keeps it for later, behind queued P.
+    await writeFile(join(otherDir, 'note.md'), REMOTE);
+    await other.syncOnce({ fullAudit: true });
+    const remoteCommit = (await f.server.git.getRef(f.vaultId, 'refs/heads/main'))!;
+    await f.core.pollRemoteEventsAndApply({ deltaApply: true });
+    expect((await f.plugin.readState()).local_main).toBe(f.m0);
+    if (remoteOnOwnAfter) {
+      // The other device edits P's file once P is merged.
+      const merge = f.server.sync as any;
+      const original = merge.mergeDeviceCommit.bind(merge);
+      merge.mergeDeviceCommit = async (...args: any[]) => {
+        const result = await original(...args);
+        merge.mergeDeviceCommit = original;
+        await f.remote(REMOTE, { 'own.md': 'other device line\nown text\n' });
+        return result;
+      };
+    }
+    // An editor still showing note.md's pre-apply bytes with a typed line saves
+    // when the first pass, which writes the other device's change there, ends,
+    // and then closes, so it does not keep saving the same stale buffer.
+    let view: string | null = null;
+    if (staleEditor) openEditor(f, 'note.md', () => view ?? BASE);
+    const targets: string[] = [];
+    const apply = f.core.applyTargetMain.bind(f.core);
+    f.core.applyTargetMain = async (...args: any[]) => {
+      targets.push(args[0]);
+      if (staleEditor && args[0] === remoteCommit) view = LOCAL;
+      const applied = await apply(...args);
+      // The editor saved its stale buffer at the end of that pass; then it closes.
+      if (staleEditor && args[0] === remoteCommit) f.core.plugin.app.workspace = { getLeavesOfType: () => [] };
+      if (args[0] === remoteCommit) {
+        if (during === 'delete') await f.core.adapter.remove('own.md');
+        if (during === 'rename') {
+          await f.core.adapter.rename('own.md', 'renamed.md');
+          await f.core.recordLocalRenameHint('own.md', 'renamed.md');
+        }
+        if (during === 'edit') await f.core.adapter.write('own.md', 'own text\nuser line\n');
+        if (during !== 'none') await f.core.recordLocalChangeHint(['own.md']);
+      }
+      return applied;
+    };
+    await f.plugin.syncOnce();
+    f.core.applyTargetMain = apply;
+    // The catch-up applied the retained commit first, then the target carrying P.
+    expect(targets[0]).toBe(remoteCommit);
+    expect(targets.length).toBeGreaterThan(1);
+    return { f, p };
+  }
+  async function settle(f: Awaited<ReturnType<typeof fixture>>) {
+    for (let round = 0; round < 3; round += 1) {
+      await markHorizonsExpired(f.core);
+      await f.plugin.syncOnce();
+    }
+    const main = (await f.server.git.getRef(f.vaultId, 'refs/heads/main'))!;
+    expect((await f.plugin.readState()).local_main).toBe(main);
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+    return new Set(await f.server.git.listTreePaths(f.vaultId, main));
+  }
+
+  it.each(['delete', 'rename'] as const)('keeps P\'s file %sd during the catch-up and syncs it without a conflict', async (during) => {
+    const { f } = await ownAcceptedDuringCatchup(during);
+    const local = await readdir(f.dir);
+    expect(local).not.toContain('own.md');
+    const server = await settle(f);
+    expect(server.has('own.md')).toBe(false);
+    expect((await readdir(f.dir)).includes('own.md')).toBe(false);
+    if (during === 'rename') {
+      expect(server.has('renamed.md')).toBe(true);
+      expect(await f.canonical('renamed.md')).toBe(OWN);
+    }
+    expect(await f.canonical()).toBe(REMOTE);
+  }, 120_000);
+
+  it('keeps an edit typed into P\'s file during the catch-up', async () => {
+    const { f } = await ownAcceptedDuringCatchup('edit');
+    expect(await readFile(join(f.dir, 'own.md'), 'utf8')).toBe('own text\nuser line\n');
+    await settle(f);
+    expect(await f.canonical('own.md')).toBe('own text\nuser line\n');
+  }, 120_000);
+
+  it('takes another device\'s later change to P\'s file when the user left it alone', async () => {
+    const { f } = await ownAcceptedDuringCatchup('none', true);
+    await settle(f);
+    expect(await readFile(join(f.dir, 'own.md'), 'utf8')).toBe('other device line\nown text\n');
+    expect(await f.canonical('own.md')).toBe('other device line\nown text\n');
+  }, 120_000);
+
+  it('still proposes a stale editor save over the first pass\'s write at the pre-apply base', async () => {
+    const { f, p } = await ownAcceptedDuringCatchup('none', false, true);
+    for (let round = 0; round < 3; round += 1) {
+      await markHorizonsExpired(f.core);
+      await f.plugin.syncOnce().catch(() => undefined);
+    }
+    const conflicts = (await f.server.store.snapshot()).conflicts;
+    const canonical = await f.canonical();
+    // The other device's line is never dropped: merged with the typed line, or kept in a protected conflict.
+    expect(canonical).toContain('remote');
+    if (conflicts.length === 0) expect(canonical).toBe(MERGED);
+    else expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toContain('local');
+    expect(await f.canonical('own.md')).toBe(OWN);
+    expect(p).toBeTruthy();
+  }, 120_000);
+
+  it('merges a user edit with another device\'s later change to P\'s file, or protects both', async () => {
+    const { f } = await ownAcceptedDuringCatchup('edit', true);
+    expect(await readFile(join(f.dir, 'own.md'), 'utf8')).toBe('own text\nuser line\n');
+    for (let round = 0; round < 3; round += 1) {
+      await markHorizonsExpired(f.core);
+      await f.plugin.syncOnce().catch(() => undefined);
+    }
+    const conflicts = (await f.server.store.snapshot()).conflicts;
+    const canonical = await f.canonical('own.md');
+    if (conflicts.length === 0) {
+      expect(canonical).toContain('other device line');
+      expect(canonical).toContain('user line');
+    } else {
+      // A protected conflict keeps both texts reviewable; the device keeps the user's bytes.
+      expect(canonical).toContain('other device line');
+      expect(await readFile(join(f.dir, 'own.md'), 'utf8')).toContain('user line');
+    }
+  }, 120_000);
+});
+
+// OBTS-SYNC-ACK-001, catch-up: the same carried own commit seen from a note the
+// user keeps editing. The last catch-up step must not hold the note at the base
+// from before the device's own accepted upload.
+describe('a catch-up step that carries the device\'s own accepted commit', () => {
+  const CONTINUED = LOCAL.replace('local', 'local and typed on');
+  // The device's own commit P is queued while a pull checkpoint for an older
+  // target C1 is retained; the server then merges P onto C1. The next pull is
+  // a catch-up: first C1, which lacks P (M0 stays the pre-upload local_main),
+  // then a target that contains P.
+  async function retainedCatchupFixture(c1Note: string) {
+    const f = await fixture();
+    const c1 = await f.remote(c1Note, { 'other.md': 'other\n' });
+    await f.core.adapter.write('note.md', LOCAL);
+    const p = await f.core.createLocalCommit('own edit');
+    await f.core.writeQueue({ pending_commit: p, expected_device_ref: f.m0, status: 'queued_local', attempts: 0 });
+    expect(await f.core.pullAndApply(true)).toBe(false);
+    expect((await f.plugin.readState()).local_main).toBe(f.m0);
+    expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('merged');
+    // Same line as P's change: with M0 as base the server would see P as concurrent.
+    await f.core.adapter.write('note.md', CONTINUED);
+    await f.plugin.recordLocalChangeHint(['note.md']);
+    const targets: string[] = [];
+    const apply = f.core.applyTargetMain.bind(f.core);
+    f.core.applyTargetMain = async (target: string, ...rest: any[]) => { targets.push(target); return apply(target, ...rest); };
+    return { f, p, c1, targets };
+  }
+  async function syncUntilSettled(f: Awaited<ReturnType<typeof fixture>>) {
+    let status = '';
+    for (let attempt = 0; attempt < 6 && !['Synced', 'Conflict resolution needed'].includes(status); attempt += 1) {
+      status = (await f.plugin.syncOnce()).status;
+    }
+    return status;
+  }
+
+  it('one writer: leaves no base older than P on the note and merges the continued edits', async () => {
+    const { f, p, c1, targets } = await retainedCatchupFixture(BASE);
+    expect(await f.core.pullAndApply(true)).toBe(true);
+    expect(targets[0]).toBe(c1);
+    expect(targets.length).toBeGreaterThan(1);
+    expect(await f.core.isAncestor(p, targets.at(-1))).toBe(true);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(CONTINUED);
+    // No base older than P may stay on the note: no obligation at all, or one at P.
+    const held = (await f.provenance()).obligations['note.md']?.base;
+    expect(held === undefined || held === p).toBe(true);
+    expect(await syncUntilSettled(f)).toBe('Synced');
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+    expect(await f.canonical()).toBe(CONTINUED);
+    // The next edit settles on top of the accepted cohort, still without a conflict.
+    const again = CONTINUED.replace('typed on', 'typed on again');
+    await f.core.adapter.write('note.md', again);
+    await f.plugin.recordLocalChangeHint(['note.md']);
+    expect(await syncUntilSettled(f)).toBe('Synced');
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+    expect(await f.canonical()).toBe(again);
+    expect(await f.canonical('other.md')).toBe('other\n');
+  });
+
+  // Control (rule 2): another device changed the note in C1, so the target's
+  // entry is not P's; the note keeps M0 and the other device's text ends in a
+  // merge or a protected conflict.
+  it('keeps the catch-up M0 where the target merged another device\'s change into the note', async () => {
+    const { f } = await retainedCatchupFixture(REMOTE);
+    expect(await f.core.pullAndApply(true)).toBe(true);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(CONTINUED);
+    expect((await f.provenance()).obligations['note.md']?.base).toBe(f.m0);
+    const status = await syncUntilSettled(f);
+    if (status === 'Synced') expect(await f.canonical()).toBe(CONTINUED.replace('first', 'remote'));
+    else {
+      expect(status).toBe('Conflict resolution needed');
+      expect(await f.canonical()).toBe(MERGED);
+    }
+  });
+
+  // Control (rule 2): an earlier catch-up step left a horizon on the note, as a
+  // write would, after which an editor may save bytes derived from that write.
+  // The note keeps M0 and P's accepted text is not silently replaced.
+  it('keeps the catch-up M0 when an earlier step left a horizon on the note', async () => {
+    const { f, p, targets } = await retainedCatchupFixture(BASE);
+    const apply = f.core.applyTargetMain;
+    f.core.applyTargetMain = async (target: string, ...rest: any[]) => {
+      if (targets.length === 1) await f.core.mutateStaleProvenance(async (saved: any) => {
+        saved.horizons.push({ apply_id: `apply_${Date.now()}_0123456789abcdef`, base: f.m0, touched: ['note.md'], expiry: Date.now() + HORIZON_LIVE_MS });
+      });
+      return apply(target, ...rest);
+    };
+    expect(await f.core.pullAndApply(true)).toBe(true);
+    expect(targets.length).toBeGreaterThan(1);
+    const saved = await f.provenance();
+    expect(saved.obligations['note.md']?.base).toBe(f.m0);
+    expect(saved.horizons.some((h: any) => Object.values(h.held_bases || {}).includes(p))).toBe(false);
+    await markHorizonsExpired(f.core);
+    const status = await syncUntilSettled(f);
+    if (status === 'Synced') expect(await f.canonical()).toBe(CONTINUED);
+    else {
+      expect(status).toBe('Conflict resolution needed');
+      expect(await f.canonical()).toBe(LOCAL);
+    }
+  });
+});

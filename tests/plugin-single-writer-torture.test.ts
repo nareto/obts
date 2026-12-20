@@ -1027,6 +1027,9 @@ const suiteCoverage: Record<string, number> = {};
  * the other device writes only its own note. Seeds 116, 73 and 107 (2, 5 and 3 steps) delete a
  * folder whose deletion is not yet on the server when an apply of the writer's own accepted commit
  * still lists it; that apply used to create the folder again (OBTS-SYNC-DIR-002).
+ * Seed 193 (8 steps) renames a note while a catch-up applies the other device's earlier commit before
+ * the one carrying the writer's queued rename; seed 80 (5 steps) edits a note across the same kind
+ * of catch-up, whose last step used to keep the base from before the writer's own upload.
  */
 const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = [
   {
@@ -1105,6 +1108,34 @@ const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = 
       { op: 'create', note: 'N0', folder: '', name: 'n0', frag: 'w107x000' },
       { op: 'sync', mode: 'full', inject: { point: 'snapshot', steps: [{ op: 'mkdir', folder: 'f2' }] } },
       { op: 'rmdir', folder: 'f2' }
+    ]
+  },
+  {
+    name: 'a rename during a catch-up that first applies another device\'s commit, after an own rename was queued: the old name comes back',
+    seed: 193,
+    steps: [
+      { op: 'create', note: 'N0', folder: '', name: 'n0', frag: 'w193x000' },
+      { op: 'sync', mode: 'full' },
+      { op: 'create', note: 'N193x002', folder: 'f1', name: 'n193x003', frag: 'w193x004' },
+      { op: 'sync', mode: 'hinted', inject: { point: 'after-upload', steps: [{ op: 'rename', note: 'N193x002', name: 'n193x005' }] } },
+      { op: 'other', frag: 'o193x008' },
+      { op: 'sync', mode: 'poll' },
+      { op: 'insert', note: 'N0', frag: 'w193x009', line: 0.604065930005163, pos: 0.38600980397313833, newLine: false, via: 'disk' },
+      { op: 'sync', mode: 'full', inject: { point: 'snapshot', steps: [{ op: 'rename', note: 'N193x002', name: 'n193x010' }] } }
+    ]
+  },
+  {
+    name: 'a poll downloads another device\'s change behind a queued own commit, then an edit: the catch-up after the upload keeps the pre-upload base',
+    seed: 80,
+    steps: [
+      { op: 'create', note: 'N0', folder: '', name: 'n0', frag: 'w80x000' },
+      { op: 'other', frag: 'o80x006' },
+      { op: 'sync', mode: 'hinted', inject: { point: 'apply-stage', steps: [
+        { op: 'other', frag: 'o80x007' },
+        { op: 'insert', note: 'N0', frag: 'w80x008', line: 0.9335385099984705, pos: 0.2412228926550597, newLine: false, via: 'editor' }
+      ] } },
+      { op: 'sync', mode: 'poll' },
+      { op: 'insert', note: 'N0', frag: 'w80x013', line: 0.339076888281852, pos: 0.5437360575888306, newLine: true, via: 'editor' }
     ]
   }
 ];

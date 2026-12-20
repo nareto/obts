@@ -1,5 +1,5 @@
 schema_version: 1
-revision: 97
+revision: 98
 status: current
 updated: 2026-12-20
 authoritative_artifacts:
@@ -41,7 +41,7 @@ formal_models:
     path: architecture/models/formal/OBTSDistributedSync.tla
     architecture_revision: 48
     companion_path: architecture/models/formal/OBTSDeltaApply.tla
-    companion_architecture_revision: 94
+    companion_architecture_revision: 98
     main_advance_path: architecture/models/formal/OBTSMainAdvance.tla
     main_advance_architecture_revision: 48
     directory_checkpoint_path: architecture/models/formal/OBTSDirectoryCheckpoint.tla

@@ -3344,6 +3344,24 @@
             "tests/plugin-in-place-apply.test.ts",
             "tests/plugin-stale-proposal.test.ts"
           ]
+        },
+        "ApplyCatchupPass": {
+          "contracts": [
+            "OBTS-SYNC-ACK-001",
+            "OBTS-SYNC-DELTA-001",
+            "OBTS-SAF-002"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:6238-6249",
+            "obsidian-plugin/src/main.cjs:7234-7247",
+            "obsidian-plugin/src/main.cjs:7404-7436",
+            "obsidian-plugin/src/main.cjs:7496-7508",
+            "obsidian-plugin/src/main.cjs:12136-12150"
+          ],
+          "tests": [
+            "tests/plugin-stale-proposal.test.ts",
+            "tests/plugin-single-writer-torture.test.ts"
+          ]
         }
       }
     },

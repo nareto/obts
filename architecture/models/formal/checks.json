@@ -3807,6 +3807,66 @@
         "minDistinct": 1788,
         "minDepth": 3
       }
+    },
+    {
+      "id": "fm002-delta-catchup-safety",
+      "model": "OBTSDeltaApply",
+      "timeoutMs": 300000,
+      "heapMb": 2048,
+      "maximumDistinctStates": 2000000,
+      "maximumDepth": 100,
+      "config": "configs/delta-catchup-safety.cfg",
+      "kind": "positive-safety",
+      "baseline": {
+        "generated": 1974776,
+        "distinct": 728433,
+        "depth": 19,
+        "minGenerated": 987388,
+        "minDistinct": 364216,
+        "minDepth": 9
+      }
+    },
+    {
+      "id": "fm002-delta-reach-catchup-deletion-deferred",
+      "model": "OBTSDeltaApply",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 100,
+      "config": "configs/delta-reach-catchup-deletion-deferred.cfg",
+      "kind": "reachability",
+      "expectedInvariant": "NoCarriedDeletionDeferred",
+      "requiredWitness": "ApplyFootprint",
+      "minimumTraceDepth": 8,
+      "baseline": {
+        "generated": 15891,
+        "distinct": 8407,
+        "depth": 8,
+        "minGenerated": 7945,
+        "minDistinct": 4203,
+        "minDepth": 4
+      }
+    },
+    {
+      "id": "fm002-delta-negative-catchup-drops-own",
+      "model": "OBTSDeltaApply",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 100,
+      "config": "configs/delta-negative-catchup-drops-own.cfg",
+      "kind": "negative-control",
+      "expectedInvariant": "DeletionNotUndone",
+      "requiredWitness": "ApplyFootprint",
+      "minimumTraceDepth": 8,
+      "baseline": {
+        "generated": 15891,
+        "distinct": 8409,
+        "depth": 8,
+        "minGenerated": 7945,
+        "minDistinct": 4204,
+        "minDepth": 4
+      }
     }
   ]
 }

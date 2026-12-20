@@ -6058,7 +6058,10 @@ class ObtsObsidianClient {
       Array.isArray(saved.recovery_bundles) && saved.recovery_bundles.every((bundle) => bundle &&
         /^rec_[A-Za-z0-9_-]+$/u.test(bundle.bundle_id) && Array.isArray(bundle.paths) &&
         bundle.paths.length > 0 && bundle.paths.every(isSafeJournalPath)) &&
-      Array.isArray(saved.capture_pending_paths) && saved.capture_pending_paths.every(isSafeJournalPath);
+      Array.isArray(saved.capture_pending_paths) && saved.capture_pending_paths.every(isSafeJournalPath) &&
+      (saved.own_commit === undefined || saved.own_commit === null || isGitObjectId(saved.own_commit)) &&
+      (saved.own_written_paths === undefined ||
+        Array.isArray(saved.own_written_paths) && saved.own_written_paths.every(isSafeJournalPath));
     if ((!validV1 && !validV2) || saved.vault_id !== state.vault_id || saved.device_id !== state.device_id ||
       !isGitObjectId(saved.target_main) || (saved.local_head !== null && !isGitObjectId(saved.local_head)) ||
       (saved.accepted_ref !== null && !isGitObjectId(saved.accepted_ref))) {
@@ -6232,10 +6235,16 @@ class ObtsObsidianClient {
           !(await this.isAncestor(authoringBase, pulled.manifest.target_main))) {
         throw new ObtsBlockedError("catchup_recovery_required", "The original catch-up authoring base or its target ancestry cannot be proven. Preserve local files and recovery evidence.");
       }
+      // OBTS-SYNC-ACK-001: a pass whose target lacks the own accepted commit P
+      // moves the local head off P without writing P's paths; they stay P-derived.
+      const ownQueue = await this.readQueue();
+      const ownCommit = (ownQueue.status !== "conflicted" && ownQueue.pending_commit) ||
+        (await this.readStaleProvenance()).accepted_proposal?.commit || null;
       catchup = { version: 2, vault_id: state.vault_id, device_id: state.device_id,
         target_main: pulled.manifest.target_main, local_head: expectedHead, accepted_ref: acceptedRef,
         authoring_base: authoringBase, expected_head: expectedHead, expected_tree: expectedCommit.commit.tree,
-        preserved_paths: [], recovery_bundles: [], capture_pending_paths: [] };
+        preserved_paths: [], recovery_bundles: [], capture_pending_paths: [],
+        own_commit: ownCommit && ownCommit === state.local_head ? ownCommit : null, own_written_paths: [] };
       await writeJson(this.fsp, this.catchupPath, catchup);
     }
     if (catchup?.version === 2 && !(await this.isAncestor(catchup.authoring_base, pulled.manifest.target_main))) {
@@ -7222,7 +7231,7 @@ class ObtsObsidianClient {
     return { paths, files, directories: ancestors };
   }
 
-  async preApplyAuthoringBase(state, targetMain) {
+  async preApplyAuthoringBase(state, targetMain, carriedByCatchup = false) {
     const queue = await this.readQueue();
     const saved = await this.readStaleProvenance();
     const accepted = queue.pending_commit
@@ -7233,8 +7242,8 @@ class ObtsObsidianClient {
     if (held) await this.mutateStaleProvenance(async (current) => {
       await this.settleHeldProposal(current, p, targetMain, true);
     });
-    if (!p || state.local_head !== p || !await this.isAncestor(p, targetMain) ||
-        state.local_main && await this.isAncestor(p, state.local_main)) return state.local_main;
+    if (!p || !await this.isAncestor(p, targetMain) || state.local_main && await this.isAncestor(p, state.local_main) ||
+        state.local_head !== p && !(carriedByCatchup && await this.catchupCarriesOwnCommit(state, p))) return state.local_main;
     // Stale evidence must agree; never upgrade an uncertain stale identity to P.
     if (saved.intent?.commit === p && accepted.base !== saved.intent.base) return state.local_main;
     // A settled acceptance is the only proof that the server kept P's bytes; a
@@ -7389,8 +7398,9 @@ class ObtsObsidianClient {
 
   // OBTS-SYNC-ACK-001: the paths of the device's own commit P, whose
   // integration the target contains, that still derive from P's bytes: no
-  // rebuild reset local_head since P's capture, or the rebuild held them as
-  // P-derived work. Their file is unedited only if it equals P's entry;
+  // rebuild reset local_head since P's capture, the rebuild held them as
+  // P-derived work, or a catch-up pass whose target lacked P moved the head
+  // without writing them. Their file is unedited only if it equals P's entry;
   // local_main's older entry there is a deletion of P's text, not a clean file.
   // A conflicted proposal is not P even once its resolution made it an
   // ancestor of the target: keep_server keeps the server's bytes on its paths.
@@ -7403,9 +7413,24 @@ class ObtsObsidianClient {
     const [base] = await git.findMergeBase({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, oids: [p, state.local_main] });
     if (!base) return none;
     const entries = await this.listTreeBlobOids(p);
+    const catchup = await this.readDurableCatchup();
+    const carried = (q) => catchup?.version === 2 && catchup.own_commit === p &&
+      !(catchup.own_written_paths || []).some((written) => changedPathsConflict(written, q));
     const paths = new Set((await this.changedTreePaths(base, p)).filter((q) =>
-      state.local_head === p || saved.obligations[q]?.base === p));
+      state.local_head === p || saved.obligations[q]?.base === p || carried(q)));
     return { paths, entries };
+  }
+
+  // OBTS-SYNC-ACK-001: catch-up passes whose targets lacked P moved the local
+  // head off P but wrote none of P's paths, so the vault still derives from P
+  // exactly as if the head had stayed on P.
+  async catchupCarriesOwnCommit(state, p) {
+    const catchup = await this.readDurableCatchup();
+    if (catchup?.version !== 2 || catchup.own_commit !== p || !state.local_main) return false;
+    const [base] = await git.findMergeBase({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, oids: [p, state.local_main] });
+    if (!base) return false;
+    const written = catchup.own_written_paths || [];
+    return !(await this.changedTreePaths(base, p)).some((q) => written.some((path) => changedPathsConflict(path, q)));
   }
 
   async applyTargetMain(
@@ -7468,9 +7493,16 @@ class ObtsObsidianClient {
       updated_at: nowIso()
     }));
       this.reportOperationProgress("Applying", "apply_recovery_prepare");
-      const authoringBase = catchupExpectedTree
-        ? (await this.readDurableCatchup())?.authoring_base || await this.preApplyAuthoringBase(state, targetMain)
-        : await this.preApplyAuthoringBase(state, targetMain);
+      // A catch-up keeps its recorded M0 unless its passes carried the own
+      // accepted commit P to a target that contains P: then M0 is P, as if
+      // the local head had stayed on P (OBTS-SYNC-ACK-001).
+      const durableCatchup = catchupExpectedTree ? await this.readDurableCatchup() : null;
+      const carriesOwn = Boolean(durableCatchup?.version === 2 && durableCatchup.own_commit &&
+        await this.isAncestor(durableCatchup.own_commit, targetMain) &&
+        await this.catchupCarriesOwnCommit(state, durableCatchup.own_commit));
+      const authoringBase = durableCatchup?.authoring_base && !carriesOwn
+        ? durableCatchup.authoring_base
+        : await this.preApplyAuthoringBase(state, targetMain, carriesOwn);
       // Read after the pre-apply base settled P's own carried cohort paths.
       const priorProvenance = await this.readStaleProvenance();
       const refOnly = requireCleanVisibleState && !rebuild && !catchupExpectedTree && !consentBaselineBundleId &&
@@ -12113,6 +12145,12 @@ class ObtsObsidianClient {
     if (catchup) {
       const localHead = await this.resolveRef("refs/heads/local");
       const next = Object.assign({}, catchup, { local_head: localHead });
+      // Only an ordinary pull apply leaves P's unwritten paths P-derived; any
+      // path it may have written, and every path after another operation, is not.
+      if (catchup.version === 2 && catchup.own_commit && journal) {
+        if (journal.operation_type !== "pull_apply") next.own_commit = null;
+        else next.own_written_paths = [...new Set([...(catchup.own_written_paths || []), ...(journal.affected_paths || [])])].sort();
+      }
       if (catchup.version === 2 && localHead && await this.commitExists(localHead)) {
         const commit = await git.readCommit({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, oid: localHead });
         next.expected_head = localHead;

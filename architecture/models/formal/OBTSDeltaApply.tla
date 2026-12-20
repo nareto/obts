@@ -3,7 +3,8 @@ EXTENDS Naturals, FiniteSets, TLC
 
 (***************************************************************************
 OBTS-FM-002 change-proportional apply and capture companion, architecture
-revision 94 (revision 48 plus the accepted-own-commit clean reference). Refines OBTS-SYNC-DELTA-001 with OBTS-SYNC-ACK-001,
+revision 98 (revision 48 plus the accepted-own-commit clean reference of
+revisions 94 and 97). Refines OBTS-SYNC-DELTA-001 with OBTS-SYNC-ACK-001,
 OBTS-SYNC-STALE-001 and OBTS-SAF-002 for one client and a symbolic server.
 
 Values are fresh symbolic file versions per path (0 is the initial version).
@@ -63,11 +64,24 @@ Mutant CleanTakesRejected treats rejected paths as P-derived (the commit-ancestr
 test before this refinement) and must fail NoRebaseOverKeptServer: a file the
 user moved or reverted after the capture is deferred and its base moved onto
 the bytes the server kept, so the next upload would replace them.
+
+Architecture revision 98 adds the catch-up pass of OBTS-SYNC-ACK-001 behind
+CatchupPass. Push records the canonical tree it found (`prior`); when that
+tree held a remote change the client had not applied, a catch-up applies it
+first (`ApplyCatchupPass`): its footprint is {p : prior[p] # lmain[p]}, it
+moves `lmain` to `prior` and resets the head, and P's accepted paths it did not
+write stay P-derived (`carried`). The next ApplyFootprint, whose target
+carries P, judges them against P's bytes. Mutant CatchupDropsOwn forgets the
+carried paths, as the plugin did before revision 98, and must fail
+DeletionNotUndone: a file the user deleted after P's capture is written back.
+The pass is modeled only where it defers nothing and P has no kept path;
+deferral inside catch-up is the catch-up recovery obligation of OBTS-FM-001.
+With CatchupPass FALSE the state space is the revision-94 one.
 ***************************************************************************)
 CONSTANTS Paths, MaxUserEdits, MaxRemoteEdits, InventoryPeriod,
           RefOnlyIgnoresTree, PreflightTrustsHints, SkipInventory,
           UserReverts, QueuedRebuild, CleanAgainstLocalMain, CleanIgnoresRebuildWrite,
-          CleanTakesRejected
+          CleanTakesRejected, CatchupPass, CatchupDropsOwn
 
 ASSUME IsFiniteSet(Paths) /\ Paths # {}
 ASSUME MaxUserEdits \in Nat /\ MaxRemoteEdits \in Nat
@@ -76,6 +90,7 @@ ASSUME RefOnlyIgnoresTree \in BOOLEAN /\ PreflightTrustsHints \in BOOLEAN /\ Ski
 ASSUME UserReverts \in BOOLEAN /\ QueuedRebuild \in BOOLEAN
 ASSUME CleanAgainstLocalMain \in BOOLEAN /\ CleanIgnoresRebuildWrite \in BOOLEAN
 ASSUME CleanTakesRejected \in BOOLEAN
+ASSUME CatchupPass \in BOOLEAN /\ CatchupDropsOwn \in BOOLEAN
 
 Values == 0..(MaxUserEdits + MaxRemoteEdits)
 CycleCap == InventoryPeriod + 1
@@ -108,12 +123,18 @@ VARIABLES
   deleted,     \* ghost: own text the user deleted on the path (0 = none)
   undone,      \* ghost: an apply wrote a deleted own text back
   rejected,    \* paths of the last push whose bytes the server kept (keep_server)
-  rebasedRejected \* ghost: an apply moved a deferred path's base onto kept bytes
+  rebasedRejected, \* ghost: an apply moved a deferred path's base onto kept bytes
+  prior,       \* canonical tree the last push found (an earlier catch-up target)
+  priorPending, \* that tree holds a remote change not yet applied
+  carried,     \* P's accepted paths a catch-up pass left unwritten
+  carriedDeferred \* ghost: an apply deferred a carried path the user deleted
 
 vars == <<server, epoch, preserved, disk, head, abase, stale, pushed, applied,
           hinted, missed, dirty, latest, userEdits, remoteEdits, cycles, age,
           lastApply, rescued, lmain, headOwn, held, taken, deleted, undone,
-          rejected, rebasedRejected>>
+          rejected, rebasedRejected, prior, priorPending, carried, carriedDeferred>>
+
+Catchup == <<prior, priorPending, carried, carriedDeferred>>
 
 Fresh == 1 + userEdits + remoteEdits
 \* Pre-apply authoring base M0: the own head, or local_main after a rebuild.
@@ -123,7 +144,7 @@ CanApply == pushed /\ applied # epoch
 \* The path's bytes derive from P's accepted bytes (OBTS-SYNC-ACK-001).
 OwnDerived(p) ==
   /\ (p \in taken \/ (CleanTakesRejected /\ p \in rejected))
-  /\ (headOwn \/ p \in held \/ CleanIgnoresRebuildWrite)
+  /\ (headOwn \/ p \in held \/ (p \in carried /\ ~CatchupDropsOwn) \/ CleanIgnoresRebuildWrite)
   /\ ~CleanAgainstLocalMain
 GateClean(p) ==
   IF PreflightTrustsHints THEN p \notin hinted
@@ -158,6 +179,10 @@ Init ==
   /\ undone = FALSE
   /\ rejected = {}
   /\ rebasedRejected = FALSE
+  /\ prior = [p \in Paths |-> 0]
+  /\ priorPending = FALSE
+  /\ carried = {}
+  /\ carriedDeferred = FALSE
 
 UserEdit(p, delivered) ==
   /\ userEdits < MaxUserEdits
@@ -171,7 +196,7 @@ UserEdit(p, delivered) ==
   /\ UNCHANGED <<server, epoch, preserved, head, abase, stale, pushed, applied,
                  remoteEdits, cycles, age, lastApply, rescued, lmain, headOwn,
                  held, taken, undone, rejected,
-                 rebasedRejected>>
+                 rebasedRejected, Catchup>>
 
 \* The watcher delivered a durable hint for the edit.
 UserEditHinted == \E p \in Paths : UserEdit(p, TRUE)
@@ -198,7 +223,7 @@ UserRevert ==
   /\ UNCHANGED <<server, epoch, preserved, head, abase, stale, pushed, applied,
                  remoteEdits, cycles, age, lastApply, rescued, lmain, headOwn,
                  held, taken, undone, rejected,
-                 rebasedRejected>>
+                 rebasedRejected, Catchup>>
 
 \* Rebuild from server main while the captured commit P is queued. Paths still
 \* holding P's bytes take canonical bytes (P stays queued and reaches them
@@ -218,7 +243,7 @@ RebuildWhileQueued ==
   /\ UNCHANGED <<server, epoch, preserved, head, abase, stale, pushed, applied,
                  hinted, missed, dirty, latest, userEdits, remoteEdits, cycles,
                  age, lastApply, rescued, taken, undone, rejected,
-                 rebasedRejected>>
+                 rebasedRejected, Catchup>>
 
 CaptureSet(S) ==
   /\ head' = [p \in Paths |-> IF p \in S THEN disk[p] ELSE head[p]]
@@ -237,7 +262,7 @@ HintCapture ==
   /\ UNCHANGED <<server, epoch, preserved, disk, abase, stale, applied, latest,
                  userEdits, remoteEdits, cycles, lastApply, rescued, lmain,
                  headOwn, held, taken, deleted, undone, rejected,
-                 rebasedRejected>>
+                 rebasedRejected, Catchup>>
 
 \* Whole-vault metadata inventory: startup, resume, invalid scan state,
 \* request, or the bounded schedule.
@@ -251,7 +276,7 @@ Inventory ==
   /\ UNCHANGED <<server, epoch, preserved, disk, abase, stale, applied, latest,
                  userEdits, remoteEdits, lastApply, lmain, headOwn, held, taken,
                  deleted, undone, rejected,
-                 rebasedRejected>>
+                 rebasedRejected, Catchup>>
 
 \* One background cycle elapses; the schedule forces an inventory first.
 Tick ==
@@ -261,7 +286,7 @@ Tick ==
   /\ UNCHANGED <<server, epoch, preserved, disk, head, abase, stale, pushed,
                  applied, hinted, missed, dirty, latest, userEdits, remoteEdits,
                  lastApply, rescued, lmain, headOwn, held, taken, deleted, undone, rejected,
-                 rebasedRejected>>
+                 rebasedRejected, Catchup>>
 
 \* Another client's accepted proposal changes canonical main.
 RemoteEdit ==
@@ -272,7 +297,7 @@ RemoteEdit ==
   /\ UNCHANGED <<preserved, disk, head, abase, stale, pushed, applied, hinted,
                  missed, dirty, latest, userEdits, cycles, age, lastApply, rescued,
                  lmain, headOwn, held, taken, deleted, undone, rejected,
-                 rebasedRejected>>
+                 rebasedRejected, Catchup>>
 
 \* Upload and server integration of every captured change. With reverts or
 \* rebuilds, values repeat, so an accepted path's base must become the
@@ -294,9 +319,14 @@ Push ==
         /\ stale' = IF tracked THEN stale \ accepted ELSE stale
   /\ epoch' = epoch + 1
   /\ pushed' = TRUE
+  \* A remote change the client has not applied makes the found tree an
+  \* earlier catch-up target; an earlier own integration not yet applied is
+  \* outside the catch-up pass modeled here.
+  /\ prior' = IF CatchupPass THEN server ELSE prior
+  /\ priorPending' = (CatchupPass /\ applied # epoch /\ taken = {})
   /\ UNCHANGED <<disk, head, applied, hinted, missed, dirty, latest,
                  userEdits, remoteEdits, cycles, age, lastApply, rescued, lmain,
-                 headOwn, held, deleted, undone, rebasedRejected>>
+                 headOwn, held, deleted, undone, rebasedRejected, carried, carriedDeferred>>
 
 \* Empty footprint and no sticky obligation: move refs and acknowledge only.
 ApplyRefOnly ==
@@ -311,9 +341,12 @@ ApplyRefOnly ==
   /\ held' = {}
   /\ taken' = {}
   /\ rejected' = {}
+  /\ lmain' = IF CatchupPass THEN server ELSE lmain
+  /\ priorPending' = FALSE
+  /\ carried' = {}
   /\ UNCHANGED <<server, epoch, preserved, disk, stale, pushed, hinted, missed,
                  dirty, latest, userEdits, remoteEdits, cycles, age, rescued,
-                 lmain, deleted, undone, rebasedRejected>>
+                 deleted, undone, rebasedRejected, prior, carriedDeferred>>
 
 \* Footprint-scoped apply with in-gate re-read of every footprint path. A
 \* deferred P-derived path is ordinary work on P's accepted bytes, which the
@@ -334,14 +367,42 @@ ApplyFootprint ==
         /\ lastApply' = [kind |-> "footprint", deferred |-> D, untouched |-> dirty \ F]
         /\ undone' = (undone \/ \E p \in W : deleted[p] # 0 /\ server[p] = deleted[p])
         /\ rebasedRejected' = (rebasedRejected \/ Own \cap rejected # {})
+        /\ carriedDeferred' = (carriedDeferred \/ \E p \in D : p \in carried /\ deleted[p] # 0)
   /\ head' = server
   /\ applied' = epoch
   /\ headOwn' = TRUE
   /\ held' = {}
   /\ taken' = {}
   /\ rejected' = {}
+  /\ lmain' = IF CatchupPass THEN server ELSE lmain
+  /\ priorPending' = FALSE
+  /\ carried' = {}
   /\ UNCHANGED <<server, epoch, preserved, pushed, hinted, missed, dirty, latest,
-                 userEdits, remoteEdits, cycles, age, rescued, lmain, deleted>>
+                 userEdits, remoteEdits, cycles, age, rescued, deleted, prior>>
+
+\* OBTS-SYNC-ACK-001 catch-up pass: apply the earlier canonical tree the push
+\* found, before the target that carries P. It writes only its footprint over
+\* local_main, re-read in the gate against the local head and local_main, then
+\* moves local_main to that tree and resets the head. P's accepted paths it did
+\* not write still hold P's bytes and stay P-derived for the next apply.
+ApplyCatchupPass ==
+  /\ CatchupPass
+  /\ pushed
+  /\ priorPending
+  /\ headOwn
+  /\ rejected = {}
+  /\ LET F == {p \in Paths : prior[p] # lmain[p]}
+     IN /\ \A p \in F : disk[p] \in {head[p], lmain[p]}
+        /\ disk' = [p \in Paths |-> IF p \in F THEN prior[p] ELSE disk[p]]
+        /\ carried' = taken \ F
+        /\ undone' = (undone \/ \E p \in F : deleted[p] # 0 /\ prior[p] = deleted[p])
+  /\ lmain' = prior
+  /\ headOwn' = FALSE
+  /\ priorPending' = FALSE
+  /\ UNCHANGED <<server, epoch, preserved, head, abase, stale, pushed, applied,
+                 hinted, missed, dirty, latest, userEdits, remoteEdits, cycles,
+                 age, lastApply, rescued, held, taken, deleted, rejected,
+                 rebasedRejected, prior, carriedDeferred>>
 
 Next ==
   \/ UserEditHinted
@@ -355,6 +416,7 @@ Next ==
   \/ Push
   \/ ApplyRefOnly
   \/ ApplyFootprint
+  \/ ApplyCatchupPass
 
 Spec == Init /\ [][Next]_vars
 
@@ -393,6 +455,10 @@ TypeOK ==
   /\ undone \in BOOLEAN
   /\ rejected \subseteq Paths
   /\ rebasedRejected \in BOOLEAN
+  /\ prior \in [Paths -> Values]
+  /\ priorPending \in BOOLEAN
+  /\ carried \subseteq Paths
+  /\ carriedDeferred \in BOOLEAN
 
 \* OBTS-SAF-002: the latest local version stays visible, captured, or preserved by the server.
 NoLocalEditLost ==
@@ -401,8 +467,11 @@ NoLocalEditLost ==
 
 \* Moving refs never makes unchanged visible bytes look like a local edit
 \* (which a later capture would upload as a revert of canonical content).
+\* Between a catch-up pass and the next apply, a carried path's reference is
+\* P's bytes, which it still holds.
+VisibleRef(p) == IF ~headOwn /\ p \in carried THEN head[p] ELSE M0[p]
 NoPhantomEdit ==
-  \A p \in Paths \ dirty : disk[p] = M0[p]
+  \A p \in Paths \ dirty : disk[p] = VisibleRef(p)
 
 \* OBTS-SYNC-ACK-001: an apply never writes back own text the user deleted
 \* after it was captured; the deletion reaches main through the next capture.
@@ -438,6 +507,8 @@ NoRefOnlyApply == lastApply.kind # "ref-only"
 NoDeferredFootprintPath == lastApply.deferred = {}
 NoUntouchedEditAcrossApply == ~(lastApply.kind = "footprint" /\ lastApply.untouched \cap missed # {})
 NoMissedEditRescued == ~rescued
+\* The apply after a catch-up pass defers a carried path the user deleted.
+NoCarriedDeletionDeferred == ~carriedDeferred
 NoOwnDeletionDeferred ==
   ~(lastApply.kind = "footprint" /\ \E p \in lastApply.deferred : deleted[p] # 0 /\ p \notin stale)
 
@@ -452,6 +523,7 @@ CompanionActions == {
   "RemoteEdit",
   "Push",
   "ApplyRefOnly",
-  "ApplyFootprint"
+  "ApplyFootprint",
+  "ApplyCatchupPass"
 }
 =============================================================================
