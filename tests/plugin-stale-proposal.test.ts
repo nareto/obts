@@ -86,6 +86,14 @@ function openEditor(f: Awaited<ReturnType<typeof fixture>>, path: string, text: 
   f.core.plugin.flushOpenMarkdownEditorsToDisk = (...args: any[]) => pluginMain.prototype.flushOpenMarkdownEditorsToDisk.call(f.core.plugin, ...args);
 }
 
+/** A commit that descends from `parent` but is no ancestor of anything the device created. */
+async function siblingCommit(core: any, parent: string) {
+  const { tree } = (await git.readCommit({ fs: core.fs, dir: core.vaultDir, gitdir: core.gitdir, oid: parent })).commit;
+  const author = { name: 'sibling', email: 'sibling@example.invalid', timestamp: 1, timezoneOffset: 0 };
+  return await git.writeCommit({ fs: core.fs, dir: core.vaultDir, gitdir: core.gitdir,
+    commit: { tree, parent: [parent], author, committer: author, message: 'sibling commit\n' } });
+}
+
 async function markHorizonsExpired(core: any) {
   await core.mutateStaleProvenance(async (saved: any) => { for (const h of saved.horizons) h.expiry = Date.now() - 1; });
 }
@@ -953,6 +961,20 @@ describe('accepted ordinary rename base boundaries', () => {
     await f.core.mutateStaleProvenance(async (saved: any) => { saved.accepted_proposal.base = f.m0; });
     await f.core.preApplyAuthoringBase(await f.plugin.readState(), f.p);
     expect((await f.provenance()).rename_pairs[0].base).toBe(f.p);
+  });
+
+  // R1: a live horizon on an endpoint means a save after P's capture may hold
+  // bytes older than P, even at P's own recorded base.
+  it.each([['at P\'s recorded base', true], ['at an independent base', false]] as const)('keeps the pair base of a stale proposal while an endpoint horizon %s is live', async (_kind, own) => {
+    const f = await pendingRename();
+    expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('merged');
+    const other = own ? f.m0 : await siblingCommit(f.core, f.m0);
+    await f.core.mutateStaleProvenance(async (saved: any) => {
+      saved.accepted_proposal.base = f.m0;
+      saved.horizons.push({ apply_id: 'apply_endpoint', base: other, touched: ['note.md'], expiry: Date.now() + HORIZON_LIVE_MS });
+    });
+    await f.core.preApplyAuthoringBase(await f.plugin.readState(), f.p);
+    expect((await f.provenance()).rename_pairs[0].base).toBe(f.m0);
   });
 
   it('advances an independent second pair when the first pair has an older obligation', async () => {
@@ -2038,10 +2060,38 @@ describe('queued proposal-derived rebuild work', () => {
   });
 });
 
+describe('apply clean check against the tracked base', () => {
+  // Counterexample D of the exact-base model, through a rebuild that keeps a
+  // queued upload's bytes but resets local_main: the user deleted what the
+  // queued upload P had captured, so the file again equals local_main's
+  // version. After P is accepted, the apply takes that file as clean and
+  // writes P's text back.
+  it.skip('one writer: a rebuild that keeps a queued upload, then a deletion of its text, gets the text written back by the apply today (R2)', async () => {
+    const f = await fixture();
+    const typed = BASE.replace('unchanged middle', 'unchanged middle typed');
+    await f.core.adapter.write('note.md', typed);
+    const p = await f.core.createLocalCommit('typed before rebuild');
+    await f.core.writeQueue({ pending_commit: p, pending_proposal_base: null, expected_device_ref: f.m0, status: 'queued_local', attempts: 0 });
+    await f.core.writeState({ ...await f.plugin.readState(), local_head: p });
+    await f.core.adapter.write('note.md', BASE);
+    await f.remote(BASE, { 'untouched.md': 'remote unrelated\n' });
+    expect((await f.core.rebuildFromServerMain()).preservedPendingCommit).toBe(p);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(BASE);
+    expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('merged');
+    expect(await f.canonical()).toBe(typed);
+    await f.core.pullAndApply(true);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(BASE);
+    for (let attempt = 0; attempt < 4; attempt += 1) if ((await f.plugin.syncOnce()).status === 'Synced') break;
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(BASE);
+    expect(await f.canonical()).toBe(BASE);
+    expect(await f.canonical('untouched.md')).toBe('remote unrelated\n');
+  });
+});
+
 describe('continued authoring after an acknowledged proposal', () => {
   // The acknowledged target settled the device's own bytes there, so a
   // continuation derives from P, not from P's older recorded proposal base.
-  it('advances a cohort path the target carries exactly as P', async () => {
+  async function acceptedCarriedCohort() {
     const f = await fixture();
     await f.core.adapter.write('note.md', LOCAL);
     await f.core.mutateStaleProvenance(async (saved: any) => {
@@ -2050,15 +2100,223 @@ describe('continued authoring after an acknowledged proposal', () => {
     expect(await f.core.queueStaleCohort(f.m0, f.m0)).toBe(true);
     const p = (await f.plugin.readQueue()).pending_commit!;
     expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('merged');
-    const target = await f.server.git.getRef(f.vaultId, 'refs/heads/main');
-    await f.core.mutateStaleProvenance(async (saved: any) => {
-      saved.accepted_proposal = { commit: p, base: f.m0 };
-      saved.obligations['note.md'] = { base: f.m0, generation: 0, signature: 'uncaptured' };
-    });
-    await f.core.preApplyAuthoringBase(await f.plugin.readState(), target);
+    const target = (await f.server.git.getRef(f.vaultId, 'refs/heads/main'))!;
     const saved = await f.core.readStaleProvenance();
-    expect(saved.obligations['note.md'].base).toBe(p);
-    expect(await f.core.resolveRef(`refs/obts/stale-bases/${p}`)).toBe(p);
+    expect(saved.accepted_proposal).toEqual({ commit: p, base: f.m0 });
+    expect(saved.intent.captures['note.md']).toBe(saved.obligations['note.md'].generation);
+    return { ...f, p, target };
+  }
+
+  it('settles a cohort path the target carries exactly as P', async () => {
+    const f = await acceptedCarriedCohort();
+    await f.core.preApplyAuthoringBase(await f.plugin.readState(), f.target);
+    const saved = await f.core.readStaleProvenance();
+    expect(saved.obligations).toEqual({});
+    expect(saved.horizons.filter((h: any) => h.touched.includes('note.md'))).toEqual([]);
+  });
+
+  // R1: whatever re-based the path after P's capture cancels the settlement.
+  it.each(['a live horizon', 'a reclassified obligation'] as const)('keeps the recorded base of a carried cohort path re-based after the capture by %s', async (kind) => {
+    const f = await acceptedCarriedCohort();
+    await f.core.mutateStaleProvenance(async (saved: any) => {
+      if (kind === 'a live horizon') saved.horizons.push({ apply_id: 'apply_after_capture', base: f.m0, touched: ['note.md'], expiry: Date.now() + HORIZON_LIVE_MS });
+      else saved.obligations['note.md'].generation += 1;
+    });
+    await f.core.preApplyAuthoringBase(await f.plugin.readState(), f.target);
+    const saved = await f.core.readStaleProvenance();
+    expect(saved.obligations['note.md'].base).toBe(f.m0);
+    expect(saved.horizons.filter((h: any) => h.touched.includes('note.md')).every((h: any) => !h.held_bases?.['note.md'])).toBe(true);
+  });
+
+  // Counterexample C of the exact-base model: an OBTS apply wrote another
+  // device's change, a second local program edited the file and was captured
+  // as P, then an editor still showing the pre-apply note saved over it. P is
+  // accepted unchanged, but the file no longer derives from P.
+  it('keeps another device\'s and a second writer\'s text when a stale editor saves after the capture of an accepted cohort', async () => {
+    const f = await fixture();
+    await f.remote();
+    await f.core.pullAndApply(true);
+    await f.core.mutateStaleProvenance(async (saved: any) => {
+      for (const h of saved.horizons) if (h.touched.includes('note.md')) h.expiry = Date.now() + HORIZON_LIVE_MS;
+    });
+    const secondWriter = REMOTE.replace('last', 'second writer');
+    await f.core.adapter.write('note.md', secondWriter);
+    const applied = await f.plugin.readState();
+    expect(await f.core.queueStaleCohort(applied.local_main, applied.server_device_ref)).toBe(true);
+    const q = await f.plugin.readQueue();
+    expect(q.pending_proposal_base).toBe(f.m0);
+    const staleSave = BASE.replace('unchanged middle', 'typed in a stale view');
+    await f.core.adapter.write('note.md', staleSave);
+    expect((await f.core.uploadQueuedCommit(q)).status).toBe('merged');
+    expect(await f.canonical()).toBe(secondWriter);
+    const accepted = await f.plugin.readState();
+    const pulled = await f.core.pull(accepted.vault_id, accepted.device_id, await f.core.readDeviceToken(), accepted.local_main, 'latest', 0);
+    await f.core.importPack(pulled.packfile);
+    expect(await f.core.preApplyAuthoringBase(accepted, pulled.manifest.target_main)).toBe(q.pending_commit);
+    expect((await f.provenance()).obligations['note.md']?.base).toBe(f.m0);
+
+    await f.core.pullAndApply(true);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(staleSave);
+    const state = await f.plugin.readState();
+    await f.core.queueStaleCohort(state.local_main, state.server_device_ref);
+    const next = await f.plugin.readQueue();
+    expect(next.pending_proposal_base).toBe(f.m0);
+    const result = await f.core.uploadQueuedCommit(next);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(staleSave);
+    if (result.status === 'merged') {
+      expect(await f.canonical()).toBe('remote\n\ntyped in a stale view\n\nsecond writer\n');
+    } else {
+      expect(result.status).toBe('conflicted');
+      expect(await f.canonical()).toBe(secondWriter);
+    }
+  });
+
+  it('settles the carried cohort of an accepted stale proposal so continued typing goes up without an explicit base', async () => {
+    const f = await fixture();
+    await f.remote();
+    await f.core.pullAndApply(true);
+    await f.core.adapter.write('note.md', MERGED);
+    await expire(f.core);
+    const q = await f.plugin.readQueue();
+    expect(q.pending_proposal_base).toBe(f.m0);
+    const continued = MERGED.replace('local', 'local continued');
+    const real = (f.server.sync as any).mergeDeviceCommit.bind(f.server.sync);
+    let typed = false;
+    vi.spyOn(f.server.sync as any, 'mergeDeviceCommit').mockImplementation(async (...args: any[]) => {
+      if (!typed) {
+        typed = true;
+        await f.core.adapter.write('note.md', continued);
+        await f.plugin.recordLocalChangeHint(['note.md']);
+      }
+      return real(...args);
+    });
+    expect((await f.core.uploadQueuedCommit(q)).status).toBe('merged');
+    expect(typed).toBe(true);
+    const modes: string[] = [];
+    const noteMode = f.core.noteSyncTimingApplyMode.bind(f.core);
+    f.core.noteSyncTimingApplyMode = (mode: string) => { modes.push(mode); return noteMode(mode); };
+    await f.core.pullAndApply(true);
+    expect(modes).toEqual(['ref_only']);
+    expect((await f.provenance()).obligations).toEqual({});
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(continued);
+
+    const uploaded: any[] = [];
+    const upload = f.core.uploadQueuedCommit.bind(f.core);
+    f.core.uploadQueuedCommit = async (queue: any, ...rest: any[]) => { uploaded.push(queue); return upload(queue, ...rest); };
+    expect((await f.plugin.syncOnce()).status).toBe('Synced');
+    expect(uploaded.length).toBeGreaterThan(0);
+    expect(uploaded.every((queue) => !queue.pending_proposal_base)).toBe(true);
+    expect(await f.canonical()).toBe(continued);
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+  });
+
+  // Follow-up, not step 2: a rename recorded while a stale cohort P uploads is
+  // lowered to P's recorded base by P's own obligation on the source. The
+  // pre-apply upgrade advances only a pair at exactly local_main, so after P
+  // settles the source the pair still claims P's recorded base and P's own edit
+  // conflicts with the same-line typing in the renamed note.
+  it.skip('one writer: a rename during the upload of a stale cohort plus same-line typing conflicts today (pair base behind the accepted cohort)', async () => {
+    const f = await fixture();
+    await f.remote();
+    await f.core.pullAndApply(true);
+    await f.core.adapter.write('note.md', MERGED);
+    await expire(f.core);
+    const q = await f.plugin.readQueue();
+    expect(q.pending_proposal_base).toBe(f.m0);
+    const continued = MERGED.replace('local', 'local continued');
+    const real = (f.server.sync as any).mergeDeviceCommit.bind(f.server.sync);
+    let renamed = false;
+    vi.spyOn(f.server.sync as any, 'mergeDeviceCommit').mockImplementation(async (...args: any[]) => {
+      if (!renamed) {
+        renamed = true;
+        await f.core.adapter.rename('note.md', 'renamed.md');
+        await f.core.recordLocalRenameHint('note.md', 'renamed.md');
+        await f.core.adapter.write('renamed.md', continued);
+        await f.plugin.recordLocalChangeHint(['renamed.md']);
+      }
+      return real(...args);
+    });
+    expect((await f.core.uploadQueuedCommit(q)).status).toBe('merged');
+    // Today: lowered to P's recorded base by P's own obligation on note.md.
+    expect((await f.provenance()).rename_pairs[0].base).toBe(f.m0);
+    await f.core.pullAndApply(true);
+    // The apply's tail queues the rename cohort; it should claim P.
+    expect((await f.plugin.readQueue()).pending_proposal_base).toBe(q.pending_commit);
+    for (let attempt = 0; attempt < 4 && !(await f.plugin.readState()).last_error_code; attempt += 1) {
+      if ((await f.plugin.syncOnce()).status === 'Synced') break;
+    }
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+    expect(await f.canonical('renamed.md')).toBe(continued);
+    await expect(f.canonical()).rejects.toThrow();
+  });
+
+  it('keeps the recorded base where the target merged another device\'s change into the cohort path', async () => {
+    const f = await fixture();
+    await f.remote();
+    await f.core.pullAndApply(true);
+    await f.core.adapter.write('note.md', LOCAL);
+    await expire(f.core);
+    const q = await f.plugin.readQueue();
+    const typedText = LOCAL.replace('local', 'local typed');
+    const real = (f.server.sync as any).mergeDeviceCommit.bind(f.server.sync);
+    let typed = false;
+    vi.spyOn(f.server.sync as any, 'mergeDeviceCommit').mockImplementation(async (...args: any[]) => {
+      if (!typed) {
+        typed = true;
+        await f.core.adapter.write('note.md', typedText);
+        await f.plugin.recordLocalChangeHint(['note.md']);
+      }
+      return real(...args);
+    });
+    expect((await f.core.uploadQueuedCommit(q)).status).toBe('merged');
+    expect(await f.canonical()).toBe(MERGED);
+    const state = await f.plugin.readState();
+    const pulled = await f.core.pull(state.vault_id, state.device_id, await f.core.readDeviceToken(), state.local_main, 'latest', 0);
+    await f.core.importPack(pulled.packfile);
+    expect(await f.core.preApplyAuthoringBase(state, pulled.manifest.target_main)).toBe(q.pending_commit);
+    expect((await f.provenance()).obligations['note.md'].base).toBe(f.m0);
+    await f.core.pullAndApply(true);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(typedText);
+    let result: any = null;
+    for (let attempt = 0; attempt < 4 && !['Synced', 'Conflict resolution needed'].includes(result?.status); attempt += 1) {
+      result = await f.plugin.syncOnce();
+    }
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(typedText);
+    if (result.status === 'Synced') expect(await f.canonical()).toContain('remote');
+    else expect(await f.canonical()).toBe(MERGED);
+  });
+
+  it('still proposes a stale editor buffer at the pre-apply base when the apply of P writes its path', async () => {
+    const f = await fixture();
+    await f.remote();
+    await f.core.pullAndApply(true);
+    await f.core.adapter.write('note.md', MERGED);
+    await expire(f.core);
+    const q = await f.plugin.readQueue();
+    expect(q.pending_proposal_base).toBe(f.m0);
+    const p = q.pending_commit;
+    expect((await f.core.uploadQueuedCommit(q)).status).toBe('merged');
+    await f.remote(MERGED, { 'untouched.md': 'second remote untouched\n' });
+    const staleBuffer = 'unchanged\ntyped in a stale view\n';
+    openEditor(f, 'untouched.md', () => staleBuffer);
+    await f.core.pullAndApply(true);
+    // The post-apply flush writes the stale view back inside the horizon.
+    await f.core.flushEditorBuffersToDisk();
+    expect(await readFile(join(f.dir, 'untouched.md'), 'utf8')).toBe(staleBuffer);
+    expect((await f.provenance()).obligations['note.md']).toBeUndefined();
+    const state = await f.plugin.readState();
+    expect(await f.core.queueStaleCohort(state.local_main, state.server_device_ref)).toBe(true);
+    const next = await f.plugin.readQueue();
+    expect(next.pending_proposal_base).toBe(p);
+    const result = await f.core.uploadQueuedCommit(next);
+    expect(await readFile(join(f.dir, 'untouched.md'), 'utf8')).toBe(staleBuffer);
+    if (result.status === 'merged') {
+      expect(await f.canonical('untouched.md')).toContain('second remote untouched');
+      expect(await f.canonical('untouched.md')).toContain('typed in a stale view');
+    } else {
+      expect(result.status).toBe('conflicted');
+      expect(await f.canonical('untouched.md')).toBe('second remote untouched\n');
+    }
   });
 
   it('keeps the recorded base when older independent evidence overlaps a cohort path', async () => {
@@ -2077,6 +2335,11 @@ describe('continued authoring after an acknowledged proposal', () => {
     expect(await older(saved({ obligations: { dir: { base: f.m0 } } }))).toBe(true);
     expect(await older(saved({ horizons: [{ touched: ['dir'], base: f.m0 }] }))).toBe(true);
     expect(await older(saved({ rename_pairs: [{ source_path: 'dir/note.md', destination_path: 'dir/other.md' }] }))).toBe(true);
+    // A pending pair whose base lies between P's recorded base and P is not.
+    expect(await older(saved({ rename_pairs: [{ source_path: 'dir/note.md', destination_path: 'dir/other.md', base: f.m0 }] }))).toBe(false);
+    expect(await older(saved({ rename_pairs: [{ source_path: 'dir/note.md', destination_path: 'dir/other.md', base: p }] }))).toBe(false);
+    const sibling = await siblingCommit(f.core, f.m0);
+    expect(await older(saved({ rename_pairs: [{ source_path: 'dir/note.md', destination_path: 'dir/other.md', base: sibling }] }))).toBe(true);
     expect(await older(saved({ held_proposals: [{ commit: f.m0, fallbacks: { 'dir/note.md': f.m0 } }] }))).toBe(true);
     expect(await older(saved({ intent: { commit: f.m0, captures: { 'dir/note.md': 1 }, rename_pairs: [] } }))).toBe(true);
     expect(await older(saved({ intent: { commit: f.m0, captures: {}, rename_pairs: [{ source_path: 'dir/note.md', destination_path: 'dir/other.md' }] } }))).toBe(true);
@@ -3015,7 +3278,10 @@ describe('durable atomic rename proposals after stale conflict resolution', () =
     const deviceCommit = await f.server.git.getRef(f.vaultId, state.device_ref!);
     const operations = (await f.server.store.exportOperationHistory(f.vaultId)).filter((row) =>
       row.operation_type === 'device_push' && row.device_id === state.device_id && row.target_commit === deviceCommit);
-    expect(operations.at(-1)?.proposal_base).toBe(pairedTarget);
+    // A settled acceptance ends the path's obligation, so the successor may be an ordinary proposal built on the
+    // target that carries the accepted proposal; it never claims a base older than that proposal.
+    expect([null, pairedTarget]).toContain(operations.at(-1)?.proposal_base);
+    expect(await f.server.git.isAncestor(f.vaultId, pairedTarget!, deviceCommit!)).toBe(true);
   });
 
   it('retains and unblocks a successor rename only after use_device installs its predecessor', async () => {

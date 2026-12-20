@@ -16,7 +16,7 @@ Formal models are bounded refinements of stable contracts in `architecture/contr
 | Specification | `OBTSApplyRecovery.tla` |
 | TLC configuration | `OBTSApplyRecovery.cfg`, `OBTSApplyRecoveryLiveness.cfg` |
 | Executable check | `npm run test:formal` |
-| In-place companion / revision | `OBTSApplyInPlace.tla`, revision 36; gated modify/delete safety, liveness, recovery/seam witnesses and gate-off/external controls; `OBTSStaleProposal.tla` provenance companion (revision 36, acknowledgement per-path rule revision 62) |
+| In-place companion / revision | `OBTSApplyInPlace.tla`, revision 36; gated modify/delete safety, liveness, recovery/seam witnesses and gate-off/external controls; `OBTSStaleProposal.tla` provenance companion (revision 36, acknowledgement per-path rule revisions 62 and 92) |
 | Unreadable-journal companion / revision | `OBTSApplyJournalHeal.tla`, revision 72; quarantine-before-disturb ordering, identity-bound reconstruction, evidence-derived phase, retirement proof, torn-marker repair on resume, fail-closed block and rebuild escape; six mandatory negative controls |
 
 The model covers one client, one path, the captured local version, one concurrent local edit, a target server version, recovery staging/publication, mutation, verification, ref and coordination publication, acknowledgement intent, cleanup, one crash, and restart. Values stand for exact bytes plus path identity and provenance.
@@ -93,7 +93,7 @@ The companion assumes crash-safe publication, protected Git closure, ordered M0/
 
 The stale-proposal companion also checks acknowledged P as the global authoring base, the per-path revision-62 rule for P's own stale cohort, and missing/already-contained fallbacks; atomic retirement-to-old-base horizon handover with a late buffer save; and drained no-diff local settlement with a fresh covering horizon, followed by expiry/drain before unpinning. Three bounded publication projections isolate these seams without multiplying the integration state space. The ordinary-retirement and no-op retire-before-horizon mutants violate `RetirementKeepsOldBase`; using P's older proposal base for the held fresh q revert when main re-changes q violates `KnownFreshRevertNotLost`. These projections assume validated durable identities and do not model accepted-record JSON parsing or the queue-clear crash seams, which have real-process regressions.
 
-Revision 62 splits the acknowledged stale cohort per path. `stale-match` is a cohort path whose acknowledged target carries exactly P's bytes with no older independent evidence; its obligation advances to P. `stale` (target differs from P after a merge or `keep_server` resolution), `stale-older` (P's bytes but an older horizon or obligation overlaps the path) and `stale-remote-q` keep P's recorded base. `AckContinuation` derives a same-line continued edit from each kind's base, main and device bytes. `AckOwnContinuationNoFalseConflict` requires the matching path to merge the continued edit without conflict; `AckOlderEvidenceNotLost` requires the older-evidence path to surface a conflict rather than overwrite P's acknowledged bytes with an M0-derived late save. Keeping M0 on a matching path (`OlderBaseDiff`) fails the first invariant, the issue's self-conflict; advancing a differing or older-evidence path to P (`ReplaceOldBase`) fails the second. `fm001-stale-reach-ack-match` witnesses the advance. The projection models an acknowledgement as a durable settled acceptance; it does not model the accepted-record JSON or the case where a still-pending conflicted proposal is later resolved, which keeps every cohort path at its recorded base. The projection does not model actual byte comparison, tree OID listing or horizon bookkeeping; implementation compares per-path tree entries and has executable regressions.
+Revision 62 splits the acknowledged stale cohort per path. `stale-match` is a cohort path whose acknowledged target carries exactly P's bytes with no older independent evidence; its obligation advances to P. `stale` (target differs from P after a merge or `keep_server` resolution), `stale-older` (P's bytes but an older horizon or obligation overlaps the path) and `stale-remote-q` keep P's recorded base. `AckContinuation` derives a same-line continued edit from each kind's base, main and device bytes. `AckOwnContinuationNoFalseConflict` requires the matching path to merge the continued edit without conflict; `AckOlderEvidenceNotLost` requires the older-evidence path to surface a conflict rather than overwrite P's acknowledged bytes with an M0-derived late save. Keeping M0 on a matching path (`OlderBaseDiff`) fails the first invariant, the issue's self-conflict; advancing a differing or older-evidence path to P (`ReplaceOldBase`) fails the second. `fm001-stale-reach-ack-match` witnesses the advance. The projection models an acknowledgement as a durable settled acceptance; it does not model the accepted-record JSON or the case where a still-pending conflicted proposal is later resolved, which keeps every cohort path at its recorded base. The projection does not model actual byte comparison, tree OID listing or horizon bookkeeping; implementation compares per-path tree entries and has executable regressions. Revision 92 settles instead of advancing: a matching path's obligation is removed before the apply (retirement value `settled`), and the continued edit is ordinary work whose natural base is C, which carries P's bytes there. `stale-own-pair` is a match whose only overlapping evidence is a pending rename pair at a base between P's recorded base and P; it settles too (`fm001-stale-reach-ack-match` and `fm001-stale-reach-ack-own-pair` witness both settlements). `stale-rebased` carries P's bytes with no older evidence, but the path was re-based after P's capture: a live horizon (an apply or rebuild write, after which an editor still showing older bytes may save) or an obligation reclassified since the capture. Its device bytes may be such a late save derived from M0, so it keeps P's recorded base; `AckRebasedNotLost` requires a conflict rather than a clean merge of the late save over P's bytes, and settling every stale cohort path (`ClearAtCleanup`) fails it (`fm001-stale-negative-ack-settle-rebased`) as well as `AckServerChangeNotLost` for a differing path (`fm001-stale-negative-ack-settle-differing`).
 
 The held-P rebuild projection records P identity and fallback before mutation, keeps older independent evidence, and waits for acknowledgment before proposing continued same-line work at P (or its recorded root-policy successor). Crash/restart preserves that evidence. Rejection/conflict uses the recorded fallback, never advanced C. `HeldOwnEditNoFalseConflict` rejects acknowledged continuation proposed at pre-P M0; `NoSilentRemoteReplacement` rejects a newer fallback that silently overwrites remote work. These bounded symbolic own-edit/fallback checks do not prove parser, host filesystem or implementation conformance. Baselines (generated/distinct/depth): held 228/97/7; old-base mutant 32/22/4; newer-fallback mutant 29/20/4.
 
@@ -185,17 +185,20 @@ TLC 2.19, one worker, fingerprint polynomial 0, 1 GiB heap. `REACHED` and `REJEC
 | `fm001-stale-negative-replace-oldest-base` | REJECTED | 1,974 | 1,339 | 12 |
 
 | `fm001-stale-handover` | PASS | 8 | 3 | 3 |
-| `fm001-stale-ack` | PASS | 23 | 8 | 2 |
+| `fm001-stale-ack` | PASS | 29 | 10 | 2 |
 | `fm001-stale-noop` | PASS | 26 | 9 | 6 |
 | `fm001-stale-negative-noop-retire-first` | REJECTED | 6 | 3 | 3 |
 | `fm001-stale-negative-retire-first` | REJECTED | 5 | 3 | 3 |
 | `fm001-stale-reach-retirement-save` | REACHED | 5 | 3 | 3 |
 | `fm001-stale-reach-noop` | REACHED | 3 | 2 | 2 |
 | `fm001-stale-reach-ack` | REACHED | 3 | 2 | 2 |
-| `fm001-stale-reach-ack-match` | REACHED | 5 | 4 | 2 |
-| `fm001-stale-negative-noncohort-base` | REJECTED | 7 | 6 | 2 |
-| `fm001-stale-negative-ack-match-old-base` | REJECTED | 5 | 4 | 2 |
-| `fm001-stale-negative-ack-older-evidence` | REJECTED | 6 | 5 | 2 |
+| `fm001-stale-reach-ack-match` | REACHED | 4 | 3 | 2 |
+| `fm001-stale-reach-ack-own-pair` | REACHED | 5 | 4 | 2 |
+| `fm001-stale-negative-noncohort-base` | REJECTED | 9 | 8 | 2 |
+| `fm001-stale-negative-ack-match-old-base` | REJECTED | 4 | 3 | 2 |
+| `fm001-stale-negative-ack-older-evidence` | REJECTED | 7 | 6 | 2 |
+| `fm001-stale-negative-ack-settle-differing` | REJECTED | 6 | 5 | 2 |
+| `fm001-stale-negative-ack-settle-rebased` | REJECTED | 8 | 7 | 2 |
 | `fm001-stale-held` | PASS | 228 | 97 | 7 |
 | `fm001-stale-negative-held-old-base` | REJECTED | 32 | 22 | 4 |
 | `fm001-stale-negative-held-new-fallback` | REJECTED | 29 | 20 | 4 |

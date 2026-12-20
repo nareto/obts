@@ -2744,8 +2744,8 @@
       "maximumDistinctStates": 100000,
       "maximumDepth": 250,
       "baseline": {
-        "generated": 23,
-        "distinct": 8,
+        "generated": 29,
+        "distinct": 10,
         "depth": 2,
         "minGenerated": 11,
         "minDistinct": 4,
@@ -2867,8 +2867,8 @@
       "requiredWitness": "AcknowledgeProposal",
       "minimumTraceDepth": 2,
       "baseline": {
-        "generated": 7,
-        "distinct": 6,
+        "generated": 9,
+        "distinct": 8,
         "depth": 2,
         "minGenerated": 3,
         "minDistinct": 3,
@@ -2884,7 +2884,28 @@
       "heapMb": 1024,
       "maximumDistinctStates": 100000,
       "maximumDepth": 250,
-      "expectedInvariant": "NoMatchingCohortAdvance",
+      "expectedInvariant": "NoMatchingCohortSettlement",
+      "requiredWitness": "AcknowledgeProposal",
+      "minimumTraceDepth": 2,
+      "baseline": {
+        "generated": 4,
+        "distinct": 3,
+        "depth": 2,
+        "minGenerated": 2,
+        "minDistinct": 2,
+        "minDepth": 1
+      }
+    },
+    {
+      "id": "fm001-stale-reach-ack-own-pair",
+      "model": "OBTSStaleProposal",
+      "config": "configs/stale-reach-ack-own-pair.cfg",
+      "kind": "reachability",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "NoOwnPairCohortSettlement",
       "requiredWitness": "AcknowledgeProposal",
       "minimumTraceDepth": 2,
       "baseline": {
@@ -2909,8 +2930,8 @@
       "requiredWitness": "AcknowledgeProposal",
       "minimumTraceDepth": 2,
       "baseline": {
-        "generated": 5,
-        "distinct": 4,
+        "generated": 4,
+        "distinct": 3,
         "depth": 2,
         "minGenerated": 2,
         "minDistinct": 2,
@@ -2930,8 +2951,50 @@
       "requiredWitness": "AcknowledgeProposal",
       "minimumTraceDepth": 2,
       "baseline": {
+        "generated": 7,
+        "distinct": 6,
+        "depth": 2,
+        "minGenerated": 3,
+        "minDistinct": 2,
+        "minDepth": 1
+      }
+    },
+    {
+      "id": "fm001-stale-negative-ack-settle-differing",
+      "model": "OBTSStaleProposal",
+      "config": "configs/stale-negative-ack-settle-differing.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "AckServerChangeNotLost",
+      "requiredWitness": "AcknowledgeProposal",
+      "minimumTraceDepth": 2,
+      "baseline": {
         "generated": 6,
         "distinct": 5,
+        "depth": 2,
+        "minGenerated": 3,
+        "minDistinct": 2,
+        "minDepth": 1
+      }
+    },
+    {
+      "id": "fm001-stale-negative-ack-settle-rebased",
+      "model": "OBTSStaleProposal",
+      "config": "configs/stale-negative-ack-settle-rebased.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "AckRebasedNotLost",
+      "requiredWitness": "AcknowledgeProposal",
+      "minimumTraceDepth": 2,
+      "baseline": {
+        "generated": 8,
+        "distinct": 7,
         "depth": 2,
         "minGenerated": 3,
         "minDistinct": 2,

@@ -7234,10 +7234,51 @@ class ObtsObsidianClient {
     // A settled acceptance is the only proof that the server kept P's bytes; a
     // still-pending conflicted proposal is not, so its older bases stand.
     const acknowledged = Boolean(saved.accepted_proposal && saved.accepted_proposal.commit === p);
+    // P's own cohort paths are decided first, so a pending pair below sees only
+    // what remains of P's own evidence.
+    if (accepted.base) {
+      const parsed = (await git.readCommit({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, oid: p })).commit;
+      const parent = parsed.parent[0];
+      if (!parent) return state.local_main;
+      const prior = await this.listTreeBlobOids(parent);
+      const tree = await this.listTreeBlobOids(p);
+      const targetTree = await this.listTreeBlobOids(targetMain);
+      const cohort = [...new Set([...prior.keys(), ...tree.keys()])].filter((q) => prior.get(q) !== tree.get(q));
+      const acceptedPairs = queue.pending_commit === p ? queue.pending_rename_pairs || [] :
+        saved.intent?.commit === p ? saved.intent.rename_pairs || [] : [];
+      const installedPairs = acceptedPairs.filter((pair) =>
+        !tree.has(pair.source_path) && tree.has(pair.destination_path) &&
+        !targetTree.has(pair.source_path) && targetTree.has(pair.destination_path));
+      await this.mutateStaleProvenance(async (current) => {
+        for (const q of cohort) {
+          // OBTS-SYNC-STALE-001: a settled acceptance that carries P's bytes
+          // here unchanged ends P's doubt on q, unless older evidence overlaps
+          // or q was re-based after P's capture. Continued edits are ordinary
+          // work on the target, whose entry is P's, and this apply does not
+          // write q, so no retirement horizon is needed. A still-pending
+          // proposal proves nothing.
+          if (acknowledged && tree.get(q) === targetTree.get(q) &&
+              !await this.staleCohortPathHasOlderEvidence(current, q, p, accepted.base) &&
+              !this.staleCohortPathRebasedAfterCapture(current, q, p)) {
+            delete current.obligations[q];
+            continue;
+          }
+          if (installedPairs.some((pair) => pair.destination_path === q)) {
+            current.obligations[q] = { base: p, generation: current.obligations[q]?.generation || 0,
+              signature: current.obligations[q]?.signature || "uncaptured" };
+            continue;
+          }
+          if (!current.obligations[q]) current.obligations[q] = { base: accepted.base, generation: 0, signature: "uncaptured" };
+          else if (await this.isAncestor(accepted.base, current.obligations[q].base)) current.obligations[q].base = accepted.base;
+        }
+      });
+    }
     // A rename recorded while P uploads may still name the old main. Only its
     // unfrozen intent can advance, and only while the target carries P's pair
     // endpoints unchanged; independent stale evidence wins. An ordinary
-    // proposal's target is P itself, so its pending identity is enough.
+    // proposal's target is P itself, so its pending identity is enough. P's
+    // settled cohort paths above left no evidence; whatever survived them,
+    // including a path re-based after P's capture, still blocks.
     if (state.local_main && (!accepted.base || acknowledged)) {
       for (const pair of saved.rename_pairs.filter((candidate) => candidate.base === state.local_main &&
         !candidate.blocked_commit && !candidate.lineage_confirmed)) {
@@ -7273,45 +7314,6 @@ class ObtsObsidianClient {
         });
       }
     }
-    if (accepted.base) {
-      const parsed = (await git.readCommit({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, oid: p })).commit;
-      const parent = parsed.parent[0];
-      if (!parent) return state.local_main;
-      const prior = await this.listTreeBlobOids(parent);
-      const tree = await this.listTreeBlobOids(p);
-      const targetTree = await this.listTreeBlobOids(targetMain);
-      const cohort = [...new Set([...prior.keys(), ...tree.keys()])].filter((q) => prior.get(q) !== tree.get(q));
-      const acceptedPairs = queue.pending_commit === p ? queue.pending_rename_pairs || [] :
-        saved.intent?.commit === p ? saved.intent.rename_pairs || [] : [];
-      const installedPairs = acceptedPairs.filter((pair) =>
-        !tree.has(pair.source_path) && tree.has(pair.destination_path) &&
-        !targetTree.has(pair.source_path) && targetTree.has(pair.destination_path));
-      await this.mutateStaleProvenance(async (current) => {
-        for (const q of cohort) {
-          const installedDestination = installedPairs.some((pair) => pair.destination_path === q);
-          if (installedDestination) {
-            current.obligations[q] = { base: p, generation: current.obligations[q]?.generation || 0,
-              signature: current.obligations[q]?.signature || "uncaptured" };
-            continue;
-          }
-          // A settled acceptance that carries P's bytes here unchanged lets
-          // continued edits derive from P, not from P's recorded base, unless
-          // older evidence overlaps. A still-pending proposal proves nothing.
-          if (acknowledged && tree.get(q) === targetTree.get(q) &&
-              !await this.staleCohortPathHasOlderEvidence(current, q, p, accepted.base)) {
-            current.obligations[q] = { base: p, generation: current.obligations[q]?.generation || 0,
-              signature: current.obligations[q]?.signature || "uncaptured" };
-            for (const horizon of current.horizons.filter((h) => h.touched.some((path) => changedPathsConflict(path, q)))) {
-              horizon.held_bases ||= {};
-              horizon.held_bases[q] = p;
-            }
-            continue;
-          }
-          if (!current.obligations[q]) current.obligations[q] = { base: accepted.base, generation: 0, signature: "uncaptured" };
-          else if (await this.isAncestor(accepted.base, current.obligations[q].base)) current.obligations[q].base = accepted.base;
-        }
-      });
-    }
     return p;
   }
 
@@ -7339,10 +7341,23 @@ class ObtsObsidianClient {
       if (overlaps(path) && (path !== filePath || !await between(obligation.base))) return true;
     for (const horizon of saved.horizons) for (const path of horizon.touched)
       if (overlaps(path) && (path !== filePath || !await between(this.staleHorizonBase(horizon, filePath)))) return true;
+    // A pending pair whose base lies between P's recorded base and P was
+    // recorded on P's own lineage, so it is not older evidence either.
+    for (const pair of saved.rename_pairs)
+      if ([pair.source_path, pair.destination_path].some(overlaps) && !(pair.base && await between(pair.base))) return true;
     return saved.held_proposals.some((held) => Object.keys(held.fallbacks).some(overlaps)) ||
       Boolean(saved.intent && saved.intent.commit !== p && (Object.keys(saved.intent.captures).some(overlaps) ||
-        (saved.intent.rename_pairs || []).some((pair) => [pair.source_path, pair.destination_path].some(overlaps)))) ||
-      saved.rename_pairs.some((pair) => [pair.source_path, pair.destination_path].some(overlaps));
+        (saved.intent.rename_pairs || []).some((pair) => [pair.source_path, pair.destination_path].some(overlaps))));
+  }
+
+  // Something may have re-based q after P captured it: a live horizon means an
+  // OBTS write and possibly a save from an editor still showing older bytes;
+  // an obligation reclassified since the capture means q's bytes changed under
+  // that evidence. Then q's bytes need not derive from P's capture.
+  staleCohortPathRebasedAfterCapture(saved, filePath, p) {
+    if (saved.horizons.some((horizon) => horizon.touched.some((path) => changedPathsConflict(path, filePath)))) return true;
+    const obligation = saved.obligations[filePath];
+    return Boolean(obligation) && (saved.intent?.commit !== p || saved.intent.captures[filePath] !== obligation.generation);
   }
 
   async applyTargetMain(
@@ -7405,10 +7420,11 @@ class ObtsObsidianClient {
       updated_at: nowIso()
     }));
       this.reportOperationProgress("Applying", "apply_recovery_prepare");
-      const priorProvenance = await this.readStaleProvenance();
       const authoringBase = catchupExpectedTree
         ? (await this.readDurableCatchup())?.authoring_base || await this.preApplyAuthoringBase(state, targetMain)
         : await this.preApplyAuthoringBase(state, targetMain);
+      // Read after the pre-apply base settled P's own carried cohort paths.
+      const priorProvenance = await this.readStaleProvenance();
       const refOnly = requireCleanVisibleState && !rebuild && !catchupExpectedTree && !consentBaselineBundleId &&
         !preserveConsentLocalPaths && !confirmedDirectoryRecovery && extraAffectedPaths.length === 0 &&
         compactedDirectoryIntents.length === 0 && !hasDirectoryWork &&

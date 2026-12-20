@@ -2,7 +2,7 @@
 EXTENDS Naturals, FiniteSets, TLC
 
 (***************************************************************************
-FM001/FM002 focused provenance companion, architecture revisions 36 and 62.
+FM001/FM002 focused provenance companion, architecture revisions 36, 62 and 92.
 Refines OBTS-SAF-002, OBTS-SAF-005, OBTS-SYNC-STALE-001,
 OBTS-SYNC-BASE-001, OBTS-SYNC-IMM-001, OBTS-PER-STALE-001. Four paths:
 p touched/stale, q inherited/known fresh revert, u untouched/fresh,
@@ -266,18 +266,30 @@ AckQConflict == AckQTarget # AckQBase /\ {} # AckQBase /\ AckQTarget # {}
 AckQResult == IF AckQConflict \/ {} = AckQBase THEN AckQTarget ELSE {}
 \* Per-path cohort kinds: "stale" means C's bytes differ from P's on p (merge
 \* or keep_server); "stale-match" means C carries P's p bytes and no older
-\* independent evidence overlaps p; "stale-older" carries P's bytes but an
-\* older horizon/obligation overlaps p. In "ack", OlderBaseDiff keeps M0 on a
-\* matching path and ReplaceOldBase advances a differing or older-evidence path.
-AckStaleKinds == {"stale", "stale-match", "stale-older", "stale-remote-q"}
+\* independent evidence overlaps p; "stale-own-pair" is a match whose only
+\* overlapping evidence is a pending rename pair at a base between P's recorded
+\* base and P; "stale-older" carries P's bytes but an older horizon/obligation
+\* overlaps p; "stale-rebased" carries P's bytes with no older evidence, but
+\* something re-based p after P's capture (a live horizon from an apply or
+\* rebuild write, after which an editor still showing older bytes may save, or
+\* an obligation reclassified since the capture), so the device bytes may be a
+\* late save derived from M0. Since revision 92 a matching path settles: its obligation is
+\* removed ("settled") and later edits are ordinary work over C, whose p entry
+\* is P's. In "ack", OlderBaseDiff keeps M0 on a matching path, ReplaceOldBase
+\* advances a differing, older-evidence or rebased path to P, and ClearAtCleanup
+\* settles every stale cohort path, including differing, older-evidence and
+\* rebased ones.
+AckMatchKinds == {"stale-match", "stale-own-pair"}
+AckStaleKinds == {"stale", "stale-match", "stale-own-pair", "stale-older", "stale-rebased", "stale-remote-q"}
 AckRetirementBase(kind) ==
-  CASE kind = "stale-match" -> IF OlderBaseDiff THEN M0 ELSE "P"
-    [] kind \in {"stale", "stale-older"} -> IF ReplaceOldBase THEN "P" ELSE M0
+  CASE kind \in AckMatchKinds -> IF OlderBaseDiff THEN M0 ELSE "settled"
+    [] kind \in {"stale", "stale-older", "stale-rebased"} ->
+         IF ClearAtCleanup THEN "settled" ELSE IF ReplaceOldBase THEN "P" ELSE M0
     [] kind = "stale-remote-q" -> M0
     [] OTHER -> None
 AcknowledgeProposal ==
   /\ r.running /\ Scenario = "ack" /\ r.stage = "plan"
-  /\ \E kind \in {"ordinary", "stale", "stale-match", "stale-older", "stale-remote-q", "missing", "contained"} :
+  /\ \E kind \in {"ordinary", "stale", "stale-match", "stale-own-pair", "stale-older", "stale-rebased", "stale-remote-q", "missing", "contained"} :
     r' = [r EXCEPT !.stage = "done", !.ackKind = kind,
       !.ackBase = IF kind \in {"missing", "contained"} THEN M0 ELSE "P",
       !.retirementBase = AckRetirementBase(kind),
@@ -352,21 +364,33 @@ HeldFallbackRecorded == Scenario \in {"held", "held-repair"} /\ r.stage \in {"ap
 RetirementKeepsOldBase == Scenario \in {"handover", "noop"} /\ r.saveKind = "retirement" => r.obligation = M0
 AcknowledgedAuthoringBase == Scenario = "ack" /\ r.stage = "done" =>
   /\ r.ackBase = IF r.ackKind \in {"missing", "contained"} THEN M0 ELSE "P"
-  /\ (r.ackKind \in AckStaleKinds \ {"stale-match"} => r.retirementBase = M0)
-  /\ (r.ackKind = "stale-match" => r.retirementBase = "P")
+  /\ (r.ackKind \in AckStaleKinds \ AckMatchKinds => r.retirementBase = M0)
+  /\ (r.ackKind \in AckMatchKinds => r.retirementBase = "settled")
 \* Continued same-line edit on cohort path p after the acknowledgement. Values:
 \* M0[p]="old", P[p]="typed"; C[p]="server" when C differs from P. Under older
-\* evidence the device bytes may be a late save derived from M0, not from P.
+\* evidence or after a re-base the device bytes may be a late save derived from
+\* M0, not from P.
+\* A settled path has no explicit base: the server's natural base is C.
 AckContinuation ==
-  LET base == IF r.retirementBase = "P" THEN "typed" ELSE "old"
-      main == IF r.ackKind = "stale" THEN "server" ELSE "typed"
-      device == IF r.ackKind = "stale-older" THEN "late" ELSE "continued"
+  LET main == IF r.ackKind = "stale" THEN "server" ELSE "typed"
+      base == CASE r.retirementBase = "P" -> "typed"
+                [] r.retirementBase = "settled" -> main
+                [] OTHER -> "old"
+      device == IF r.ackKind \in {"stale-older", "stale-rebased"} THEN "late" ELSE "continued"
       conflict == main # base /\ device # base /\ main # device
   IN [conflict |-> conflict,
       result |-> IF conflict THEN main ELSE IF main = base THEN device ELSE main]
-AckOwnContinuationNoFalseConflict == Scenario = "ack" /\ r.stage = "done" /\ r.ackKind = "stale-match" =>
+AckOwnContinuationNoFalseConflict == Scenario = "ack" /\ r.stage = "done" /\ r.ackKind \in AckMatchKinds =>
   ~AckContinuation.conflict /\ AckContinuation.result = "continued"
+\* Another device's change that C merged into p is never replaced by a
+\* continued edit that the server treats as authored on C.
+AckServerChangeNotLost == Scenario = "ack" /\ r.stage = "done" /\ r.ackKind = "stale" =>
+  AckContinuation.result = "server"
 AckOlderEvidenceNotLost == Scenario = "ack" /\ r.stage = "done" /\ r.ackKind = "stale-older" =>
+  AckContinuation.conflict /\ AckContinuation.result = "typed"
+\* A path re-based after P's capture never lets a late save replace P's bytes
+\* (and what C merged under them) without a conflict.
+AckRebasedNotLost == Scenario = "ack" /\ r.stage = "done" /\ r.ackKind = "stale-rebased" =>
   AckContinuation.conflict /\ AckContinuation.result = "typed"
 KnownFreshRevertNotLost == Scenario = "ack" /\ r.stage = "done" /\ r.freshHeld =>
   r.pendingConflict \/ r.mainQ = {}
@@ -375,7 +399,8 @@ NoopReleasesPin == Scenario = "noop" /\ r.obligation = None =>
 NoRetirementSave == ~(Scenario = "handover" /\ r.stage = "done")
 NoNoopSettlement == ~(Scenario = "noop" /\ r.stage = "applied")
 NoAcknowledgedProposal == ~(Scenario = "ack" /\ r.stage = "done")
-NoMatchingCohortAdvance == ~(Scenario = "ack" /\ r.stage = "done" /\ r.ackKind = "stale-match" /\ r.retirementBase = "P")
+NoMatchingCohortSettlement == ~(Scenario = "ack" /\ r.stage = "done" /\ r.ackKind = "stale-match" /\ r.retirementBase = "settled")
+NoOwnPairCohortSettlement == ~(Scenario = "ack" /\ r.stage = "done" /\ r.ackKind = "stale-own-pair" /\ r.retirementBase = "settled")
 Next == PreMutationSave \/ GateQueuedSave \/ PostApplyFlush \/ ApplyMutation
   \/ HorizonElapsed \/ DrainAdapterQueue \/ EndHorizon \/ KnownFreshRevert
   \/ UntouchedFreshEdit \/ StickySecondEdit

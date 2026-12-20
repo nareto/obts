@@ -23988,7 +23988,7 @@ var {
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.3";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.4";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -30475,6 +30475,35 @@ var ObtsObsidianClient = class {
     if (!p || state.local_head !== p || !await this.isAncestor(p, targetMain) || state.local_main && await this.isAncestor(p, state.local_main)) return state.local_main;
     if (saved.intent?.commit === p && accepted.base !== saved.intent.base) return state.local_main;
     const acknowledged = Boolean(saved.accepted_proposal && saved.accepted_proposal.commit === p);
+    if (accepted.base) {
+      const parsed = (await git.readCommit({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, oid: p })).commit;
+      const parent = parsed.parent[0];
+      if (!parent) return state.local_main;
+      const prior = await this.listTreeBlobOids(parent);
+      const tree = await this.listTreeBlobOids(p);
+      const targetTree = await this.listTreeBlobOids(targetMain);
+      const cohort = [.../* @__PURE__ */ new Set([...prior.keys(), ...tree.keys()])].filter((q) => prior.get(q) !== tree.get(q));
+      const acceptedPairs = queue.pending_commit === p ? queue.pending_rename_pairs || [] : saved.intent?.commit === p ? saved.intent.rename_pairs || [] : [];
+      const installedPairs = acceptedPairs.filter((pair) => !tree.has(pair.source_path) && tree.has(pair.destination_path) && !targetTree.has(pair.source_path) && targetTree.has(pair.destination_path));
+      await this.mutateStaleProvenance(async (current) => {
+        for (const q of cohort) {
+          if (acknowledged && tree.get(q) === targetTree.get(q) && !await this.staleCohortPathHasOlderEvidence(current, q, p, accepted.base) && !this.staleCohortPathRebasedAfterCapture(current, q, p)) {
+            delete current.obligations[q];
+            continue;
+          }
+          if (installedPairs.some((pair) => pair.destination_path === q)) {
+            current.obligations[q] = {
+              base: p,
+              generation: current.obligations[q]?.generation || 0,
+              signature: current.obligations[q]?.signature || "uncaptured"
+            };
+            continue;
+          }
+          if (!current.obligations[q]) current.obligations[q] = { base: accepted.base, generation: 0, signature: "uncaptured" };
+          else if (await this.isAncestor(accepted.base, current.obligations[q].base)) current.obligations[q].base = accepted.base;
+        }
+      });
+    }
     if (state.local_main && (!accepted.base || acknowledged)) {
       for (const pair of saved.rename_pairs.filter((candidate) => candidate.base === state.local_main && !candidate.blocked_commit && !candidate.lineage_confirmed)) {
         const endpoints = [pair.source_path, pair.destination_path];
@@ -30491,44 +30520,6 @@ var ObtsObsidianClient = class {
           latestPair.base = p;
         });
       }
-    }
-    if (accepted.base) {
-      const parsed = (await git.readCommit({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, oid: p })).commit;
-      const parent = parsed.parent[0];
-      if (!parent) return state.local_main;
-      const prior = await this.listTreeBlobOids(parent);
-      const tree = await this.listTreeBlobOids(p);
-      const targetTree = await this.listTreeBlobOids(targetMain);
-      const cohort = [.../* @__PURE__ */ new Set([...prior.keys(), ...tree.keys()])].filter((q) => prior.get(q) !== tree.get(q));
-      const acceptedPairs = queue.pending_commit === p ? queue.pending_rename_pairs || [] : saved.intent?.commit === p ? saved.intent.rename_pairs || [] : [];
-      const installedPairs = acceptedPairs.filter((pair) => !tree.has(pair.source_path) && tree.has(pair.destination_path) && !targetTree.has(pair.source_path) && targetTree.has(pair.destination_path));
-      await this.mutateStaleProvenance(async (current) => {
-        for (const q of cohort) {
-          const installedDestination = installedPairs.some((pair) => pair.destination_path === q);
-          if (installedDestination) {
-            current.obligations[q] = {
-              base: p,
-              generation: current.obligations[q]?.generation || 0,
-              signature: current.obligations[q]?.signature || "uncaptured"
-            };
-            continue;
-          }
-          if (acknowledged && tree.get(q) === targetTree.get(q) && !await this.staleCohortPathHasOlderEvidence(current, q, p, accepted.base)) {
-            current.obligations[q] = {
-              base: p,
-              generation: current.obligations[q]?.generation || 0,
-              signature: current.obligations[q]?.signature || "uncaptured"
-            };
-            for (const horizon of current.horizons.filter((h) => h.touched.some((path2) => changedPathsConflict(path2, q)))) {
-              horizon.held_bases || (horizon.held_bases = {});
-              horizon.held_bases[q] = p;
-            }
-            continue;
-          }
-          if (!current.obligations[q]) current.obligations[q] = { base: accepted.base, generation: 0, signature: "uncaptured" };
-          else if (await this.isAncestor(accepted.base, current.obligations[q].base)) current.obligations[q].base = accepted.base;
-        }
-      });
     }
     return p;
   }
@@ -30553,7 +30544,18 @@ var ObtsObsidianClient = class {
       if (overlaps(path2) && (path2 !== filePath || !await between(obligation.base))) return true;
     for (const horizon of saved.horizons) for (const path2 of horizon.touched)
       if (overlaps(path2) && (path2 !== filePath || !await between(this.staleHorizonBase(horizon, filePath)))) return true;
-    return saved.held_proposals.some((held) => Object.keys(held.fallbacks).some(overlaps)) || Boolean(saved.intent && saved.intent.commit !== p && (Object.keys(saved.intent.captures).some(overlaps) || (saved.intent.rename_pairs || []).some((pair) => [pair.source_path, pair.destination_path].some(overlaps)))) || saved.rename_pairs.some((pair) => [pair.source_path, pair.destination_path].some(overlaps));
+    for (const pair of saved.rename_pairs)
+      if ([pair.source_path, pair.destination_path].some(overlaps) && !(pair.base && await between(pair.base))) return true;
+    return saved.held_proposals.some((held) => Object.keys(held.fallbacks).some(overlaps)) || Boolean(saved.intent && saved.intent.commit !== p && (Object.keys(saved.intent.captures).some(overlaps) || (saved.intent.rename_pairs || []).some((pair) => [pair.source_path, pair.destination_path].some(overlaps))));
+  }
+  // Something may have re-based q after P captured it: a live horizon means an
+  // OBTS write and possibly a save from an editor still showing older bytes;
+  // an obligation reclassified since the capture means q's bytes changed under
+  // that evidence. Then q's bytes need not derive from P's capture.
+  staleCohortPathRebasedAfterCapture(saved, filePath, p) {
+    if (saved.horizons.some((horizon) => horizon.touched.some((path2) => changedPathsConflict(path2, filePath)))) return true;
+    const obligation = saved.obligations[filePath];
+    return Boolean(obligation) && (saved.intent?.commit !== p || saved.intent.captures[filePath] !== obligation.generation);
   }
   async applyTargetMain(targetMain, changedPaths, allowDestructive, extraAffectedPaths = [], requireCleanVisibleState = false, directoryIntents = [], explicitDirectories = [], eventSeq = void 0, cleanVisibleStateVerified = false, confirmedDirectoryRecovery = null, targetFileSizes = {}, consentBaselineBundleId = null, preserveConsentLocalPaths = false, consentBaselineContext = null, rebuild = false, catchupExpectedTree = null, catchupPreservedPaths = [], catchupLegacyStrict = false, options = {}) {
     this.noteSyncTimingTargetChanges(Array.isArray(changedPaths) ? changedPaths.length : 0);
@@ -30593,8 +30595,8 @@ var ObtsObsidianClient = class {
         updated_at: nowIso()
       }));
       this.reportOperationProgress("Applying", "apply_recovery_prepare");
-      const priorProvenance = await this.readStaleProvenance();
       const authoringBase = catchupExpectedTree ? (await this.readDurableCatchup())?.authoring_base || await this.preApplyAuthoringBase(state, targetMain) : await this.preApplyAuthoringBase(state, targetMain);
+      const priorProvenance = await this.readStaleProvenance();
       const refOnly = requireCleanVisibleState && !rebuild && !catchupExpectedTree && !consentBaselineBundleId && !preserveConsentLocalPaths && !confirmedDirectoryRecovery && extraAffectedPaths.length === 0 && compactedDirectoryIntents.length === 0 && !hasDirectoryWork && await this.refOnlyApplyEligible(state, targetMain, authoringBase, priorProvenance, explicitDirectorySet);
       const journal = {
         journal_version: 7,
