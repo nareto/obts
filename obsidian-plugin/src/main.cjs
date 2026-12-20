@@ -2714,7 +2714,11 @@ class ObtsObsidianClient {
       journalPath: path.join(this.gitdir, "obts-pack-consolidation.json"),
       policy: { maxPackBytes: mobile ? MOBILE_PACK_CONSOLIDATION_MAX_BYTES : DESKTOP_PACK_CONSOLIDATION_MAX_BYTES },
       beginPackChange: () => this.gitObjectCache.beginPackChange(),
-      onPackRemoved: (packPath) => this.fs.deleteReadOverlay(packPath)
+      onPackRemoved: (packPath) => this.fs.deleteReadOverlay(packPath),
+      // A sync queued behind the current attempt (for example from typing)
+      // must not wait for pack consolidation: the pass defers at its next
+      // bounded chunk boundary and the next attempt finishes it.
+      shouldDefer: () => Boolean(this.plugin && this.plugin.syncQueued)
     });
     this.lastPackMaintenance = null;
     this.staleMutation = Promise.resolve();
@@ -4094,6 +4098,8 @@ class ObtsObsidianClient {
   // Keeps the pack count logarithmic so each object read scans few indexes.
   // It only ever adds a pack holding every object of the packs it removes, so
   // a failure here leaves Git readable and must not fail the sync around it.
+  // The pass yields between bounded chunks and defers while a sync is queued,
+  // so it neither freezes typing nor delays a waiting attempt.
   async maintainGitPacks() {
     try {
       this.lastPackMaintenance = await this.packConsolidator.run();

@@ -2,16 +2,17 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as nodeFs from 'node:fs';
 import type { PathLike } from 'node:fs';
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 
 import * as git from 'isomorphic-git';
 import { afterEach, describe, expect, it } from 'vitest';
 
 type Policy = { triggerPackCount: number; maxPackBytes: number; maxSources: number; factor: number };
-type RunResult = { status: string; reason?: string; sources?: number; removed?: number; objects?: number; rejected?: string[] };
+type RunResult = { status: string; reason?: string; sources?: number; removed?: number; objects?: number; bytes?: number; rejected?: string[] };
 type Consolidator = { run(): Promise<RunResult>; recover(): Promise<void> };
 type Fsp = typeof nodeFs.promises;
 
@@ -24,10 +25,15 @@ const consolidation = require('../obsidian-plugin/src/git-pack-consolidation.cjs
     policy?: Partial<Policy>;
     beginPackChange?: () => () => void;
     onPackRemoved?: (packPath: string) => void;
+    shouldDefer?: () => boolean;
+    yieldBudgetMs?: number;
+    now?: () => number;
+    onYield?: () => void;
   }): Consolidator;
   selectConsolidationSources(packs: Array<{ name: string; size: number }>, policy: Policy): Array<{ name: string; size: number }>;
   parsePackIndex(idx: Uint8Array): { entries: Array<{ oid: Buffer; crc: number; offset: number }> };
   crc32(bytes: Uint8Array): number;
+  PACK_CONSOLIDATION_CHUNK_BYTES: Record<string, number>;
 };
 
 const { createGitObjectCache, withGitObjectCaches } = require('../obsidian-plugin/src/git-object-cache.cjs') as {
@@ -90,6 +96,41 @@ async function pullHistory(packs: number, options: { offsetDeltas: boolean }) {
   return { ...paths, commits, objects };
 }
 
+function deterministicBytes(length: number, seed: number): Buffer {
+  const bytes = Buffer.allocUnsafe(length);
+  let state = seed >>> 0;
+  let offset = 0;
+  for (; offset + 4 <= length; offset += 4) {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    bytes.writeUInt32LE(state, offset);
+  }
+  for (; offset < length; offset += 1) bytes[offset] = state & 0xff;
+  return bytes;
+}
+
+async function largePackHistory(packCount: number, bytesPerPack: number) {
+  const paths = await workspace();
+  for (let index = 0; index < packCount; index += 1) {
+    await writeFile(join(paths.source, `blob-${index}.bin`), deterministicBytes(bytesPerPack, index + 1));
+    nativeGit(paths.source, ['add', '-A']);
+    nativeGit(paths.source, ['commit', '-q', '-m', `large revision ${index}`]);
+  }
+  const commits = nativeGit(paths.source, ['rev-list', '--all']).toString().trim().split('\n').reverse();
+  const objects = new Set<string>();
+  for (let index = 0; index < commits.length; index += 1) {
+    const revision = index === 0 ? `${commits[index]}\n` : `${commits[index]}\n^${commits[index - 1]}\n`;
+    const pack = nativeGit(paths.source, ['pack-objects', '--stdout', '--revs'], revision);
+    const name = `pull-${index}.pack`;
+    await writeFile(join(paths.packDir, name), pack);
+    nativeGit(paths.gitdir, ['index-pack', join('objects', 'pack', name)]);
+    await rm(join(paths.packDir, `pull-${index}.rev`), { force: true });
+    for (const entry of consolidation.parsePackIndex(await readFile(join(paths.packDir, `pull-${index}.idx`))).entries) {
+      objects.add(entry.oid.toString('hex'));
+    }
+  }
+  return { ...paths, objects };
+}
+
 async function expectAllObjectsReadable(gitdir: string, source: string, objects: string[]) {
   const cache = {};
   for (const oid of objects) {
@@ -111,6 +152,35 @@ function consolidator(paths: { gitdir: string; journalPath: string }, extra: Par
     policy: { triggerPackCount: 2 },
     ...extra
   });
+}
+
+// Leaves the state a crash between publication and source removal leaves: the
+// journal names the published consolidated pack and the still-present source
+// packs.
+async function journaledCrash(history: Awaited<ReturnType<typeof pullHistory>>) {
+  const crashing = {
+    ...nodeFs.promises,
+    async unlink(filePath: PathLike) {
+      if (String(filePath).endsWith('.idx') && basename(String(filePath)).startsWith('obts-pull-')) {
+        throw Object.assign(new Error('simulated crash'), { code: 'EIO' });
+      }
+      return nodeFs.promises.unlink(filePath);
+    }
+  } satisfies Partial<Fsp>;
+  await expect(consolidator(history, { fsp: crashing }).run()).rejects.toThrow('simulated crash');
+  await stat(history.journalPath);
+  const names = await packNames(history.packDir);
+  expect(names.filter((name) => name.startsWith('obts-pack-'))).toHaveLength(2);
+  expect(names.filter((name) => name.startsWith('obts-pull-') && name.endsWith('.idx')).length).toBeGreaterThanOrEqual(3);
+}
+
+async function unionOfPackObjects(packDir: string) {
+  const oids = new Set<string>();
+  for (const name of (await packNames(packDir)).filter((entry) => entry.endsWith('.idx'))) {
+    const index = consolidation.parsePackIndex(await readFile(join(packDir, name)));
+    for (const entry of index.entries) oids.add(entry.oid.toString('hex'));
+  }
+  return oids;
 }
 
 describe('local pack consolidation', () => {
@@ -326,6 +396,154 @@ describe('local pack consolidation', () => {
     release();
     const { object } = await read;
     expect(Buffer.from(object as Uint8Array).equals(expected)).toBe(true);
+  });
+
+  it('consolidates tens of megabytes without blocking the event loop for a frame budget', async () => {
+    const history = await largePackHistory(8, 3.5 * 1024 * 1024);
+    const histogram = monitorEventLoopDelay({ resolution: 1 });
+    histogram.enable();
+    const started = performance.now();
+    let clock = 0;
+    let yields = 0;
+    const result = await consolidator(history, {
+      policy: { triggerPackCount: 2, maxPackBytes: 32 * 1024 * 1024 },
+      now: () => (clock += 1000),
+      onYield: () => { yields += 1; }
+    }).run();
+    const elapsedMs = performance.now() - started;
+    histogram.disable();
+    const longestBlockMs = Number(histogram.max) / 1e6;
+    console.log(`pack consolidation: ${result.status} ${result.sources} sources, ${Math.round((result.bytes ?? 0) / (1024 * 1024))} MiB, elapsed ${elapsedMs.toFixed(0)} ms, longest event-loop block ${longestBlockMs.toFixed(1)} ms, ${yields} yields`);
+    expect(result).toMatchObject({ status: 'consolidated', sources: 8, removed: 8, rejected: [] });
+    expect(result.bytes).toBeGreaterThan(20 * 1024 * 1024);
+    const largestChunkBytes = Math.max(...Object.values(consolidation.PACK_CONSOLIDATION_CHUNK_BYTES));
+    expect(yields * largestChunkBytes).toBeGreaterThanOrEqual(result.bytes!);
+    const [idxName] = await packNames(history.packDir);
+    expect(idxName).toMatch(/^obts-pack-[0-9a-f]{40}\.idx$/u);
+    const index = consolidation.parsePackIndex(await readFile(join(history.packDir, idxName!)));
+    expect(new Set(index.entries.map((entry) => entry.oid.toString('hex')))).toEqual(history.objects);
+    expect(nativeGit(history.gitdir, ['verify-pack', '-v', join(history.packDir, idxName!)]).toString()).toMatch(/: ok\s*$/u);
+  }, 300_000);
+
+  it('defers while a sync is waiting and leaves every source pack in place', async () => {
+    const history = await pullHistory(4, { offsetDeltas: true });
+    const before = await packNames(history.packDir);
+    let checks = 0;
+    const result = await consolidator(history, { shouldDefer: () => { checks += 1; return checks > 5; } }).run();
+    expect(result).toEqual({ status: 'skipped', reason: 'sync_pending' });
+    expect(await packNames(history.packDir)).toEqual(before);
+    await expect(stat(history.journalPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('does not start consolidation while a sync is queued', async () => {
+    const history = await pullHistory(4, { offsetDeltas: true });
+    const before = await packNames(history.packDir);
+    expect(await consolidator(history, { shouldDefer: () => true }).run()).toEqual({ status: 'skipped', reason: 'sync_pending' });
+    expect(await packNames(history.packDir)).toEqual(before);
+    await expect(stat(history.journalPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('recovery queued behind a deferred run completes instead of taking the run result as its pacer', async () => {
+    const history = await pullHistory(4, { offsetDeltas: true });
+    await journaledCrash(history);
+    const shared = consolidator(history, { shouldDefer: () => true });
+    const runs = shared.run();
+    const recovery = shared.recover();
+    await expect(runs).resolves.toEqual({ status: 'skipped', reason: 'sync_pending' });
+    await recovery;
+    const remaining = await packNames(history.packDir);
+    expect(remaining).toHaveLength(2);
+    expect(remaining.every((name) => name.startsWith('obts-pack-'))).toBe(true);
+    await expect(stat(history.journalPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expectAllObjectsReadable(history.gitdir, history.source, history.objects);
+  });
+
+  it('does not yield to timers while the window is hidden and still yields when visible', async () => {
+    const scope = globalThis as { document?: { visibilityState?: string } | undefined };
+    const hadDocument = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+    const originalDocument = scope.document;
+    try {
+      let hiddenClock = 0;
+      let hiddenYields = 0;
+      let hiddenChecks = 0;
+      scope.document = { visibilityState: 'hidden' };
+      const hiddenHistory = await pullHistory(4, { offsetDeltas: true });
+      const hiddenResult = await consolidator(hiddenHistory, {
+        now: () => (hiddenClock += 1000),
+        onYield: () => { hiddenYields += 1; },
+        shouldDefer: () => { hiddenChecks += 1; return false; }
+      }).run();
+      expect(hiddenResult).toMatchObject({ status: 'consolidated', sources: 4 });
+      expect(hiddenYields).toBe(0);
+      expect(hiddenChecks).toBeGreaterThan(0);
+
+      let visibleClock = 0;
+      let visibleYields = 0;
+      scope.document = { visibilityState: 'visible' };
+      const visibleHistory = await pullHistory(4, { offsetDeltas: true });
+      const visibleResult = await consolidator(visibleHistory, {
+        now: () => (visibleClock += 1000),
+        onYield: () => { visibleYields += 1; }
+      }).run();
+      expect(visibleResult).toMatchObject({ status: 'consolidated', sources: 4 });
+      expect(visibleYields).toBeGreaterThan(0);
+    } finally {
+      if (hadDocument) scope.document = originalDocument;
+      else delete scope.document;
+    }
+  });
+
+  it('defers inside crash-recovery source removal and keeps every object', async () => {
+    const history = await pullHistory(4, { offsetDeltas: true });
+    await journaledCrash(history);
+    const sourceNames = (await packNames(history.packDir))
+      .filter((name) => name.startsWith('obts-pull-') && name.endsWith('.idx'))
+      .map((name) => name.slice(0, -4));
+    const backupDir = join(history.root, 'pack-crash-backup');
+    const backupJournal = join(history.root, 'journal-crash-backup.json');
+    await cp(history.packDir, backupDir, { recursive: true });
+    await copyFile(history.journalPath, backupJournal);
+
+    const remainingAtCheck: number[] = [];
+    const counted = await consolidator(history, {
+      shouldDefer: () => {
+        remainingAtCheck.push(sourceNames.filter((name) => nodeFs.existsSync(join(history.packDir, `${name}.idx`))).length);
+        return false;
+      }
+    }).run();
+    expect(counted).toMatchObject({ status: 'skipped', reason: 'below_trigger' });
+    const firstRemovalCheck = remainingAtCheck.findIndex((remaining) => remaining < sourceNames.length);
+    expect(firstRemovalCheck).toBeGreaterThan(0);
+    const deferAtCheck = firstRemovalCheck + 1;
+    console.log(`crash recovery: ${remainingAtCheck.length} checks, first source removed before check ${deferAtCheck}`);
+
+    await rm(history.packDir, { recursive: true, force: true });
+    await cp(backupDir, history.packDir, { recursive: true });
+    await copyFile(backupJournal, history.journalPath);
+
+    let deferredChecks = 0;
+    const deferred = await consolidator(history, {
+      shouldDefer: () => {
+        deferredChecks += 1;
+        return deferredChecks >= deferAtCheck;
+      }
+    }).run();
+    expect(deferred).toEqual({ status: 'skipped', reason: 'sync_pending' });
+    expect(deferredChecks).toBe(deferAtCheck);
+    await stat(history.journalPath);
+    const sourcesLeft = (await packNames(history.packDir)).filter((name) => name.startsWith('obts-pull-') && name.endsWith('.idx'));
+    expect(sourcesLeft.length).toBeGreaterThan(0);
+    expect(sourcesLeft.length).toBeLessThan(sourceNames.length);
+    const union = await unionOfPackObjects(history.packDir);
+    for (const oid of history.objects) expect(union.has(oid)).toBe(true);
+
+    const finished = await consolidator(history).run();
+    expect(finished).toMatchObject({ status: 'skipped', reason: 'below_trigger' });
+    const remaining = await packNames(history.packDir);
+    expect(remaining).toHaveLength(2);
+    expect(remaining.every((name) => name.startsWith('obts-pack-'))).toBe(true);
+    await expect(stat(history.journalPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expectAllObjectsReadable(history.gitdir, history.source, history.objects);
   });
 
   it('serializes overlapping runs', async () => {

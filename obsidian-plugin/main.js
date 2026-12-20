@@ -21780,6 +21780,16 @@ var require_git_pack_consolidation = __commonJS({
     var IDX_SIGNATURE = Buffer3.from([255, 116, 79, 99]);
     var CONSOLIDATED_PREFIX = "obts-pack-";
     var JOURNAL_VERSION = 1;
+    var HASH_CHUNK_BYTES = 128 * 1024;
+    var CRC_CHUNK_BYTES = 256 * 1024;
+    var COPY_CHUNK_BYTES = 128 * 1024;
+    var INDEX_ENTRY_CHECKPOINT = 1024;
+    var DEFAULT_YIELD_BUDGET_MS = 6;
+    var PACK_CONSOLIDATION_CHUNK_BYTES = Object.freeze({
+      hash: HASH_CHUNK_BYTES,
+      crc: CRC_CHUNK_BYTES,
+      copy: COPY_CHUNK_BYTES
+    });
     var DEFAULT_POLICY = Object.freeze({
       triggerPackCount: 24,
       maxPackBytes: 8 * 1024 * 1024,
@@ -21793,6 +21803,46 @@ var require_git_pack_consolidation = __commonJS({
         this.code = code;
       }
     };
+    var PackDeferredError = class extends Error {
+      constructor() {
+        super("Git pack consolidation deferred while a sync is waiting.");
+        this.name = "PackDeferredError";
+        this.code = "sync_pending";
+      }
+    };
+    function nowMs() {
+      return globalThis.performance && typeof globalThis.performance.now === "function" ? globalThis.performance.now() : Date.now();
+    }
+    function documentHidden() {
+      const document2 = globalThis.document;
+      return Boolean(document2 && document2.visibilityState === "hidden");
+    }
+    function createPacer(options = {}) {
+      const budgetMs = Number.isFinite(options.yieldBudgetMs) && options.yieldBudgetMs > 0 ? options.yieldBudgetMs : DEFAULT_YIELD_BUDGET_MS;
+      const clock = typeof options.now === "function" ? options.now : nowMs;
+      const onYield = typeof options.onYield === "function" ? options.onYield : null;
+      let shouldDefer = typeof options.shouldDefer === "function" ? options.shouldDefer : null;
+      let lastYield = clock();
+      return {
+        check() {
+          if (shouldDefer && shouldDefer()) throw new PackDeferredError();
+          if (documentHidden()) return null;
+          if (clock() - lastYield < budgetMs) return null;
+          if (onYield) onYield();
+          return new Promise((resolve) => globalThis.setTimeout(resolve, 0)).then(() => {
+            lastYield = clock();
+            if (shouldDefer && shouldDefer()) throw new PackDeferredError();
+          });
+        },
+        disarm() {
+          shouldDefer = null;
+        }
+      };
+    }
+    async function checkpoint(pacer) {
+      const wait = pacer.check();
+      if (wait) await wait;
+    }
     var CRC_TABLE = (() => {
       const table = new Int32Array(256);
       for (let index2 = 0; index2 < 256; index2 += 1) {
@@ -21802,13 +21852,33 @@ var require_git_pack_consolidation = __commonJS({
       }
       return table;
     })();
+    function crc32Update(state, bytes, start, end) {
+      let crc = state;
+      for (let index2 = start; index2 < end; index2 += 1) crc = CRC_TABLE[(crc ^ bytes[index2]) & 255] ^ crc >>> 8;
+      return crc;
+    }
     function crc322(bytes) {
-      let crc = -1;
-      for (let index2 = 0; index2 < bytes.length; index2 += 1) crc = CRC_TABLE[(crc ^ bytes[index2]) & 255] ^ crc >>> 8;
-      return (crc ^ -1) >>> 0;
+      return (crc32Update(-1, bytes, 0, bytes.length) ^ -1) >>> 0;
+    }
+    async function crc32UpdateChunked(state, bytes, start, end, pacer) {
+      let crc = state;
+      for (let offset = start; offset < end; offset += CRC_CHUNK_BYTES) {
+        const stop = Math.min(end, offset + CRC_CHUNK_BYTES);
+        crc = crc32Update(crc, bytes, offset, stop);
+        await checkpoint(pacer);
+      }
+      return crc;
     }
     function sha1(bytes) {
       return createSha2("sha1").update(bytes).digest();
+    }
+    async function sha1Chunked(bytes, pacer) {
+      const hash = createSha2("sha1");
+      for (let offset = 0; offset < bytes.length; offset += HASH_CHUNK_BYTES) {
+        hash.update(bytes.subarray(offset, Math.min(bytes.length, offset + HASH_CHUNK_BYTES)));
+        await checkpoint(pacer);
+      }
+      return hash.digest();
     }
     function asBuffer(value) {
       return Buffer3.isBuffer(value) ? value : Buffer3.from(value);
@@ -21842,37 +21912,101 @@ var require_git_pack_consolidation = __commonJS({
       }
       return { entries, packChecksum: idx.subarray(trailerStart, trailerStart + 20) };
     }
-    function verifyPack(packValue, index2) {
-      const pack = asBuffer(packValue);
+    async function parsePackIndexChunked(value, pacer) {
+      const idx = asBuffer(value);
+      if (idx.length < 8 + 1024 + 40 || !idx.subarray(0, 4).equals(IDX_SIGNATURE) || idx.readUInt32BE(4) !== 2) {
+        throw new PackVerificationError("idx_header");
+      }
+      const count = idx.readUInt32BE(8 + 255 * 4);
+      const oidStart = 8 + 1024;
+      const crcStart = oidStart + count * 20;
+      const offsetStart = crcStart + count * 4;
+      const trailerStart = offsetStart + count * 4;
+      if (idx.length !== trailerStart + 40) throw new PackVerificationError("idx_length");
+      if (!(await sha1Chunked(idx.subarray(0, idx.length - 20), pacer)).equals(idx.subarray(idx.length - 20))) {
+        throw new PackVerificationError("idx_checksum");
+      }
+      const entries = new Array(count);
+      for (let index2 = 0; index2 < count; index2 += 1) {
+        const oid = idx.subarray(oidStart + index2 * 20, oidStart + index2 * 20 + 20);
+        if (index2 > 0 && Buffer3.compare(entries[index2 - 1].oid, oid) > 0) throw new PackVerificationError("idx_order");
+        const offset = idx.readUInt32BE(offsetStart + index2 * 4);
+        if (offset & 2147483648) throw new PackVerificationError("idx_large_offset");
+        entries[index2] = { oid, crc: idx.readUInt32BE(crcStart + index2 * 4), offset };
+        if ((index2 + 1) % INDEX_ENTRY_CHECKPOINT === 0) await checkpoint(pacer);
+      }
+      let cursor = 0;
+      for (let byte = 0; byte < 256; byte += 1) {
+        while (cursor < count && entries[cursor].oid[0] <= byte) cursor += 1;
+        if (idx.readUInt32BE(8 + byte * 4) !== cursor) throw new PackVerificationError("idx_fanout");
+      }
+      return { entries, packChecksum: idx.subarray(trailerStart, trailerStart + 20) };
+    }
+    function verifyPackEnvelope(pack, index2) {
       if (pack.length < 32 || !pack.subarray(0, 4).equals(PACK_SIGNATURE)) throw new PackVerificationError("pack_header");
       const version2 = pack.readUInt32BE(4);
       if (version2 !== 2 && version2 !== 3) throw new PackVerificationError("pack_version");
       if (pack.readUInt32BE(8) !== index2.entries.length) throw new PackVerificationError("pack_object_count");
       const trailer = pack.subarray(pack.length - 20);
-      if (!trailer.equals(index2.packChecksum) || !sha1(pack.subarray(0, pack.length - 20)).equals(trailer)) {
-        throw new PackVerificationError("pack_checksum");
+      if (!trailer.equals(index2.packChecksum)) throw new PackVerificationError("pack_checksum");
+      return trailer;
+    }
+    function packObjectBounds(pack, byOffset, position) {
+      const start = byOffset[position].offset;
+      const end = position + 1 < byOffset.length ? byOffset[position + 1].offset : pack.length - 20;
+      if (start < 12 || end <= start || end > pack.length - 20 || position === 0 && start !== 12) {
+        throw new PackVerificationError("pack_object_bounds");
       }
+      return { start, end };
+    }
+    function verifyPackObjectEntry(pack, byOffset, position, start, end, oidAtOffset, contained, crc) {
+      if (crc !== byOffset[position].crc) throw new PackVerificationError("pack_object_crc");
+      const header = readEntryHeader(pack, start, end);
+      let baseOid = null;
+      if (header.type === OFS_DELTA) {
+        baseOid = oidAtOffset.get(header.baseOffset);
+        if (!baseOid) throw new PackVerificationError("pack_delta_base");
+      } else if (header.type === REF_DELTA) {
+        baseOid = pack.subarray(header.payloadStart - 20, header.payloadStart);
+        if (!contained.has(baseOid.toString("hex"))) throw new PackVerificationError("pack_thin");
+      }
+      return { oid: byOffset[position].oid, crc: byOffset[position].crc, start, end, header, baseOid };
+    }
+    function verifyPack(packValue, index2) {
+      const pack = asBuffer(packValue);
+      const trailer = verifyPackEnvelope(pack, index2);
+      if (!sha1(pack.subarray(0, pack.length - 20)).equals(trailer)) throw new PackVerificationError("pack_checksum");
       const byOffset = index2.entries.slice().sort((left, right) => left.offset - right.offset);
       const oidAtOffset = new Map(byOffset.map((entry) => [entry.offset, entry.oid]));
       const contained = new Set(byOffset.map((entry) => entry.oid.toString("hex")));
       const objects = new Array(byOffset.length);
       for (let position = 0; position < byOffset.length; position += 1) {
-        const start = byOffset[position].offset;
-        const end = position + 1 < byOffset.length ? byOffset[position + 1].offset : pack.length - 20;
-        if (start < 12 || end <= start || end > pack.length - 20 || position === 0 && start !== 12) {
-          throw new PackVerificationError("pack_object_bounds");
-        }
-        if (crc322(pack.subarray(start, end)) !== byOffset[position].crc) throw new PackVerificationError("pack_object_crc");
-        const header = readEntryHeader(pack, start, end);
-        let baseOid = null;
-        if (header.type === OFS_DELTA) {
-          baseOid = oidAtOffset.get(header.baseOffset);
-          if (!baseOid) throw new PackVerificationError("pack_delta_base");
-        } else if (header.type === REF_DELTA) {
-          baseOid = pack.subarray(header.payloadStart - 20, header.payloadStart);
-          if (!contained.has(baseOid.toString("hex"))) throw new PackVerificationError("pack_thin");
-        }
-        objects[position] = { oid: byOffset[position].oid, crc: byOffset[position].crc, start, end, header, baseOid };
+        const { start, end } = packObjectBounds(pack, byOffset, position);
+        const crc = crc322(pack.subarray(start, end));
+        objects[position] = verifyPackObjectEntry(pack, byOffset, position, start, end, oidAtOffset, contained, crc);
+      }
+      return { pack, objects };
+    }
+    async function verifyPackChunked(packValue, index2, pacer) {
+      const pack = asBuffer(packValue);
+      const trailer = verifyPackEnvelope(pack, index2);
+      if (!(await sha1Chunked(pack.subarray(0, pack.length - 20), pacer)).equals(trailer)) {
+        throw new PackVerificationError("pack_checksum");
+      }
+      const byOffset = index2.entries.slice().sort((left, right) => left.offset - right.offset);
+      const oidAtOffset = /* @__PURE__ */ new Map();
+      const contained = /* @__PURE__ */ new Set();
+      for (let position = 0; position < byOffset.length; position += 1) {
+        oidAtOffset.set(byOffset[position].offset, byOffset[position].oid);
+        contained.add(byOffset[position].oid.toString("hex"));
+        if ((position + 1) % INDEX_ENTRY_CHECKPOINT === 0) await checkpoint(pacer);
+      }
+      const objects = new Array(byOffset.length);
+      for (let position = 0; position < byOffset.length; position += 1) {
+        const { start, end } = packObjectBounds(pack, byOffset, position);
+        const crc = (await crc32UpdateChunked(-1, pack, start, end, pacer) ^ -1) >>> 0;
+        objects[position] = verifyPackObjectEntry(pack, byOffset, position, start, end, oidAtOffset, contained, crc);
+        await checkpoint(pacer);
       }
       return { pack, objects };
     }
@@ -21930,11 +22064,33 @@ var require_git_pack_consolidation = __commonJS({
       sha1(idx.subarray(0, idx.length - 20)).copy(idx, idx.length - 20);
       return idx;
     }
-    function buildConsolidatedPack(sources) {
-      const header = Buffer3.alloc(12);
-      PACK_SIGNATURE.copy(header, 0);
-      header.writeUInt32BE(2, 4);
-      const parts = [header];
+    async function buildPackIndexChunked(entries, packChecksum, pacer) {
+      const count = entries.length;
+      const idx = Buffer3.alloc(8 + 1024 + count * 28 + 40);
+      IDX_SIGNATURE.copy(idx, 0);
+      idx.writeUInt32BE(2, 4);
+      const fanout = new Uint32Array(256);
+      for (const entry of entries) fanout[entry.oid[0]] += 1;
+      let running = 0;
+      for (let byte = 0; byte < 256; byte += 1) {
+        running += fanout[byte];
+        idx.writeUInt32BE(running, 8 + byte * 4);
+      }
+      const oidStart = 8 + 1024;
+      const crcStart = oidStart + count * 20;
+      const offsetStart = crcStart + count * 4;
+      for (let index2 = 0; index2 < count; index2 += 1) {
+        const entry = entries[index2];
+        entry.oid.copy(idx, oidStart + index2 * 20);
+        idx.writeUInt32BE(entry.crc, crcStart + index2 * 4);
+        idx.writeUInt32BE(entry.offset, offsetStart + index2 * 4);
+        if ((index2 + 1) % INDEX_ENTRY_CHECKPOINT === 0) await checkpoint(pacer);
+      }
+      packChecksum.copy(idx, offsetStart + count * 4);
+      (await sha1Chunked(idx.subarray(0, idx.length - 20), pacer)).copy(idx, idx.length - 20);
+      return idx;
+    }
+    function planConsolidatedPack(sources) {
       const entries = [];
       const emitted = /* @__PURE__ */ new Set();
       let position = 12;
@@ -21943,19 +22099,40 @@ var require_git_pack_consolidation = __commonJS({
           const key = object.oid.toString("hex");
           if (emitted.has(key)) continue;
           emitted.add(key);
-          let bytes = source.verified.pack.subarray(object.start, object.end);
+          let pieces;
           let crc = object.crc;
           if (object.header.type === OFS_DELTA) {
-            const typeAndSize = Buffer3.from(bytes.subarray(0, object.header.sizeEnd - object.start));
+            const typeAndSize = Buffer3.from(source.verified.pack.subarray(object.start, object.header.sizeEnd));
             typeAndSize[0] = typeAndSize[0] & 143 | REF_DELTA << 4;
-            bytes = Buffer3.concat([typeAndSize, object.baseOid, bytes.subarray(object.header.payloadStart - object.start)]);
-            crc = crc322(bytes);
+            pieces = [typeAndSize, object.baseOid, source.verified.pack.subarray(object.header.payloadStart, object.end)];
+            crc = null;
+          } else {
+            pieces = [source.verified.pack.subarray(object.start, object.end)];
           }
-          entries.push({ oid: object.oid, crc, offset: position });
-          parts.push(bytes);
-          position += bytes.length;
+          let length = 0;
+          for (const piece of pieces) length += piece.length;
+          entries.push({ oid: object.oid, crc, offset: position, pieces });
+          position += length;
           if (position > 2147483647) throw new PackVerificationError("consolidated_too_large");
         }
+      }
+      return { entries, position };
+    }
+    function buildConsolidatedPack(sources) {
+      const { entries } = planConsolidatedPack(sources);
+      const header = Buffer3.alloc(12);
+      PACK_SIGNATURE.copy(header, 0);
+      header.writeUInt32BE(2, 4);
+      const parts = [header];
+      for (const entry of entries) {
+        let bytes;
+        if (entry.pieces.length === 1) {
+          bytes = entry.pieces[0];
+        } else {
+          bytes = Buffer3.concat(entry.pieces);
+          entry.crc = crc322(bytes);
+        }
+        parts.push(bytes);
       }
       header.writeUInt32BE(entries.length, 8);
       const withoutTrailer = Buffer3.concat(parts);
@@ -21963,6 +22140,42 @@ var require_git_pack_consolidation = __commonJS({
       const pack = Buffer3.concat([withoutTrailer, checksum]);
       entries.sort((left, right) => Buffer3.compare(left.oid, right.oid));
       const idx = buildPackIndex(entries, checksum);
+      return { name: `${CONSOLIDATED_PREFIX}${checksum.toString("hex")}`, pack, idx };
+    }
+    async function buildConsolidatedPackChunked(sources, pacer) {
+      const { entries, position } = planConsolidatedPack(sources);
+      await checkpoint(pacer);
+      for (const entry of entries) {
+        if (entry.crc !== null) continue;
+        let state = -1;
+        for (const piece of entry.pieces) state = await crc32UpdateChunked(state, piece, 0, piece.length, pacer);
+        entry.crc = (state ^ -1) >>> 0;
+      }
+      const header = Buffer3.alloc(12);
+      PACK_SIGNATURE.copy(header, 0);
+      header.writeUInt32BE(2, 4);
+      header.writeUInt32BE(entries.length, 8);
+      const pack = Buffer3.allocUnsafe(position + 20);
+      header.copy(pack, 0);
+      const hash = createSha2("sha1");
+      hash.update(header);
+      let cursor = 12;
+      for (const entry of entries) {
+        for (const piece of entry.pieces) {
+          for (let offset = 0; offset < piece.length; offset += COPY_CHUNK_BYTES) {
+            const end = Math.min(piece.length, offset + COPY_CHUNK_BYTES);
+            piece.copy(pack, cursor, offset, end);
+            hash.update(pack.subarray(cursor, cursor + (end - offset)));
+            cursor += end - offset;
+            await checkpoint(pacer);
+          }
+        }
+      }
+      const checksum = hash.digest();
+      checksum.copy(pack, cursor);
+      const sortedEntries = entries.map((entry) => ({ oid: entry.oid, crc: entry.crc, offset: entry.offset }));
+      sortedEntries.sort((left, right) => Buffer3.compare(left.oid, right.oid));
+      const idx = await buildPackIndexChunked(sortedEntries, checksum, pacer);
       return { name: `${CONSOLIDATED_PREFIX}${checksum.toString("hex")}`, pack, idx };
     }
     function selectConsolidationSources(packs, policy) {
@@ -21996,6 +22209,12 @@ var require_git_pack_consolidation = __commonJS({
       const policy = Object.assign({}, DEFAULT_POLICY, options.policy || {});
       const beginPackChange = typeof options.beginPackChange === "function" ? options.beginPackChange : () => () => void 0;
       const onPackRemoved = typeof options.onPackRemoved === "function" ? options.onPackRemoved : () => void 0;
+      const newPacer = (extra = {}) => createPacer({
+        yieldBudgetMs: options.yieldBudgetMs,
+        now: options.now,
+        onYield: options.onYield,
+        ...extra
+      });
       const packDir = path2.join(gitdir, "objects", "pack");
       const packPath = (name) => path2.join(packDir, `${name}.pack`);
       const idxPath = (name) => path2.join(packDir, `${name}.idx`);
@@ -22050,16 +22269,18 @@ var require_git_pack_consolidation = __commonJS({
         }
         return { invalid: true };
       }
-      async function removeSources(sources, published = null) {
+      async function removeSources(sources, published = null, pacer = null) {
+        const activePacer = pacer || newPacer();
         const end = beginPackChange();
         const removed = [];
         try {
           for (const source of sources) {
+            await checkpoint(activePacer);
             const sourceIdx = published ? await readOptional(idxPath(source)) : null;
             if (sourceIdx) {
               let contained = false;
               try {
-                const sourceOids = parsePackIndex(sourceIdx).entries;
+                const sourceOids = (await parsePackIndexChunked(sourceIdx, activePacer)).entries;
                 contained = sourceOids.every((entry) => published.has(entry.oid.toString("hex")));
               } catch (error) {
                 if (!(error instanceof PackVerificationError)) throw error;
@@ -22077,14 +22298,19 @@ var require_git_pack_consolidation = __commonJS({
         if (removed.length && typeof fsp.syncDirectory === "function") await fsp.syncDirectory(packDir);
         return removed;
       }
-      async function publishedOids(name) {
+      async function publishedOids(name, pacer) {
         const idx = await readOptional(idxPath(name));
         if (!idx) return null;
         const pack = await readOptional(packPath(name));
         if (!pack) return null;
-        const index2 = parsePackIndex(idx);
-        verifyPack(pack, index2);
-        return new Set(index2.entries.map((entry) => entry.oid.toString("hex")));
+        const index2 = await parsePackIndexChunked(idx, pacer);
+        await verifyPackChunked(pack, index2, pacer);
+        const oids = /* @__PURE__ */ new Set();
+        for (let position = 0; position < index2.entries.length; position += 1) {
+          oids.add(index2.entries[position].oid.toString("hex"));
+          if ((position + 1) % INDEX_ENTRY_CHECKPOINT === 0) await checkpoint(pacer);
+        }
+        return oids;
       }
       async function allSourcesPresent(sources) {
         for (const source of sources) {
@@ -22092,17 +22318,17 @@ var require_git_pack_consolidation = __commonJS({
         }
         return true;
       }
-      async function recover() {
+      async function recover(pacer = newPacer()) {
         const journal = await readJournal();
         if (journal && !journal.invalid) {
           let published = null;
           try {
-            published = await publishedOids(journal.pack);
+            published = await publishedOids(journal.pack, pacer);
           } catch (error) {
             if (!(error instanceof PackVerificationError)) throw error;
           }
           if (published) {
-            await removeSources(journal.sources, published);
+            await removeSources(journal.sources, published, pacer);
           } else if (await allSourcesPresent(journal.sources)) {
             await removeIfPresent(idxPath(journal.pack));
             await removeIfPresent(packPath(journal.pack));
@@ -22139,14 +22365,16 @@ var require_git_pack_consolidation = __commonJS({
       }
       let inFlight = null;
       function serialized(operation) {
-        const current = (inFlight || Promise.resolve()).catch(() => void 0).then(operation);
+        const current = (inFlight || Promise.resolve()).catch(() => void 0).then(() => operation());
         inFlight = current;
         return current.finally(() => {
           if (inFlight === current) inFlight = null;
         });
       }
-      async function consolidate() {
-        await recover();
+      async function consolidatePass(pacer) {
+        await checkpoint(pacer);
+        await recover(pacer);
+        await checkpoint(pacer);
         let names;
         try {
           names = (await fsp.readdir(packDir)).filter((name) => name.endsWith(".idx")).map((name) => name.slice(0, -4)).sort();
@@ -22164,14 +22392,17 @@ var require_git_pack_consolidation = __commonJS({
           } catch (error) {
             if (!isNotFound(error)) throw error;
           }
+          await checkpoint(pacer);
         }
         const sources = [];
         const rejected = [];
         for (const candidate of selectConsolidationSources(packs, policy)) {
+          await checkpoint(pacer);
           const [idx, pack] = [await readOptional(idxPath(candidate.name)), await readOptional(packPath(candidate.name))];
           try {
             if (!idx || !pack) throw new PackVerificationError("missing_pack_file");
-            sources.push({ name: candidate.name, verified: verifyPack(pack, parsePackIndex(idx)) });
+            const index2 = await parsePackIndexChunked(idx, pacer);
+            sources.push({ name: candidate.name, verified: await verifyPackChunked(pack, index2, pacer) });
           } catch (error) {
             if (!(error instanceof PackVerificationError)) throw error;
             rejected.push(error.code);
@@ -22181,14 +22412,21 @@ var require_git_pack_consolidation = __commonJS({
           settledPackSet = packSetKey;
           return { status: "skipped", reason: "no_candidates", rejected };
         }
-        const consolidated = buildConsolidatedPack(sources);
-        const consolidatedIndex = parsePackIndex(consolidated.idx);
-        verifyPack(consolidated.pack, consolidatedIndex);
-        const contained = new Set(consolidatedIndex.entries.map((entry) => entry.oid.toString("hex")));
+        const consolidated = await buildConsolidatedPackChunked(sources, pacer);
+        const consolidatedIndex = await parsePackIndexChunked(consolidated.idx, pacer);
+        await verifyPackChunked(consolidated.pack, consolidatedIndex, pacer);
+        const contained = /* @__PURE__ */ new Set();
+        for (let position = 0; position < consolidatedIndex.entries.length; position += 1) {
+          contained.add(consolidatedIndex.entries[position].oid.toString("hex"));
+          if ((position + 1) % INDEX_ENTRY_CHECKPOINT === 0) await checkpoint(pacer);
+        }
         if (contained.size !== consolidatedIndex.entries.length) throw new PackVerificationError("consolidated_duplicate_object");
+        let checked = 0;
         for (const source of sources) {
           for (const object of source.verified.objects) {
             if (!contained.has(object.oid.toString("hex"))) throw new PackVerificationError("consolidated_missing_object");
+            checked += 1;
+            if (checked % INDEX_ENTRY_CHECKPOINT === 0) await checkpoint(pacer);
           }
         }
         const sourceNames = sources.map((source) => source.name);
@@ -22197,11 +22435,13 @@ var require_git_pack_consolidation = __commonJS({
           settledPackSet = packSetKey;
           return { status: "skipped", reason: "no_candidates", rejected };
         }
+        await checkpoint(pacer);
+        pacer.disarm();
         await writeAtomicVerified(journalPath, Buffer3.from(`${JSON.stringify({ version: JOURNAL_VERSION, pack: consolidated.name, sources: sourceNames }, null, 2)}
 `));
         await writeVerified(packPath(consolidated.name), consolidated.pack);
         await writeAtomicVerified(idxPath(consolidated.name), consolidated.idx);
-        const removed = await removeSources(sourceNames);
+        const removed = await removeSources(sourceNames, contained, pacer);
         await removeIfPresent(journalPath);
         settledPackSet = null;
         return {
@@ -22213,6 +22453,15 @@ var require_git_pack_consolidation = __commonJS({
           rejected
         };
       }
+      async function consolidate() {
+        const pacer = newPacer({ shouldDefer: options.shouldDefer });
+        try {
+          return await consolidatePass(pacer);
+        } catch (error) {
+          if (error instanceof PackDeferredError) return { status: "skipped", reason: "sync_pending" };
+          throw error;
+        }
+      }
       return {
         run: () => serialized(consolidate),
         recover: () => serialized(recover)
@@ -22220,6 +22469,7 @@ var require_git_pack_consolidation = __commonJS({
     }
     module2.exports = {
       DEFAULT_PACK_CONSOLIDATION_POLICY: DEFAULT_POLICY,
+      PACK_CONSOLIDATION_CHUNK_BYTES,
       PackVerificationError,
       buildConsolidatedPack,
       createPackConsolidator: createPackConsolidator2,
@@ -23988,7 +24238,7 @@ var {
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.6";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.7";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -26340,7 +26590,11 @@ var ObtsObsidianClient = class {
       journalPath: path.join(this.gitdir, "obts-pack-consolidation.json"),
       policy: { maxPackBytes: mobile ? MOBILE_PACK_CONSOLIDATION_MAX_BYTES : DESKTOP_PACK_CONSOLIDATION_MAX_BYTES },
       beginPackChange: () => this.gitObjectCache.beginPackChange(),
-      onPackRemoved: (packPath) => this.fs.deleteReadOverlay(packPath)
+      onPackRemoved: (packPath) => this.fs.deleteReadOverlay(packPath),
+      // A sync queued behind the current attempt (for example from typing)
+      // must not wait for pack consolidation: the pass defers at its next
+      // bounded chunk boundary and the next attempt finishes it.
+      shouldDefer: () => Boolean(this.plugin && this.plugin.syncQueued)
     });
     this.lastPackMaintenance = null;
     this.staleMutation = Promise.resolve();
@@ -27600,6 +27854,8 @@ var ObtsObsidianClient = class {
   // Keeps the pack count logarithmic so each object read scans few indexes.
   // It only ever adds a pack holding every object of the packs it removes, so
   // a failure here leaves Git readable and must not fail the sync around it.
+  // The pass yields between bounded chunks and defers while a sync is queued,
+  // so it neither freezes typing nor delays a waiting attempt.
   async maintainGitPacks() {
     try {
       this.lastPackMaintenance = await this.packConsolidator.run();
