@@ -2319,12 +2319,11 @@ describe('continued authoring after an acknowledged proposal', () => {
     expect((await f.server.store.snapshot()).conflicts).toEqual([]);
   });
 
-  // Follow-up, not step 2: a rename recorded while a stale cohort P uploads is
-  // lowered to P's recorded base by P's own obligation on the source. The
-  // pre-apply upgrade advances only a pair at exactly local_main, so after P
-  // settles the source the pair still claims P's recorded base and P's own edit
-  // conflicts with the same-line typing in the renamed note.
-  it.skip('one writer: a rename during the upload of a stale cohort plus same-line typing conflicts today (pair base behind the accepted cohort)', async () => {
+  // OBTS-SYNC-RENAME-001: a rename recorded while a stale cohort P uploads is
+  // lowered to P's recorded base by P's own obligation on the source. Once the
+  // pre-apply settlement ends that doubt, the pair advances to P; otherwise P's
+  // own edit would conflict with the same-line typing in the renamed note.
+  async function renameDuringStaleUpload() {
     const f = await fixture();
     await f.remote();
     await f.core.pullAndApply(true);
@@ -2346,8 +2345,22 @@ describe('continued authoring after an acknowledged proposal', () => {
       return real(...args);
     });
     expect((await f.core.uploadQueuedCommit(q)).status).toBe('merged');
-    // Today: lowered to P's recorded base by P's own obligation on note.md.
+    expect(renamed).toBe(true);
+    // Lowered at record time to P's recorded base by P's own obligation on note.md.
     expect((await f.provenance()).rename_pairs[0].base).toBe(f.m0);
+    return { ...f, q, continued };
+  }
+
+  async function preApplyLatest(f: Awaited<ReturnType<typeof fixture>>) {
+    const state = await f.plugin.readState();
+    const pulled = await f.core.pull(state.vault_id, state.device_id, await f.core.readDeviceToken(), state.local_main, 'latest', 0);
+    await f.core.importPack(pulled.packfile);
+    return await f.core.preApplyAuthoringBase(state, pulled.manifest.target_main);
+  }
+
+  it('one writer: a rename during the upload of a stale cohort plus same-line typing merges at the accepted cohort', async () => {
+    const f = await renameDuringStaleUpload();
+    const { q, continued } = f;
     await f.core.pullAndApply(true);
     // The apply's tail queues the rename cohort; it should claim P.
     expect((await f.plugin.readQueue()).pending_proposal_base).toBe(q.pending_commit);
@@ -2357,6 +2370,43 @@ describe('continued authoring after an acknowledged proposal', () => {
     expect((await f.server.store.snapshot()).conflicts).toEqual([]);
     expect(await f.canonical('renamed.md')).toBe(continued);
     await expect(f.canonical()).rejects.toThrow();
+  });
+
+  // R1 for the lowered pair: an endpoint re-based after P's capture is not
+  // settled, so the pair keeps P's recorded base.
+  it.each(['a live horizon', 'a reclassified obligation'] as const)('keeps the recorded pair base of a rename during a stale upload when the source has %s', async (kind) => {
+    const f = await renameDuringStaleUpload();
+    await f.core.mutateStaleProvenance(async (saved: any) => {
+      if (kind === 'a live horizon') saved.horizons.push({ apply_id: 'apply_after_capture', base: f.m0, touched: ['note.md'], expiry: Date.now() + HORIZON_LIVE_MS });
+      else saved.obligations['note.md'].generation += 1;
+    });
+    expect(await preApplyLatest(f)).toBe(f.q.pending_commit);
+    const saved = await f.provenance();
+    expect(saved.rename_pairs[0].base).toBe(f.m0);
+    expect(saved.obligations['note.md'].base).toBe(f.m0);
+  });
+
+  it('keeps another device\'s source edit made after a stale upload that carried a rename', async () => {
+    const f = await renameDuringStaleUpload();
+    const other = MERGED.replace('unchanged middle', 'other device middle');
+    await f.remote(other);
+    expect(await preApplyLatest(f)).toBe(f.q.pending_commit);
+    // C no longer carries P's source bytes: nothing settles, the pair keeps P's recorded base.
+    expect((await f.provenance()).rename_pairs[0].base).toBe(f.m0);
+    await f.core.pullAndApply(true);
+    let result: any = null;
+    for (let attempt = 0; attempt < 4 && !['Synced', 'Conflict resolution needed'].includes(result?.status); attempt += 1) {
+      result = await f.plugin.syncOnce();
+    }
+    expect(await readFile(join(f.dir, 'renamed.md'), 'utf8')).toBe(f.continued);
+    if (result.status === 'Synced') {
+      expect(await f.canonical('renamed.md')).toContain('other device middle');
+      expect(await f.canonical('renamed.md')).toContain('local continued');
+    } else {
+      expect(result.status).toBe('Conflict resolution needed');
+      expect((await f.server.store.snapshot()).conflicts.length).toBeGreaterThan(0);
+      expect(await f.canonical()).toBe(other);
+    }
   });
 
   it('keeps the recorded base where the target merged another device\'s change into the cohort path', async () => {
