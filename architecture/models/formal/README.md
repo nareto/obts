@@ -306,9 +306,9 @@ The runner requires nontrivial state/depth counts and each negative control's ex
 | Architecture revision | 32 |
 | Refined contracts | `OBTS-SAF-001` through `OBTS-SAF-006`, `OBTS-SAF-010`, `OBTS-SYNC-IMM-001`, `OBTS-SYNC-IGN-001`, `OBTS-SYNC-ACK-001`, `OBTS-PER-OP-001`, `OBTS-PER-CLIENT-001`, `OBTS-BRG-PROJ-001` |
 | Root specification | `OBTSDistributedSync.tla` |
-| Check matrix | `checks.json` (revision-36 matrix retains all 115 previous checks and adds bounded gate/provenance checks; revision 47 adds ten delta-companion checks, revision 48 adds seven main-advance checks and revision 63 adds eight directory-checkpoint checks; exact required IDs and measured baselines are machine-readable) |
+| Check matrix | `checks.json` (revision-36 matrix retains all 115 previous checks and adds bounded gate/provenance checks; revision 47 adds ten delta-companion checks, revision 48 adds seven main-advance checks, revision 63 adds eight directory-checkpoint checks and revision 94 adds five delta-companion clean-reference checks; exact required IDs and measured baselines are machine-readable) |
 | Static transition map / future trace schema | `trace/transition-map.json`, `trace/trace-schema.json` |
-| Delta companion / revision | `OBTSDeltaApply.tla`, revision 48; change-proportional apply and capture (`OBTS-SYNC-DELTA-001`) |
+| Delta companion / revision | `OBTSDeltaApply.tla`, revision 94; change-proportional apply and capture (`OBTS-SYNC-DELTA-001`) and the preflight clean reference of an accepted own commit (`OBTS-SYNC-ACK-001`) |
 | Main identity companion / revision | `OBTSMainAdvance.tla`, revision 48; exact parent/tree guard and durable target reuse (`OBTS-SYNC-IMM-001`, `OBTS-PER-OP-001`) |
 | Directory retention companion / revision | `OBTSDirectoryCheckpoint.tla`, revision 63; pinned historical directory snapshots survive event retention (`OBTS-SYNC-DIR-001`, `OBTS-SAF-009`) |
 | Executable check | `npm run test:formal` |
@@ -421,6 +421,18 @@ User edits deliver a durable hint or lose it. Hint capture reads only hinted pat
 | `fm002-delta-negative-skip-inventory` | fails `MissedEditBoundedDelay` | 661 | 481 | 5 |
 
 The three mutants are the shortcuts this contract forbids: moving refs without comparing trees, treating unhinted footprint paths as clean instead of re-reading them, and relying on hints alone. Skipping the inventory also fails `EditsEventuallyCaptured` under the liveness configuration. The transition map cites implemented ref-only apply, hinted capture, file-only scoped apply and touched-file horizon settlement alongside executable regressions. Directory changes, policy changes and uncertain provenance retain the full-path refinement.
+
+Revision 94 adds the preflight clean reference of `OBTS-SYNC-ACK-001` behind two constants, both FALSE in the revision-47 configurations, whose state spaces are unchanged. `UserReverts` lets the user delete what they typed since the path's base (`UserRevert`, on a path without a sticky base); a ghost records the deleted own value. `QueuedRebuild` lets `RebuildWhileQueued` run while captured commit P awaits upload: `lmain` (local_main) moves to canonical main, the local head is reset (`headOwn`), paths still holding P's bytes take canonical bytes, and every other path keeps its bytes, held as P-derived work on P's footprint. Captures wait for the next apply, like the contract's held work, and M0 is `lmain` until then. With values that can repeat, a push moves an accepted path's base to the accepted bytes and settles its sticky base. In the gate, a path of P's accepted integration (`taken`) that still derives from P (no head reset, or held by the rebuild) is unedited only if it equals P's bytes; a deferred one is ordinary work on the target, which carries P's bytes there. Every other path keeps the local head and `lmain` as references. `DeletionNotUndone` forbids an apply that writes a deleted own value back. Accepting `lmain`'s bytes on a P-derived path (`CleanAgainstLocalMain`, the rule before revision 94) fails it with counterexample D of the exact-base analysis: capture, delete, rebuild, push, apply. Treating a path the rebuild overwrote as P-derived (`CleanIgnoresRebuildWrite`) fails `NoPhantomEdit`: P's accepted bytes never materialize and a later capture would revert them. `NoPhantomEdit` compares unchanged visible bytes with M0, which is the local commit except between a rebuild and the next apply. A push keeps the server's bytes on a path whose base moved (`rejected`, the `keep_server` resolution of a conflicted own proposal, which leaves the proposal an ancestor of the target); a rejected path is not taken and keeps the local head and `lmain` as references. Treating rejected paths as P-derived (`CleanTakesRejected`, the commit-ancestry test of the first revision-93 implementation) fails `NoRebaseOverKeptServer`: a file edited after the capture is deferred with the target as its base, so the next upload would replace the bytes the server kept.
+
+| Check | Kind | Generated | Distinct | Depth |
+| --- | --- | ---: | ---: | ---: |
+| `fm002-delta-clean-base-safety` (3 user edits with reverts, 1 remote edit, queued rebuild) | positive safety, adds `DeletionNotUndone` and `NoRebaseOverKeptServer` | 1,897,802 | 694,935 | 19 |
+| `fm002-delta-reach-own-deletion-deferred` | witness `ApplyFootprint` | 6,521 | 3,666 | 7 |
+| `fm002-delta-negative-clean-local-main` | fails `DeletionNotUndone` | 6,521 | 3,664 | 7 |
+| `fm002-delta-negative-clean-ignores-rebuild` | fails `NoPhantomEdit` | 2,209 | 1,377 | 6 |
+| `fm002-delta-negative-clean-takes-rejected` | fails `NoRebaseOverKeptServer` | 6,358 | 3,577 | 7 |
+
+The projection does not model several paths of one commit, a resolution other than `keep_server` of a conflicted P, stale-editor saves after the capture (R1 belongs to `OBTSStaleProposal`), or an overwriting rebuild that drops a captured revert; the implementation judges the commit's tree entries per path and has executable regressions in `tests/plugin-stale-proposal.test.ts`.
 
 ### Canonical commit selection companion (revision 48)
 

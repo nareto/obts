@@ -2061,12 +2061,26 @@ describe('queued proposal-derived rebuild work', () => {
 });
 
 describe('apply clean check against the tracked base', () => {
+  // OBTS-SYNC-ACK-001: on a path that still derives from the device's own
+  // accepted commit P, the file is unedited only if it equals P's entry.
+  async function queuedOwnCommit(bytes: string) {
+    const f = await fixture();
+    await f.core.adapter.write('note.md', bytes);
+    const p = await f.core.createLocalCommit('own edit');
+    await f.core.writeQueue({ pending_commit: p, pending_proposal_base: null, expected_device_ref: f.m0, status: 'queued_local', attempts: 0 });
+    await f.core.writeState({ ...await f.plugin.readState(), local_head: p });
+    return { ...f, p };
+  }
+  async function syncUntilSettled(plugin: any) {
+    for (let attempt = 0; attempt < 4; attempt += 1) if ((await plugin.syncOnce()).status === 'Synced') break;
+  }
+
   // Counterexample D of the exact-base model, through a rebuild that keeps a
-  // queued upload's bytes but resets local_main: the user deleted what the
-  // queued upload P had captured, so the file again equals local_main's
-  // version. After P is accepted, the apply takes that file as clean and
-  // writes P's text back.
-  it.skip('one writer: a rebuild that keeps a queued upload, then a deletion of its text, gets the text written back by the apply today (R2)', async () => {
+  // queued upload's divergent bytes but resets local_main: the user deleted
+  // what the queued upload P had captured, so the file again equals
+  // local_main's version. Before R2 the apply took that file as clean and
+  // wrote P's text back.
+  it('one writer: a deletion of a queued upload\'s text, kept by a rebuild, is not written back by the apply and reaches main', async () => {
     const f = await fixture();
     const typed = BASE.replace('unchanged middle', 'unchanged middle typed');
     await f.core.adapter.write('note.md', typed);
@@ -2085,6 +2099,101 @@ describe('apply clean check against the tracked base', () => {
     expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(BASE);
     expect(await f.canonical()).toBe(BASE);
     expect(await f.canonical('untouched.md')).toBe('remote unrelated\n');
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+  });
+
+  // Same rule without a rebuild: P is accepted and another device then changes
+  // a different line of the note, so the apply must write the note. The file
+  // equals local_main's version only because the user deleted P's text.
+  it('one writer\'s deletion of its accepted text survives another device\'s later change to the same note', async () => {
+    const typed = BASE.replace('unchanged middle', 'unchanged middle typed');
+    const f = await queuedOwnCommit(typed);
+    expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('merged');
+    await f.core.adapter.write('note.md', BASE);
+    await f.remote(typed.replace('first', 'remote'));
+    await f.core.pullAndApply(true);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(BASE);
+    // The deletion derives from P, not from the target that carries the other
+    // device's line: claiming the target would overwrite that line.
+    expect((await f.plugin.readQueue()).pending_proposal_base).toBe(f.p);
+    await syncUntilSettled(f.plugin);
+    expect(await f.canonical()).toBe(REMOTE);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(REMOTE);
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+  });
+
+  // Control: the rebuild replaced the queued upload's bytes with canonical
+  // bytes and the client restarted before the upload. The file derives from
+  // that rebuild, not from P, so P's accepted text must still be written.
+  it('writes a queued upload\'s accepted text that a rebuild replaced on disk, across a restart (control)', async () => {
+    const typed = BASE.replace('unchanged middle', 'unchanged middle typed');
+    const f = await queuedOwnCommit(typed);
+    await f.remote(BASE, { 'untouched.md': 'remote unrelated\n' });
+    expect((await f.core.rebuildFromServerMain()).preservedPendingCommit).toBe(f.p);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(BASE);
+    const restarted = await f.restart();
+    expect((await restarted.core.uploadQueuedCommit(await restarted.plugin.readQueue())).status).toBe('merged');
+    await restarted.core.pullAndApply(true);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(typed);
+    await syncUntilSettled(restarted.plugin);
+    expect(await f.canonical()).toBe(typed);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(typed);
+    expect(await f.canonical('untouched.md')).toBe('remote unrelated\n');
+  });
+
+  // Control: the file still holds P's accepted bytes, so another device's
+  // later change to it, and to a note outside P, is applied.
+  it('applies another device\'s change to a file that still holds the accepted own bytes (control)', async () => {
+    const f = await queuedOwnCommit(LOCAL);
+    expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('merged');
+    await f.remote(MERGED, { 'untouched.md': 'remote unrelated\n' });
+    await f.core.pullAndApply(true);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(MERGED);
+    expect(await readFile(join(f.dir, 'untouched.md'), 'utf8')).toBe('remote unrelated\n');
+    await syncUntilSettled(f.plugin);
+    expect(await f.canonical()).toBe(MERGED);
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+  });
+
+  // Control: the user kept typing after P's capture, so the file is edited and
+  // the apply defers it; the next upload merges with another device's change.
+  it('defers a file edited after the accepted own commit and merges another device\'s change (control)', async () => {
+    const f = await queuedOwnCommit(LOCAL);
+    expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('merged');
+    const continued = LOCAL.replace('unchanged middle', 'unchanged middle continued');
+    await f.core.adapter.write('note.md', continued);
+    await f.remote(MERGED);
+    await f.core.pullAndApply(true);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(continued);
+    await syncUntilSettled(f.plugin);
+    const merged = MERGED.replace('unchanged middle', 'unchanged middle continued');
+    expect(await f.canonical()).toBe(merged);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(merged);
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+  });
+
+  // Control: a conflicted own commit is not accepted, even though the
+  // keep_server resolution makes it an ancestor of the target. The user then
+  // deleted its text, so the file equals local_main's version: the apply writes
+  // the bytes the server kept instead of proposing the file on top of them.
+  it('writes the bytes keep_server kept over a conflicted own commit whose text the user deleted (control)', async () => {
+    const typed = BASE.replace('unchanged middle', 'unchanged middle typed');
+    const kept = BASE.replace('unchanged middle', 'unchanged middle remote');
+    const f = await queuedOwnCommit(typed);
+    await f.remote(kept);
+    expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('conflicted');
+    await f.core.adapter.write('note.md', BASE);
+    const conflict = (await f.server.store.snapshot()).conflicts.find((row) => row.status === 'open')!;
+    const review = await f.server.app.inject({ method: 'GET', headers: f.headers,
+      url: `/api/v1/vaults/${f.vaultId}/conflicts/${conflict.conflict_id}` });
+    await f.server.app.inject({ method: 'POST', headers: f.headers,
+      url: `/api/v1/vaults/${f.vaultId}/conflicts/${conflict.conflict_id}/resolve`,
+      payload: { expected_main: review.json().conflict.expected_main, resolution_kind: 'keep_server' } });
+    await f.plugin.pollRemoteEventsAndApply();
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(kept);
+    await syncUntilSettled(f.plugin);
+    expect(await f.canonical()).toBe(kept);
+    expect((await f.server.store.snapshot()).conflicts.filter((row) => row.status === 'open')).toEqual([]);
   });
 });
 

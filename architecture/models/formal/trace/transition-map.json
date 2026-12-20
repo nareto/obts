@@ -3209,6 +3209,32 @@
             "tests/plugin-root-ignore-scan.test.ts"
           ]
         },
+        "UserRevert": {
+          "contracts": [
+            "OBTS-SYNC-ACK-001",
+            "OBTS-SAF-002"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:4651-4670"
+          ],
+          "tests": [
+            "tests/plugin-stale-proposal.test.ts"
+          ]
+        },
+        "RebuildWhileQueued": {
+          "contracts": [
+            "OBTS-SYNC-ACK-001",
+            "OBTS-SYNC-STALE-001",
+            "OBTS-SAF-002"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:4417-4560",
+            "obsidian-plugin/src/main.cjs:8677-8723"
+          ],
+          "tests": [
+            "tests/plugin-stale-proposal.test.ts"
+          ]
+        },
         "HintCapture": {
           "contracts": [
             "OBTS-SYNC-DELTA-001",
@@ -3309,7 +3335,8 @@
           "code": [
             "obsidian-plugin/src/main.cjs:4843-4880",
             "obsidian-plugin/src/main.cjs:4925-5414",
-            "obsidian-plugin/src/main.cjs:6900-6991"
+            "obsidian-plugin/src/main.cjs:6900-6991",
+            "obsidian-plugin/src/main.cjs:7363-7382"
           ],
           "tests": [
             "tests/sync-delta-cost.test.ts",

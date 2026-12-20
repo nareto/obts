@@ -140,10 +140,10 @@ const requiredChecks = new Map([
   ['fm002-directory-checkpoint-liveness', 'positive-liveness'],
   ...['pruned-serve', 'seeded-serve'].map((id) => [`fm002-directory-checkpoint-reach-${id}`, 'reachability']),
   ...['no-fold', 'stale-fold', 'seed-at-oldest'].map((id) => [`fm002-directory-checkpoint-negative-${id}`, 'negative-control']),
-  ...['safety', 'safety-wide'].map((id) => [`fm002-delta-${id}`, 'positive-safety']),
+  ...['safety', 'safety-wide', 'clean-base-safety'].map((id) => [`fm002-delta-${id}`, 'positive-safety']),
   ['fm002-delta-liveness', 'positive-liveness'],
-  ...['ref-only', 'deferred', 'untouched', 'inventory-rescue'].map((id) => [`fm002-delta-reach-${id}`, 'reachability']),
-  ...['ref-only-tree', 'trust-hints', 'skip-inventory'].map((id) => [`fm002-delta-negative-${id}`, 'negative-control'])
+  ...['ref-only', 'deferred', 'untouched', 'inventory-rescue', 'own-deletion-deferred'].map((id) => [`fm002-delta-reach-${id}`, 'reachability']),
+  ...['ref-only-tree', 'trust-hints', 'skip-inventory', 'clean-local-main', 'clean-ignores-rebuild', 'clean-takes-rejected'].map((id) => [`fm002-delta-negative-${id}`, 'negative-control'])
 ]);
 
 try {

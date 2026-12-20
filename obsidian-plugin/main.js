@@ -30557,6 +30557,24 @@ var ObtsObsidianClient = class {
     const obligation = saved.obligations[filePath];
     return Boolean(obligation) && (saved.intent?.commit !== p || saved.intent.captures[filePath] !== obligation.generation);
   }
+  // OBTS-SYNC-ACK-001: the paths of the device's own commit P, whose
+  // integration the target contains, that still derive from P's bytes: no
+  // rebuild reset local_head since P's capture, or the rebuild held them as
+  // P-derived work. Their file is unedited only if it equals P's entry;
+  // local_main's older entry there is a deletion of P's text, not a clean file.
+  // A conflicted proposal is not P even once its resolution made it an
+  // ancestor of the target: keep_server keeps the server's bytes on its paths.
+  async ownAcceptedDerivedPaths(state, targetMain, saved) {
+    const none = { paths: /* @__PURE__ */ new Set(), entries: /* @__PURE__ */ new Map() };
+    const queue = await this.readQueue();
+    const p = queue.status !== "conflicted" && queue.pending_commit || saved.accepted_proposal?.commit;
+    if (!p || !state.local_main || !await this.commitExists(p) || !await this.isAncestor(p, targetMain) || await this.isAncestor(p, state.local_main)) return none;
+    const [base] = await git.findMergeBase({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, oids: [p, state.local_main] });
+    if (!base) return none;
+    const entries = await this.listTreeBlobOids(p);
+    const paths = new Set((await this.changedTreePaths(base, p)).filter((q) => state.local_head === p || saved.obligations[q]?.base === p));
+    return { paths, entries };
+  }
   async applyTargetMain(targetMain, changedPaths, allowDestructive, extraAffectedPaths = [], requireCleanVisibleState = false, directoryIntents = [], explicitDirectories = [], eventSeq = void 0, cleanVisibleStateVerified = false, confirmedDirectoryRecovery = null, targetFileSizes = {}, consentBaselineBundleId = null, preserveConsentLocalPaths = false, consentBaselineContext = null, rebuild = false, catchupExpectedTree = null, catchupPreservedPaths = [], catchupLegacyStrict = false, options = {}) {
     this.noteSyncTimingTargetChanges(Array.isArray(changedPaths) ? changedPaths.length : 0);
     await this.admitApplyRecovery();
@@ -30755,9 +30773,10 @@ var ObtsObsidianClient = class {
           );
         }
         if (requireCleanVisibleState && stagedRecovery && expectedVisibleTrees.length > 0) {
-          const locallyChangedPaths = stagedRecovery.results.filter((result) => !this.fingerprintMatchesTarget(result.fingerprint, targetEntries.get(result.filePath)) && !expectedVisibleTrees.some(
+          const ownAccepted = await this.ownAcceptedDerivedPaths(state, targetMain, priorProvenance);
+          const locallyChangedPaths = stagedRecovery.results.filter((result) => !this.fingerprintMatchesTarget(result.fingerprint, targetEntries.get(result.filePath)) && !(ownAccepted.paths.has(result.filePath) ? this.fingerprintMatchesTreePath(result.fingerprint, result.filePath, ownAccepted.entries) : expectedVisibleTrees.some(
             (entries) => this.fingerprintMatchesTreePath(result.fingerprint, result.filePath, entries)
-          )).map((result) => result.filePath);
+          ))).map((result) => result.filePath);
           journal.deferred_local_paths = this.expandDeferredApplyPaths(
             journal,
             /* @__PURE__ */ new Set(),

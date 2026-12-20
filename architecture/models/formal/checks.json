@@ -3669,6 +3669,108 @@
         "minDistinct": 240,
         "minDepth": 2
       }
+    },
+    {
+      "id": "fm002-delta-clean-base-safety",
+      "model": "OBTSDeltaApply",
+      "timeoutMs": 300000,
+      "heapMb": 2048,
+      "maximumDistinctStates": 2000000,
+      "maximumDepth": 100,
+      "config": "configs/delta-clean-base-safety.cfg",
+      "kind": "positive-safety",
+      "baseline": {
+        "generated": 1897802,
+        "distinct": 694935,
+        "depth": 19,
+        "minGenerated": 948901,
+        "minDistinct": 347467,
+        "minDepth": 9
+      }
+    },
+    {
+      "id": "fm002-delta-reach-own-deletion-deferred",
+      "model": "OBTSDeltaApply",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 100,
+      "config": "configs/delta-reach-own-deletion-deferred.cfg",
+      "kind": "reachability",
+      "expectedInvariant": "NoOwnDeletionDeferred",
+      "requiredWitness": "ApplyFootprint",
+      "minimumTraceDepth": 7,
+      "baseline": {
+        "generated": 6521,
+        "distinct": 3666,
+        "depth": 7,
+        "minGenerated": 3260,
+        "minDistinct": 1833,
+        "minDepth": 3
+      }
+    },
+    {
+      "id": "fm002-delta-negative-clean-local-main",
+      "model": "OBTSDeltaApply",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 100,
+      "config": "configs/delta-negative-clean-local-main.cfg",
+      "kind": "negative-control",
+      "expectedInvariant": "DeletionNotUndone",
+      "requiredWitness": "ApplyFootprint",
+      "minimumTraceDepth": 7,
+      "baseline": {
+        "generated": 6521,
+        "distinct": 3664,
+        "depth": 7,
+        "minGenerated": 3260,
+        "minDistinct": 1832,
+        "minDepth": 3
+      }
+    },
+    {
+      "id": "fm002-delta-negative-clean-ignores-rebuild",
+      "model": "OBTSDeltaApply",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 100,
+      "config": "configs/delta-negative-clean-ignores-rebuild.cfg",
+      "kind": "negative-control",
+      "expectedInvariant": "NoPhantomEdit",
+      "requiredWitness": "ApplyFootprint",
+      "minimumTraceDepth": 6,
+      "baseline": {
+        "generated": 2209,
+        "distinct": 1377,
+        "depth": 6,
+        "minGenerated": 1104,
+        "minDistinct": 688,
+        "minDepth": 3
+      }
+    },
+    {
+      "id": "fm002-delta-negative-clean-takes-rejected",
+      "model": "OBTSDeltaApply",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 100,
+      "config": "configs/delta-negative-clean-takes-rejected.cfg",
+      "kind": "negative-control",
+      "expectedInvariant": "NoRebaseOverKeptServer",
+      "requiredWitness": "ApplyFootprint",
+      "minimumTraceDepth": 7,
+      "baseline": {
+        "generated": 6358,
+        "distinct": 3577,
+        "depth": 7,
+        "minGenerated": 3179,
+        "minDistinct": 1788,
+        "minDepth": 3
+      }
     }
   ]
 }
