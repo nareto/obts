@@ -3,8 +3,9 @@ EXTENDS Naturals, FiniteSets, TLC
 
 (***************************************************************************
 OBTS-FM-002 change-proportional apply and capture companion, architecture
-revision 98 (revision 48 plus the accepted-own-commit clean reference of
-revisions 94 and 97). Refines OBTS-SYNC-DELTA-001 with OBTS-SYNC-ACK-001,
+revision 104 (revision 48 plus the accepted-own-commit clean reference of
+revisions 94 and 97, the catch-up pass of revision 98 and the kept queued
+bytes of revision 104). Refines OBTS-SYNC-DELTA-001 with OBTS-SYNC-ACK-001,
 OBTS-SYNC-STALE-001 and OBTS-SAF-002 for one client and a symbolic server.
 
 Values are fresh symbolic file versions per path (0 is the initial version).
@@ -41,18 +42,18 @@ Architecture revision 94 adds the in-gate clean reference of an accepted own
 commit (OBTS-SYNC-ACK-001). UserReverts lets the user delete what they typed
 since the path's base; QueuedRebuild lets a rebuild run while the captured
 commit P is queued: it moves `lmain` (local_main) to canonical main and resets
-the local head (`headOwn` becomes FALSE), overwrites the paths whose bytes are
-still P's with canonical bytes, and keeps every other path, holding those of
-P's footprint as P-derived work (`held`). Captures wait until the next apply,
+the local head (`headOwn` becomes FALSE), overwrote the paths whose bytes were
+still P's with canonical bytes until revision 104, and keeps every other path,
+holding those of P's footprint as P-derived work (`held`). Captures wait until the next apply,
 as the contract's held work does. After P's push, `taken` holds the paths whose
 integration the target carries. A taken path still derives from P when no
 rebuild reset the head or the rebuild held it; its file is unedited only if it
 equals P's bytes. Every other path keeps the reference of the local head and
 local_main. Mutants: CleanAgainstLocalMain also accepts local_main's bytes on
 P-derived paths (the rule before R2) and must fail DeletionNotUndone;
-CleanIgnoresRebuildWrite treats every taken path as P-derived, although a
-rebuild overwrote it, and must fail NoPhantomEdit (P's accepted bytes never
-materialize and a later capture would revert them). With both features off
+CleanIgnoresRebuildWrite treated every taken path as P-derived, although a
+rebuild overwrote it, and failed NoPhantomEdit; it is retired in revision 104
+(see below). With both features off
 the state space is the revision-48 one.
 
 A push integrates each changed path or keeps the server's bytes and preserves
@@ -77,19 +78,40 @@ DeletionNotUndone: a file the user deleted after P's capture is written back.
 The pass is modeled only where it defers nothing and P has no kept path;
 deferral inside catch-up is the catch-up recovery obligation of OBTS-FM-001.
 With CatchupPass FALSE the state space is the revision-94 one.
+
+Architecture revision 104 changes what RebuildWhileQueued writes (Recovery
+And Rebuild): a path of P's footprint whose bytes are still P's is no longer
+overwritten; it keeps P's text and is held as P-derived work like the other
+paths of P's footprint, so every path of P's footprint is in `held`. Paths
+outside P's footprint still take canonical bytes. Mutant
+RebuildOverwritesQueued is the pre-104 rebuild and must fail
+QueuedTextVisible (P's text leaves the note at the rebuild) and
+OneWriterNoConflict (an edit typed on the overwritten bytes derives from the
+pre-P bytes, so with no other writer its upload conflicts with P). The ghost
+`ownConflict` records a push that kept the server's bytes on a path whose
+canonical bytes were the device's own. The revision-94 mutant
+CleanIgnoresRebuildWrite is retired: no rebuild overwrites a path of P any
+more, so there is no rebuild-written path for it to misjudge. Because the
+rebuild moves `lmain` past the server's bytes, a path the server kept over a
+conflicted P (`rejected`) may lie outside {p : T[p] # M0[p]}; the footprint
+therefore also covers `rejected`, so a file still holding P's bytes there
+takes the server's bytes (the keep_server rule of OBTS-SYNC-ACK-001). Mutant
+ResolutionSkipsKept leaves those paths out and must fail NoPhantomEdit: the
+file keeps P's bytes and a later capture proposes them again over the
+server's.
 ***************************************************************************)
 CONSTANTS Paths, MaxUserEdits, MaxRemoteEdits, InventoryPeriod,
           RefOnlyIgnoresTree, PreflightTrustsHints, SkipInventory,
-          UserReverts, QueuedRebuild, CleanAgainstLocalMain, CleanIgnoresRebuildWrite,
-          CleanTakesRejected, CatchupPass, CatchupDropsOwn
+          UserReverts, QueuedRebuild, CleanAgainstLocalMain, RebuildOverwritesQueued,
+          CleanTakesRejected, CatchupPass, CatchupDropsOwn, ResolutionSkipsKept
 
 ASSUME IsFiniteSet(Paths) /\ Paths # {}
 ASSUME MaxUserEdits \in Nat /\ MaxRemoteEdits \in Nat
 ASSUME InventoryPeriod \in Nat /\ InventoryPeriod > 0
 ASSUME RefOnlyIgnoresTree \in BOOLEAN /\ PreflightTrustsHints \in BOOLEAN /\ SkipInventory \in BOOLEAN
 ASSUME UserReverts \in BOOLEAN /\ QueuedRebuild \in BOOLEAN
-ASSUME CleanAgainstLocalMain \in BOOLEAN /\ CleanIgnoresRebuildWrite \in BOOLEAN
-ASSUME CleanTakesRejected \in BOOLEAN
+ASSUME CleanAgainstLocalMain \in BOOLEAN /\ RebuildOverwritesQueued \in BOOLEAN
+ASSUME CleanTakesRejected \in BOOLEAN /\ ResolutionSkipsKept \in BOOLEAN
 ASSUME CatchupPass \in BOOLEAN /\ CatchupDropsOwn \in BOOLEAN
 
 Values == 0..(MaxUserEdits + MaxRemoteEdits)
@@ -127,24 +149,29 @@ VARIABLES
   prior,       \* canonical tree the last push found (an earlier catch-up target)
   priorPending, \* that tree holds a remote change not yet applied
   carried,     \* P's accepted paths a catch-up pass left unwritten
-  carriedDeferred \* ghost: an apply deferred a carried path the user deleted
+  carriedDeferred, \* ghost: an apply deferred a carried path the user deleted
+  ownConflict, \* ghost: a push conflicted where main held no other writer's bytes
+  remoteValues \* ghost: versions another writer put on main
 
 vars == <<server, epoch, preserved, disk, head, abase, stale, pushed, applied,
           hinted, missed, dirty, latest, userEdits, remoteEdits, cycles, age,
           lastApply, rescued, lmain, headOwn, held, taken, deleted, undone,
-          rejected, rebasedRejected, prior, priorPending, carried, carriedDeferred>>
+          rejected, rebasedRejected, prior, priorPending, carried, carriedDeferred,
+          ownConflict, remoteValues>>
 
-Catchup == <<prior, priorPending, carried, carriedDeferred>>
+Catchup == <<prior, priorPending, carried, carriedDeferred, ownConflict, remoteValues>>
 
 Fresh == 1 + userEdits + remoteEdits
 \* Pre-apply authoring base M0: the own head, or local_main after a rebuild.
 M0 == IF headOwn THEN head ELSE lmain
-Footprint == {p \in Paths : server[p] # M0[p]}
+\* A path the server kept over a conflicted P is covered even when a rebuild
+\* already moved local_main past the server's bytes (revision 104).
+Footprint == {p \in Paths : server[p] # M0[p]} \cup (IF ResolutionSkipsKept THEN {} ELSE rejected)
 CanApply == pushed /\ applied # epoch
 \* The path's bytes derive from P's accepted bytes (OBTS-SYNC-ACK-001).
 OwnDerived(p) ==
   /\ (p \in taken \/ (CleanTakesRejected /\ p \in rejected))
-  /\ (headOwn \/ p \in held \/ (p \in carried /\ ~CatchupDropsOwn) \/ CleanIgnoresRebuildWrite)
+  /\ (headOwn \/ p \in held \/ (p \in carried /\ ~CatchupDropsOwn))
   /\ ~CleanAgainstLocalMain
 GateClean(p) ==
   IF PreflightTrustsHints THEN p \notin hinted
@@ -183,6 +210,8 @@ Init ==
   /\ priorPending = FALSE
   /\ carried = {}
   /\ carriedDeferred = FALSE
+  /\ ownConflict = FALSE
+  /\ remoteValues = {}
 
 UserEdit(p, delivered) ==
   /\ userEdits < MaxUserEdits
@@ -225,19 +254,24 @@ UserRevert ==
                  held, taken, undone, rejected,
                  rebasedRejected, Catchup>>
 
-\* Rebuild from server main while the captured commit P is queued. Paths still
-\* holding P's bytes take canonical bytes (P stays queued and reaches them
-\* through its push and the next apply); every other path keeps its bytes, and
-\* those in P's footprint are held as P-derived work. local_main and the local
-\* head move to canonical main. An overwritten path's deletion context is gone.
+\* Rebuild from server main while the captured commit P is queued. A path
+\* outside P's footprint that the user left alone takes canonical bytes; every
+\* path of P's footprint keeps its bytes, P's own included, and is held as
+\* P-derived work (revision 104). local_main and the local head move to
+\* canonical main. An overwritten path's deletion context is gone. Mutant
+\* RebuildOverwritesQueued also writes the paths still holding P's bytes.
 RebuildWhileQueued ==
   /\ QueuedRebuild
   /\ ~pushed
   /\ headOwn
+  \* The plugin refuses a rebuild while a conflict awaits review (revision 104).
+  /\ rejected = {}
   /\ LET Clean == {p \in Paths : disk[p] = head[p]}
-     IN /\ disk' = [p \in Paths |-> IF p \in Clean THEN server[p] ELSE disk[p]]
-        /\ held' = {p \in Paths \ Clean : head[p] # abase[p]}
-        /\ deleted' = [p \in Paths |-> IF p \in Clean THEN 0 ELSE deleted[p]]
+         OwnPaths == {p \in Paths : head[p] # abase[p]}
+         Written == IF RebuildOverwritesQueued THEN Clean ELSE Clean \ OwnPaths
+     IN /\ disk' = [p \in Paths |-> IF p \in Written THEN server[p] ELSE disk[p]]
+        /\ held' = OwnPaths \ Written
+        /\ deleted' = [p \in Paths |-> IF p \in Written THEN 0 ELSE deleted[p]]
   /\ lmain' = server
   /\ headOwn' = FALSE
   /\ UNCHANGED <<server, epoch, preserved, head, abase, stale, pushed, applied,
@@ -294,10 +328,11 @@ RemoteEdit ==
   /\ \E p \in Paths : server' = [server EXCEPT ![p] = Fresh]
   /\ epoch' = epoch + 1
   /\ remoteEdits' = remoteEdits + 1
+  /\ remoteValues' = remoteValues \cup {Fresh}
   /\ UNCHANGED <<preserved, disk, head, abase, stale, pushed, applied, hinted,
                  missed, dirty, latest, userEdits, cycles, age, lastApply, rescued,
                  lmain, headOwn, held, taken, deleted, undone, rejected,
-                 rebasedRejected, Catchup>>
+                 rebasedRejected, prior, priorPending, carried, carriedDeferred, ownConflict>>
 
 \* Upload and server integration of every captured change. With reverts or
 \* rebuilds, values repeat, so an accepted path's base must become the
@@ -317,6 +352,8 @@ Push ==
         /\ abase' = IF tracked THEN [p \in Paths |-> IF p \in accepted THEN head[p] ELSE abase[p]]
                     ELSE abase
         /\ stale' = IF tracked THEN stale \ accepted ELSE stale
+        \* No other writer put main's bytes there: only the device's stale base conflicts.
+        /\ ownConflict' = (ownConflict \/ \E p \in kept : server[p] \notin remoteValues)
   /\ epoch' = epoch + 1
   /\ pushed' = TRUE
   \* A remote change the client has not applied makes the found tree an
@@ -326,7 +363,8 @@ Push ==
   /\ priorPending' = (CatchupPass /\ applied # epoch /\ taken = {})
   /\ UNCHANGED <<disk, head, applied, hinted, missed, dirty, latest,
                  userEdits, remoteEdits, cycles, age, lastApply, rescued, lmain,
-                 headOwn, held, deleted, undone, rebasedRejected, carried, carriedDeferred>>
+                 headOwn, held, deleted, undone, rebasedRejected, carried, carriedDeferred,
+                 remoteValues>>
 
 \* Empty footprint and no sticky obligation: move refs and acknowledge only.
 ApplyRefOnly ==
@@ -346,7 +384,7 @@ ApplyRefOnly ==
   /\ carried' = {}
   /\ UNCHANGED <<server, epoch, preserved, disk, stale, pushed, hinted, missed,
                  dirty, latest, userEdits, remoteEdits, cycles, age, rescued,
-                 deleted, undone, rebasedRejected, prior, carriedDeferred>>
+                 deleted, undone, rebasedRejected, prior, carriedDeferred, ownConflict, remoteValues>>
 
 \* Footprint-scoped apply with in-gate re-read of every footprint path. A
 \* deferred P-derived path is ordinary work on P's accepted bytes, which the
@@ -358,15 +396,17 @@ ApplyFootprint ==
          D == F \ W
          Own == {p \in D : OwnDerived(p)}
          Sticky == {p \in stale : p \in dirty}
+         \* A held path derives from P's capture, not from local_main: where the
+         \* server kept its bytes over P, it keeps P's recorded fallback base.
+         Base(p) == IF p \in Sticky THEN abase[p]
+                    ELSE IF p \in D \ Own THEN (IF p \in held THEN abase[p] ELSE M0[p])
+                    ELSE server[p]
      IN /\ disk' = [p \in Paths |-> IF p \in W THEN server[p] ELSE disk[p]]
-        /\ abase' = [p \in Paths |->
-                       IF p \in Sticky THEN abase[p]
-                       ELSE IF p \in D \ Own THEN M0[p]
-                       ELSE server[p]]
+        /\ abase' = [p \in Paths |-> Base(p)]
         /\ stale' = Sticky \cup (D \ Own)
         /\ lastApply' = [kind |-> "footprint", deferred |-> D, untouched |-> dirty \ F]
         /\ undone' = (undone \/ \E p \in W : deleted[p] # 0 /\ server[p] = deleted[p])
-        /\ rebasedRejected' = (rebasedRejected \/ Own \cap rejected # {})
+        /\ rebasedRejected' = (rebasedRejected \/ \E p \in D \cap rejected : Base(p) = server[p])
         /\ carriedDeferred' = (carriedDeferred \/ \E p \in D : p \in carried /\ deleted[p] # 0)
   /\ head' = server
   /\ applied' = epoch
@@ -378,7 +418,7 @@ ApplyFootprint ==
   /\ priorPending' = FALSE
   /\ carried' = {}
   /\ UNCHANGED <<server, epoch, preserved, pushed, hinted, missed, dirty, latest,
-                 userEdits, remoteEdits, cycles, age, rescued, deleted, prior>>
+                 userEdits, remoteEdits, cycles, age, rescued, deleted, prior, ownConflict, remoteValues>>
 
 \* OBTS-SYNC-ACK-001 catch-up pass: apply the earlier canonical tree the push
 \* found, before the target that carries P. It writes only its footprint over
@@ -391,6 +431,9 @@ ApplyCatchupPass ==
   /\ priorPending
   /\ headOwn
   /\ rejected = {}
+  \* Revision 104: a sticky-stale path left by the previous apply is deferred
+  \* work, outside the pass modeled here (catch-up recovery of OBTS-FM-001).
+  /\ stale = {}
   /\ LET F == {p \in Paths : prior[p] # lmain[p]}
      IN /\ \A p \in F : disk[p] \in {head[p], lmain[p]}
         /\ disk' = [p \in Paths |-> IF p \in F THEN prior[p] ELSE disk[p]]
@@ -402,7 +445,7 @@ ApplyCatchupPass ==
   /\ UNCHANGED <<server, epoch, preserved, head, abase, stale, pushed, applied,
                  hinted, missed, dirty, latest, userEdits, remoteEdits, cycles,
                  age, lastApply, rescued, held, taken, deleted, rejected,
-                 rebasedRejected, prior, carriedDeferred>>
+                 rebasedRejected, prior, carriedDeferred, ownConflict, remoteValues>>
 
 Next ==
   \/ UserEditHinted
@@ -459,6 +502,8 @@ TypeOK ==
   /\ priorPending \in BOOLEAN
   /\ carried \subseteq Paths
   /\ carriedDeferred \in BOOLEAN
+  /\ ownConflict \in BOOLEAN
+  /\ remoteValues \subseteq Values
 
 \* OBTS-SAF-002: the latest local version stays visible, captured, or preserved by the server.
 NoLocalEditLost ==
@@ -469,9 +514,13 @@ NoLocalEditLost ==
 \* (which a later capture would upload as a revert of canonical content).
 \* Between a catch-up pass and the next apply, a carried path's reference is
 \* P's bytes, which it still holds.
-VisibleRef(p) == IF ~headOwn /\ p \in carried THEN head[p] ELSE M0[p]
+\* After a rebuild, a held path's reference is P's bytes too (revision 104).
+VisibleRef(p) == IF ~headOwn /\ (p \in carried \/ p \in held) THEN head[p] ELSE M0[p]
+\* Since revision 104 a held path the user reverted to P's recorded base keeps
+\* that base when the server kept its bytes over P; a file equal to its own
+\* sticky base is no edit, since its proposal merges to the server's bytes.
 NoPhantomEdit ==
-  \A p \in Paths \ dirty : disk[p] = VisibleRef(p)
+  \A p \in Paths \ dirty : disk[p] = VisibleRef(p) \/ (p \in stale /\ disk[p] = abase[p])
 
 \* OBTS-SYNC-ACK-001: an apply never writes back own text the user deleted
 \* after it was captured; the deletion reaches main through the next capture.
@@ -483,9 +532,21 @@ DeletionNotUndone == ~undone
 \* and moving its base there would let the next upload replace the kept bytes.
 NoRebaseOverKeptServer == ~rebasedRejected
 
-\* A deferred path keeps a base no newer than M0 until its edit settles.
+\* Recovery And Rebuild: until the next apply, a rebuild leaves P's text in
+\* every path of P's footprint the user did not change after the capture.
+QueuedTextVisible ==
+  ~headOwn => \A p \in Paths \ dirty : head[p] # abase[p] => disk[p] = head[p]
+
+\* Writing alone never conflicts: a push is kept off main only where main's
+\* bytes came from another writer, never where they are the device's own.
+OneWriterNoConflict == ~ownConflict
+
+\* A deferred path keeps a base no newer than M0 until its edit settles. Since
+\* revision 104 a held path the user reverted to P's recorded base before the
+\* apply is deferred at that base and its capture repeats it, so a base equal
+\* to the captured head is a violation only when it is the applied target's.
 StaleBaseRetained ==
-  \A p \in stale : abase[p] # head[p] \/ p \notin dirty
+  \A p \in stale : abase[p] # head[p] \/ p \notin dirty \/ abase[p] # server[p]
 
 \* The schedule bounds how long a lost watcher event can delay capture.
 MissedEditBoundedDelay == age <= InventoryPeriod
@@ -509,6 +570,9 @@ NoUntouchedEditAcrossApply == ~(lastApply.kind = "footprint" /\ lastApply.untouc
 NoMissedEditRescued == ~rescued
 \* The apply after a catch-up pass defers a carried path the user deleted.
 NoCarriedDeletionDeferred == ~carriedDeferred
+\* A rebuild kept P's text on a path of P's footprint (revision 104).
+NoQueuedTextKept ==
+  ~(~headOwn /\ ~pushed /\ \E p \in held : p \notin dirty /\ disk[p] = head[p] /\ head[p] # lmain[p])
 NoOwnDeletionDeferred ==
   ~(lastApply.kind = "footprint" /\ \E p \in lastApply.deferred : deleted[p] # 0 /\ p \notin stale)
 

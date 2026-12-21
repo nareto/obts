@@ -3721,11 +3721,11 @@
       "config": "configs/delta-safety.cfg",
       "kind": "positive-safety",
       "baseline": {
-        "generated": 35692,
-        "distinct": 12015,
-        "depth": 12,
-        "minGenerated": 17846,
-        "minDistinct": 6007,
+        "generated": 36312,
+        "distinct": 12297,
+        "depth": 13,
+        "minGenerated": 18156,
+        "minDistinct": 6148,
         "minDepth": 6
       }
     },
@@ -3739,12 +3739,12 @@
       "config": "configs/delta-safety-wide.cfg",
       "kind": "positive-safety",
       "baseline": {
-        "generated": 3426554,
-        "distinct": 1042881,
-        "depth": 17,
-        "minGenerated": 1713277,
-        "minDistinct": 521440,
-        "minDepth": 8
+        "generated": 3706672,
+        "distinct": 1143351,
+        "depth": 18,
+        "minGenerated": 1853336,
+        "minDistinct": 571675,
+        "minDepth": 9
       }
     },
     {
@@ -3757,11 +3757,11 @@
       "config": "configs/delta-liveness.cfg",
       "kind": "positive-liveness",
       "baseline": {
-        "generated": 35692,
-        "distinct": 12015,
-        "depth": 12,
-        "minGenerated": 17846,
-        "minDistinct": 6007,
+        "generated": 36312,
+        "distinct": 12297,
+        "depth": 13,
+        "minGenerated": 18156,
+        "minDistinct": 6148,
         "minDepth": 6
       }
     },
@@ -3922,11 +3922,11 @@
       "config": "configs/delta-clean-base-safety.cfg",
       "kind": "positive-safety",
       "baseline": {
-        "generated": 1897802,
-        "distinct": 694935,
-        "depth": 19,
-        "minGenerated": 948901,
-        "minDistinct": 347467,
+        "generated": 1527542,
+        "distinct": 544701,
+        "depth": 18,
+        "minGenerated": 763771,
+        "minDistinct": 272350,
         "minDepth": 9
       }
     },
@@ -3943,11 +3943,11 @@
       "requiredWitness": "ApplyFootprint",
       "minimumTraceDepth": 7,
       "baseline": {
-        "generated": 6521,
-        "distinct": 3666,
+        "generated": 6509,
+        "distinct": 3586,
         "depth": 7,
-        "minGenerated": 3260,
-        "minDistinct": 1833,
+        "minGenerated": 3254,
+        "minDistinct": 1793,
         "minDepth": 3
       }
     },
@@ -3964,32 +3964,95 @@
       "requiredWitness": "ApplyFootprint",
       "minimumTraceDepth": 7,
       "baseline": {
-        "generated": 6521,
-        "distinct": 3664,
+        "generated": 6509,
+        "distinct": 3584,
         "depth": 7,
-        "minGenerated": 3260,
-        "minDistinct": 1832,
+        "minGenerated": 3254,
+        "minDistinct": 1792,
         "minDepth": 3
       }
     },
     {
-      "id": "fm002-delta-negative-clean-ignores-rebuild",
+      "id": "fm002-delta-reach-rebuild-kept",
       "model": "OBTSDeltaApply",
       "timeoutMs": 60000,
       "heapMb": 1024,
       "maximumDistinctStates": 100000,
       "maximumDepth": 100,
-      "config": "configs/delta-negative-clean-ignores-rebuild.cfg",
+      "config": "configs/delta-reach-rebuild-kept.cfg",
+      "kind": "reachability",
+      "expectedInvariant": "NoQueuedTextKept",
+      "requiredWitness": "RebuildWhileQueued",
+      "minimumTraceDepth": 4,
+      "baseline": {
+        "generated": 100,
+        "distinct": 81,
+        "depth": 4,
+        "minGenerated": 50,
+        "minDistinct": 40,
+        "minDepth": 2
+      }
+    },
+    {
+      "id": "fm002-delta-negative-rebuild-overwrite-hidden",
+      "model": "OBTSDeltaApply",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 100,
+      "config": "configs/delta-negative-rebuild-overwrite-hidden.cfg",
+      "kind": "negative-control",
+      "expectedInvariant": "QueuedTextVisible",
+      "requiredWitness": "RebuildWhileQueued",
+      "minimumTraceDepth": 4,
+      "baseline": {
+        "generated": 100,
+        "distinct": 81,
+        "depth": 4,
+        "minGenerated": 50,
+        "minDistinct": 40,
+        "minDepth": 2
+      }
+    },
+    {
+      "id": "fm002-delta-negative-rebuild-overwrite-conflict",
+      "model": "OBTSDeltaApply",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 100,
+      "config": "configs/delta-negative-rebuild-overwrite-conflict.cfg",
+      "kind": "negative-control",
+      "expectedInvariant": "OneWriterNoConflict",
+      "requiredWitness": "Push",
+      "minimumTraceDepth": 9,
+      "baseline": {
+        "generated": 28649,
+        "distinct": 13824,
+        "depth": 9,
+        "minGenerated": 14324,
+        "minDistinct": 6912,
+        "minDepth": 4
+      }
+    },
+    {
+      "id": "fm002-delta-negative-resolution-skips-kept",
+      "model": "OBTSDeltaApply",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 100,
+      "config": "configs/delta-negative-resolution-skips-kept.cfg",
       "kind": "negative-control",
       "expectedInvariant": "NoPhantomEdit",
-      "requiredWitness": "ApplyFootprint",
-      "minimumTraceDepth": 6,
+      "requiredWitness": "ApplyRefOnly",
+      "minimumTraceDepth": 7,
       "baseline": {
-        "generated": 2209,
-        "distinct": 1377,
-        "depth": 6,
-        "minGenerated": 1104,
-        "minDistinct": 688,
+        "generated": 6884,
+        "distinct": 3785,
+        "depth": 7,
+        "minGenerated": 3442,
+        "minDistinct": 1892,
         "minDepth": 3
       }
     },
@@ -4006,11 +4069,11 @@
       "requiredWitness": "ApplyFootprint",
       "minimumTraceDepth": 7,
       "baseline": {
-        "generated": 6358,
-        "distinct": 3577,
+        "generated": 6346,
+        "distinct": 3497,
         "depth": 7,
-        "minGenerated": 3179,
-        "minDistinct": 1788,
+        "minGenerated": 3173,
+        "minDistinct": 1748,
         "minDepth": 3
       }
     },
@@ -4024,11 +4087,11 @@
       "config": "configs/delta-catchup-safety.cfg",
       "kind": "positive-safety",
       "baseline": {
-        "generated": 1974776,
-        "distinct": 728433,
-        "depth": 19,
-        "minGenerated": 987388,
-        "minDistinct": 364216,
+        "generated": 1550378,
+        "distinct": 555633,
+        "depth": 18,
+        "minGenerated": 775189,
+        "minDistinct": 277816,
         "minDepth": 9
       }
     },
@@ -4045,11 +4108,11 @@
       "requiredWitness": "ApplyFootprint",
       "minimumTraceDepth": 8,
       "baseline": {
-        "generated": 15891,
-        "distinct": 8407,
+        "generated": 15683,
+        "distinct": 8049,
         "depth": 8,
-        "minGenerated": 7945,
-        "minDistinct": 4203,
+        "minGenerated": 7841,
+        "minDistinct": 4024,
         "minDepth": 4
       }
     },
@@ -4066,11 +4129,11 @@
       "requiredWitness": "ApplyFootprint",
       "minimumTraceDepth": 8,
       "baseline": {
-        "generated": 15891,
-        "distinct": 8409,
+        "generated": 15683,
+        "distinct": 8051,
         "depth": 8,
-        "minGenerated": 7945,
-        "minDistinct": 4204,
+        "minGenerated": 7841,
+        "minDistinct": 4025,
         "minDepth": 4
       }
     }

@@ -4665,13 +4665,14 @@ class ObtsObsidianClient {
       await writeJson(this.fsp, this.staleProvenancePath, provenance);
       await this.restartStaleProvenance();
     }
-    let preservedBase = repairedBase || queue.pending_proposal_base || state.local_main;
+    // Recovery And Rebuild: with nothing queued, the visible files derive from
+    // the device's own accepted head, which local_main lags until its apply.
+    const ownHead = await this.ownAcceptedHead(state, provenance);
+    let preservedBase = repairedBase || queue.pending_proposal_base || ownHead;
     for (const candidate of Object.values(provenance.obligations).map((o) => o.base))
       if (!preservedBase || await this.isAncestor(candidate, preservedBase)) preservedBase = candidate;
     // P owns its immutable bytes; only disk differences from P are later work.
-    // With no P, compare against the recorded canonical tree instead. Restoring
-    // P itself here would violate queued fast-forward materialization ordering.
-    const preRebuildTree = await this.listTreeBlobOids(queue.pending_commit || state.local_main);
+    const preRebuildTree = await this.listTreeBlobOids(queue.pending_commit || ownHead);
     const signatures = new Map();
     for (const p of new Set([...preRebuildTree.keys(), ...localSnapshot.keys()])) {
       const signature = localSnapshot.has(p) ? (await git.hashBlob({ object: localSnapshot.get(p) })).oid : "absent";
@@ -4685,7 +4686,13 @@ class ObtsObsidianClient {
     for (const intent of (await this.readDirectoryState()).pending_intents) if (!signatures.has(intent.path)) {
       signatures.set(intent.path, (await git.hashBlob({ object: Buffer.from(stableJson(directoryIntentGenerationKey(intent))) })).oid);
     }
-    await this.holdRebuildDifferences(queue, state.local_main, signatures, repairApplyId, repairEvidence);
+    // Recovery And Rebuild: a path P changed whose visible bytes or absence
+    // are still P's holds the user's queued text. The apply leaves it unwritten
+    // and it is held as P-derived work, so a later edit there derives from P.
+    const queuedOwnPaths = queue.pending_commit
+      ? (await this.commitFootprint(queue.pending_commit)).filter((p) => !preservedDiskPaths.has(p)) : [];
+    await this.holdRebuildDifferences(queue, state.local_main,
+      new Map([...signatures, ...queuedOwnPaths.map((p) => [p, "queued"])]), repairApplyId, repairEvidence);
     if (preservedBase && signatures.size) await this.mutateStaleProvenance(async (saved) => {
       for (const [p, signature] of signatures) {
         let obligation = saved.obligations[p];
@@ -4714,7 +4721,8 @@ class ObtsObsidianClient {
       pulled.manifest.event_seq,
       false,
       null,
-      pulled.manifest.target_file_sizes || {}, null, false, null, true
+      pulled.manifest.target_file_sizes || {}, null, false, null, true,
+      null, [], false, { keepPaths: pendingClassification === "fast_forward" ? queuedOwnPaths : [] }
     );
     if (state.local_main !== pulled.manifest.target_main) {
       await this.acknowledgeAppliedMain(pulled.manifest.target_main);
@@ -7771,6 +7779,14 @@ class ObtsObsidianClient {
       for (const [filePath, oid] of targetEntries) {
         if (priorEntries.get(filePath) !== oid) affected.add(filePath);
       }
+      // A rebuild leaves the queued commit's own visible bytes untouched.
+      for (const keptPath of options.keepPaths || []) affected.delete(keptPath);
+      // OBTS-SYNC-ACK-001: a resolution that kept the server's bytes over the
+      // device's conflicted proposal X is written where the file still holds
+      // X's bytes, also when a rebuild already moved local_main past them.
+      const keptServer = requireCleanVisibleState && !rebuild
+        ? await this.conflictedProposalKeptServerPaths(targetMain, targetEntries) : { paths: new Set(), entries: new Map() };
+      for (const keptServerPath of keptServer.paths) if (!protectsPath(keptServerPath)) affected.add(keptServerPath);
       if (preserveConsentLocalPaths) {
         journal.deferred_local_paths = this.expandDeferredApplyPaths(journal, new Set(), [...affected]);
       }
@@ -7855,7 +7871,8 @@ class ObtsObsidianClient {
                 ? this.fingerprintMatchesTreePath(result.fingerprint, result.filePath, ownAccepted.entries)
                 : expectedVisibleTrees.some((entries) =>
                   this.fingerprintMatchesTreePath(result.fingerprint, result.filePath, entries)
-                )))
+                ) || keptServer.paths.has(result.filePath) &&
+                  this.fingerprintMatchesTreePath(result.fingerprint, result.filePath, keptServer.entries)))
             .map((result) => result.filePath);
           journal.deferred_local_paths = this.expandDeferredApplyPaths(
             journal,
@@ -8962,6 +8979,29 @@ class ObtsObsidianClient {
         // An independent older obligation wins; only a previous hold may keep P.
       }
     });
+  }
+
+  // OBTS-SYNC-ACK-001: a conflicted proposal X is not P. When the target
+  // resolves X (X is its ancestor) but kept the server's bytes on a path X
+  // changed, a file still equal to X's entry there takes the target's bytes;
+  // X's text stays in the conflict record. Any other file there is local work.
+  async conflictedProposalKeptServerPaths(targetMain, targetEntries) {
+    const none = { paths: new Set(), entries: new Map() };
+    const queue = await this.readQueue();
+    const x = queue.status === "conflicted" ? queue.pending_commit : null;
+    if (!x || !await this.commitExists(x) || !await this.isAncestor(x, targetMain)) return none;
+    const entries = await this.listTreeBlobOids(x);
+    const paths = new Set((await this.commitFootprint(x)).filter((q) => entries.get(q) !== targetEntries.get(q)));
+    return { paths, entries };
+  }
+
+  // Paths a single-parent commit changed relative to its parent.
+  async commitFootprint(commit) {
+    const parsed = (await git.readCommit({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, oid: commit })).commit;
+    if (parsed.parent.length !== 1) return [];
+    const tree = await this.listTreeBlobOids(commit);
+    const parent = await this.listTreeBlobOids(parsed.parent[0]);
+    return [...new Set([...tree.keys(), ...parent.keys()])].filter((p) => tree.get(p) !== parent.get(p)).sort();
   }
 
   staleHorizonBase(horizon, filePath) {

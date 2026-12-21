@@ -2608,6 +2608,193 @@ describe('queued proposal-derived rebuild work', () => {
   });
 });
 
+// Recovery And Rebuild: the rebuild writes no path whose visible bytes or
+// absence equal the queued commit P's, so the user's own text stays in the note
+// and an edit made right after the rebuild derives from it.
+describe('rebuild keeps the bytes of a queued upload', () => {
+  async function queuedOwnUpload() {
+    const f = await fixture();
+    await expire(f.core);
+    await f.core.adapter.write('note.md', LOCAL);
+    const p = await f.core.createLocalCommit('ordinary typed proposal');
+    await f.core.writeQueue({ pending_commit: p, expected_device_ref: f.m0, status: 'queued_local', attempts: 0 });
+    return { ...f, p };
+  }
+  async function syncUntilSynced(f: Awaited<ReturnType<typeof fixture>>) {
+    let status = '';
+    for (let i = 0; i < 4 && status !== 'Synced'; i++) status = (await f.plugin.syncOnce()).status;
+    expect(status).toBe('Synced');
+  }
+
+  it.each([false, true])('keeps the queued text visible and merges a same-line edit made after the rebuild without conflict; other note changed=%s', async (otherNote) => {
+    const f = await queuedOwnUpload();
+    // Another device changing a different note leaves one writer on note.md.
+    if (otherNote) await f.remote(BASE, { 'untouched.md': 'other note changed elsewhere\n' });
+    expect(await f.core.rebuildFromServerMain()).toMatchObject({ status: 'Ahead', preservedPendingCommit: f.p });
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(LOCAL);
+    // Rule 2 control: a note the user did not touch takes the server's bytes.
+    expect(await readFile(join(f.dir, 'untouched.md'), 'utf8')).toBe(otherNote ? 'other note changed elsewhere\n' : 'unchanged\n');
+    const saved = await f.core.readStaleProvenance();
+    expect(saved.obligations['note.md'].base).toBe(f.p);
+    expect(saved.horizons.some((h: any) => h.touched.includes('note.md'))).toBe(false);
+    const continued = LOCAL.replace('local', 'continued local');
+    await f.core.adapter.write('note.md', continued);
+    await syncUntilSynced(f);
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+    expect(await f.canonical()).toBe(continued);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(continued);
+    expect(await f.canonical('untouched.md')).toBe(otherNote ? 'other note changed elsewhere\n' : 'unchanged\n');
+  });
+
+  it('uploads the kept queued text to main and settles its hold', async () => {
+    const f = await queuedOwnUpload();
+    await f.remote(BASE, { 'untouched.md': 'other note changed elsewhere\n' });
+    await f.core.rebuildFromServerMain();
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(LOCAL);
+    await syncUntilSynced(f);
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+    expect(await f.canonical()).toBe(LOCAL);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(LOCAL);
+    // The hold retires through the ordinary handover once the bytes match main.
+    expect((await f.plugin.syncOnce()).status).toBe('Synced');
+    await markHorizonsExpired(f.core);
+    expect((await f.plugin.syncOnce()).status).toBe('Synced');
+    expect(await f.core.readStaleProvenance()).toMatchObject({ obligations: {}, horizons: [], held_proposals: [] });
+    expect(await f.canonical()).toBe(LOCAL);
+  });
+
+  it('keeps a queued deletion absent through the rebuild and deletes it on main', async () => {
+    const f = await fixture();
+    await expire(f.core);
+    await f.core.adapter.remove('untouched.md');
+    const p = await f.core.createLocalCommit('ordinary deletion');
+    await f.core.writeQueue({ pending_commit: p, expected_device_ref: f.m0, status: 'queued_local', attempts: 0 });
+    await f.core.rebuildFromServerMain();
+    await expect(readFile(join(f.dir, 'untouched.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await syncUntilSynced(f);
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+    await expect(readFile(join(f.dir, 'untouched.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(f.canonical('untouched.md')).rejects.toBeTruthy();
+  });
+
+  // Rule 2 control: another device's change to the same note is still merged
+  // or kept in a protected conflict, never silently dropped.
+  it.each(['other line', 'same line'] as const)('keeps another device\'s change to the same note on the %s', async (kind) => {
+    const f = await queuedOwnUpload();
+    const remote = kind === 'other line' ? REMOTE : BASE.replace('last', 'remote last');
+    await f.remote(remote);
+    await f.core.rebuildFromServerMain();
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(LOCAL);
+    for (let i = 0; i < 4; i++) {
+      if ((await f.plugin.syncOnce()).status === 'Synced') break;
+      if ((await f.plugin.readState()).last_error_code === 'conflict_review_required') break;
+    }
+    if (kind === 'other line') {
+      expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+      expect(await f.canonical()).toBe(MERGED);
+      expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(MERGED);
+    } else {
+      expect((await f.plugin.readState()).last_error_code).toBe('conflict_review_required');
+      expect(await f.canonical()).toBe(remote);
+      expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(LOCAL);
+    }
+  });
+
+  // A keep_server resolution of the conflicted upload keeps the server's bytes
+  // on its paths (OBTS-SYNC-ACK-001): a file the rebuild kept and the user did
+  // not touch again takes them, as it would without the rebuild.
+  describe('when another device changed the same line', () => {
+    const remoteLine = BASE.replace('last', 'remote last');
+    async function conflictedAfterRebuild(editAfterRebuild: string | null) {
+      const f = await queuedOwnUpload();
+      await f.remote(remoteLine);
+      await f.core.rebuildFromServerMain();
+      expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(LOCAL);
+      if (editAfterRebuild !== null) await f.core.adapter.write('note.md', editAfterRebuild);
+      for (let i = 0; i < 4; i++) {
+        if ((await f.plugin.syncOnce()).status === 'Synced') break;
+        if ((await f.plugin.readState()).last_error_code === 'conflict_review_required') break;
+      }
+      expect((await f.plugin.readState()).last_error_code).toBe('conflict_review_required');
+      expect(await f.canonical()).toBe(remoteLine);
+      return f;
+    }
+    async function resolve(f: Awaited<ReturnType<typeof conflictedAfterRebuild>>, kind: 'keep_server' | 'use_device') {
+      const open = (await f.server.store.snapshot()).conflicts.filter((row) => row.status === 'open');
+      expect(open).toHaveLength(1);
+      const conflictId = open[0]!.conflict_id;
+      const review = await f.server.app.inject({ method: 'GET', headers: f.headers,
+        url: `/api/v1/vaults/${f.vaultId}/conflicts/${conflictId}` });
+      expect((await f.server.app.inject({ method: 'POST', headers: f.headers,
+        url: `/api/v1/vaults/${f.vaultId}/conflicts/${conflictId}/resolve`,
+        payload: { expected_main: review.json().conflict.expected_main, resolution_kind: kind } })).statusCode).toBe(200);
+      await f.plugin.pollRemoteEventsAndApply();
+    }
+    async function settle(f: Awaited<ReturnType<typeof conflictedAfterRebuild>>) {
+      let status = '';
+      for (let i = 0; i < 4 && status !== 'Synced'; i++) {
+        status = await f.plugin.syncOnce().then((result: any) => result.status, (error: any) => `error ${error.code}`);
+        if ((await f.plugin.readState()).last_error_code === 'conflict_review_required') break;
+      }
+      return status;
+    }
+
+    it('keep_server: the kept note takes the server line and no second conflict is raised', async () => {
+      const f = await conflictedAfterRebuild(null);
+      await resolve(f, 'keep_server');
+      expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(remoteLine);
+      expect(await settle(f)).toBe('Synced');
+      expect(await f.canonical()).toBe(remoteLine);
+      expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(remoteLine);
+      expect((await f.server.store.snapshot()).conflicts.map((row) => row.status)).toEqual(['resolved']);
+      expect((await f.plugin.readState()).last_error_code).toBeNull();
+    });
+
+    it('keep_server: a note edited again after the rebuild stays local work and keeps the other device\'s line', async () => {
+      const edited = LOCAL.replace('first', 'edited first');
+      const f = await conflictedAfterRebuild(edited);
+      await resolve(f, 'keep_server');
+      expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(edited);
+      // The edit derives from the conflicted upload, not from the server's
+      // line, so it is proposed again as one protected conflict.
+      expect(await settle(f)).toBe('error conflict_review_required');
+      expect((await f.server.store.snapshot()).conflicts.map((row) => row.status)).toEqual(['resolved', 'open']);
+      expect(await f.canonical()).toBe(remoteLine);
+      expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(edited);
+    });
+
+    it('use_device: the kept note keeps the upload\'s bytes, main takes them and no second conflict is raised', async () => {
+      const f = await conflictedAfterRebuild(null);
+      await resolve(f, 'use_device');
+      expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(LOCAL);
+      expect(await settle(f)).toBe('Synced');
+      expect(await f.canonical()).toBe(LOCAL);
+      expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(LOCAL);
+      expect((await f.server.store.snapshot()).conflicts.map((row) => row.status)).toEqual(['resolved']);
+    });
+  });
+
+
+  // With nothing queued, the device's own accepted head, not the lagging
+  // local_main, is what its visible bytes derive from.
+  it('rebuilds between the acceptance of an own upload and its apply without claiming the pre-upload main', async () => {
+    const f = await queuedOwnUpload();
+    expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('merged');
+    expect(await f.plugin.readState()).toMatchObject({ local_head: f.p, local_main: f.m0 });
+    const typed = LOCAL.replace('local', 'typed local');
+    await f.core.adapter.write('note.md', typed);
+    await f.core.rebuildFromServerMain();
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(typed);
+    expect((await f.core.readStaleProvenance()).obligations['note.md'].base).toBe(f.p);
+    const continued = typed.replace('first', 'continued first');
+    await f.core.adapter.write('note.md', continued);
+    await syncUntilSynced(f);
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+    expect(await f.canonical()).toBe(continued);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(continued);
+  });
+});
+
 describe('apply clean check against the tracked base', () => {
   // OBTS-SYNC-ACK-001: on a path that still derives from the device's own
   // accepted commit P, the file is unedited only if it equals P's entry.
@@ -2670,15 +2857,17 @@ describe('apply clean check against the tracked base', () => {
     expect((await f.server.store.snapshot()).conflicts).toEqual([]);
   });
 
-  // Control: the rebuild replaced the queued upload's bytes with canonical
-  // bytes and the client restarted before the upload. The file derives from
-  // that rebuild, not from P, so P's accepted text must still be written.
-  it('writes a queued upload\'s accepted text that a rebuild replaced on disk, across a restart (control)', async () => {
+  // Control: the rebuild keeps the queued upload's bytes (Recovery And
+  // Rebuild) and holds the note as P-derived work, and the client restarts
+  // before the upload. The file still equals P's entry, so the apply writes
+  // P's accepted text and nothing is proposed again.
+  it('keeps a queued upload\'s text through a rebuild and a restart, and writes its accepted text (control)', async () => {
     const typed = BASE.replace('unchanged middle', 'unchanged middle typed');
     const f = await queuedOwnCommit(typed);
     await f.remote(BASE, { 'untouched.md': 'remote unrelated\n' });
     expect((await f.core.rebuildFromServerMain()).preservedPendingCommit).toBe(f.p);
-    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(BASE);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(typed);
+    expect(await readFile(join(f.dir, 'untouched.md'), 'utf8')).toBe('remote unrelated\n');
     const restarted = await f.restart();
     expect((await restarted.core.uploadQueuedCommit(await restarted.plugin.readQueue())).status).toBe('merged');
     await restarted.core.pullAndApply(true);
@@ -2687,6 +2876,7 @@ describe('apply clean check against the tracked base', () => {
     expect(await f.canonical()).toBe(typed);
     expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(typed);
     expect(await f.canonical('untouched.md')).toBe('remote unrelated\n');
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
   });
 
   // Control: the file still holds P's accepted bytes, so another device's
@@ -3217,11 +3407,15 @@ it.each([null, {}, { commit: 'bad' }])('fails closed on malformed held evidence 
   await writeFile(join(f.dir, '.obts', 'stale-provenance.json'), JSON.stringify(saved));
   await expect(f.core.readStaleProvenance()).rejects.toMatchObject({ code: 'stale_provenance_corrupt' });
 });
-it.each(['replacement-intent', 'replacement-ref'] as const)('recovers root-policy replacement after a canonical rebuild reset with no held work at %s', async (seam) => {
+// Recovery And Rebuild: the note still holds P's bytes, so the rebuild keeps
+// them and holds the note as P-derived work instead of resetting it.
+it.each(['replacement-intent', 'replacement-ref'] as const)('recovers root-policy replacement after a rebuild that kept the queued text at %s', async (seam) => {
   const f = await ordinaryHeldFixture();
   await f.core.adapter.write('note.md', LOCAL);
   await f.core.rebuildFromServerMain();
-  expect((await f.core.readStaleProvenance()).held_proposals).toEqual([]);
+  expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(LOCAL);
+  expect((await f.core.readStaleProvenance()).held_proposals.map((h: any) => [h.commit, Object.keys(h.fallbacks)]))
+    .toEqual([[f.p, ['note.md']]]);
   await f.core.adapter.write('.gitignore', 'excluded.md\n');
   const child = fork('tests/fixtures/stale-proposal-child.mjs', [f.dir, f.url, seam], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
   try {
@@ -3471,7 +3665,10 @@ describe('corrupt held-P provenance repair', () => {
     expect(await readFile(join(f.dir, 'untouched.md'), 'utf8')).toBe('unchanged\n');
   });
 
-  it('keeps M0 after root-policy succession then corruption and fails closed on replacement', async () => {
+  // Recovery And Rebuild: a queued change to the root `.gitignore` is kept
+  // like any other path. The kept root file still equals the successor's
+  // pinned policy, so no replacement is needed and the successor uploads.
+  it('keeps M0 after root-policy succession then corruption, keeps the queued root policy and uploads the successor', async () => {
     const f = await ordinaryHeldFixture();
     await f.core.queueStaleCohort(f.m0, f.m0);
     await f.core.mutateStaleProvenance(async (saved: any) => {
@@ -3488,42 +3685,33 @@ describe('corrupt held-P provenance repair', () => {
     const next = await f.restart();
     await next.core.rebuildFromServerMain();
     expect((await next.core.readStaleProvenance()).obligations['note.md'].base).toBe(f.m0);
-    const assertHiddenSuccessor = async () => {
-      // Bytes identical to queued P' stay hidden until acceptance, not lost.
-      await expect(readFile(join(f.dir, '.gitignore'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
-      expect((await next.core.readBlob(successor, '.gitignore')).toString()).toBe('excluded.md\n');
-      expect((await next.plugin.readQueue()).pending_commit).toBe(successor);
-      expect(await next.core.resolveRef(`refs/obts/stale-bases/${successor}`)).toBe(successor);
-    };
-    await assertHiddenSuccessor();
+    expect(await readFile(join(f.dir, '.gitignore'), 'utf8')).toBe('excluded.md\n');
+    expect((await next.plugin.readQueue()).pending_commit).toBe(successor);
+    expect(await f.canonical()).toBe(BASE);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(f.latest);
+    // The root file matches the successor's pinned policy: nothing to replace.
     const beforeRef = await next.core.resolveRef('refs/heads/local');
-    const beforeState = await next.plugin.readState();
     const beforeQueue = await next.plugin.readQueue();
     const beforeEvidence = await next.core.readStaleProvenance();
-    // Unknown replacement ownership must not be guessed from repaired bytes.
-    await expect(next.core.rebuildQueuedCommitForRootPolicy(beforeQueue.pending_commit, beforeState, beforeQueue))
-      .rejects.toMatchObject({ code: 'stale_intent_mismatch' });
+    expect(await next.core.queuedCommitRootPolicyIsStale(successor)).toBe(false);
+    expect(await next.core.rebuildQueuedCommitForRootPolicy(successor, await next.plugin.readState(), beforeQueue)).toBeNull();
     expect(await next.core.resolveRef('refs/heads/local')).toBe(beforeRef);
     expect(await next.plugin.readQueue()).toEqual(beforeQueue);
-    expect((await next.plugin.readState()).local_head).toBe(beforeState.local_head);
     expect(await next.core.readStaleProvenance()).toEqual(beforeEvidence);
-    expect(await f.canonical()).toBe(BASE);
+    // The next sync uploads the successor with its root policy; the continued
+    // same-line work then keeps the older M0 and surfaces a protected conflict.
+    for (let i = 0; i < 4; i++) {
+      const status = await next.plugin.syncOnce().then((result: any) => result.status, (error: any) => error.code);
+      if (status === 'Synced' || (await next.plugin.readState()).last_error_code === 'conflict_review_required') break;
+    }
+    expect(await f.canonical('.gitignore')).toBe('excluded.md\n');
+    expect(await f.canonical()).toBe(LOCAL);
+    expect((await next.plugin.readState()).server_device_ref).not.toBe(f.p);
+    expect(await next.core.isAncestor(successor, (await next.plugin.readState()).local_main)).toBe(true);
+    expect((await next.plugin.readQueue()).pending_proposal_base).toBe(f.m0);
+    expect((await next.plugin.readState()).last_error_code).toBe('conflict_review_required');
     expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(f.latest);
-    await assertHiddenSuccessor();
-    await expect(next.plugin.syncOnce()).rejects.toMatchObject({ code: 'stale_intent_mismatch' });
-    const { updated_at: _beforeUpdatedAt, ...beforeQueueFields } = beforeQueue;
-    const { updated_at: _afterUpdatedAt, ...afterQueueFields } = await next.plugin.readQueue();
-    // The existing upload-error handler refreshes only the queue timestamp.
-    expect(afterQueueFields).toEqual(beforeQueueFields);
-    expect(await next.core.resolveRef('refs/heads/local')).toBe(beforeRef);
-    const afterState = await next.plugin.readState();
-    expect(afterState.local_head).toBe(beforeState.local_head);
-    expect(afterState.last_error_code).toBe('stale_intent_mismatch');
-    expect(afterState.status_label).toBe('Out of sync');
-    expect(await next.core.readStaleProvenance()).toEqual(beforeEvidence);
-    expect(await f.canonical()).toBe(BASE);
-    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(f.latest);
-    await assertHiddenSuccessor();
+    expect(await readFile(join(f.dir, '.gitignore'), 'utf8')).toBe('excluded.md\n');
   });
 });
 

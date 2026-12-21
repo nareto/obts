@@ -6347,7 +6347,10 @@ describe('Phase 1 sync without conflict resolution', () => {
       status: 'Ahead',
       preservedPendingCommit: pendingCommit
     });
-    expect(await exists(join(device2Dir, 'pending.md'))).toBe(false);
+    // The queued commit's own bytes stay visible (Recovery And Rebuild) while
+    // another device's file is materialized from the rebuilt main.
+    expect(await readFile(join(device2Dir, 'pending.md'), 'utf8')).toBe('queued pending history\n');
+    expect(await readFile(join(device2Dir, 'server-next.md'), 'utf8')).toBe('server current\n');
     expect(await plugin2.readQueue()).toMatchObject({
       pending_commit: pendingCommit,
       expected_device_ref: syncedState.server_device_ref,

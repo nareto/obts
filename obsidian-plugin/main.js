@@ -24238,7 +24238,7 @@ var {
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.12";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.13";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -28379,10 +28379,11 @@ var ObtsObsidianClient = class {
       await writeJson(this.fsp, this.staleProvenancePath, provenance);
       await this.restartStaleProvenance();
     }
-    let preservedBase = repairedBase || queue.pending_proposal_base || state.local_main;
+    const ownHead = await this.ownAcceptedHead(state, provenance);
+    let preservedBase = repairedBase || queue.pending_proposal_base || ownHead;
     for (const candidate of Object.values(provenance.obligations).map((o) => o.base))
       if (!preservedBase || await this.isAncestor(candidate, preservedBase)) preservedBase = candidate;
-    const preRebuildTree = await this.listTreeBlobOids(queue.pending_commit || state.local_main);
+    const preRebuildTree = await this.listTreeBlobOids(queue.pending_commit || ownHead);
     const signatures = /* @__PURE__ */ new Map();
     for (const p of /* @__PURE__ */ new Set([...preRebuildTree.keys(), ...localSnapshot.keys()])) {
       const signature = localSnapshot.has(p) ? (await git.hashBlob({ object: localSnapshot.get(p) })).oid : "absent";
@@ -28393,7 +28394,14 @@ var ObtsObsidianClient = class {
     for (const intent of (await this.readDirectoryState()).pending_intents) if (!signatures.has(intent.path)) {
       signatures.set(intent.path, (await git.hashBlob({ object: Buffer2.from(stableJson(directoryIntentGenerationKey(intent))) })).oid);
     }
-    await this.holdRebuildDifferences(queue, state.local_main, signatures, repairApplyId, repairEvidence);
+    const queuedOwnPaths = queue.pending_commit ? (await this.commitFootprint(queue.pending_commit)).filter((p) => !preservedDiskPaths.has(p)) : [];
+    await this.holdRebuildDifferences(
+      queue,
+      state.local_main,
+      new Map([...signatures, ...queuedOwnPaths.map((p) => [p, "queued"])]),
+      repairApplyId,
+      repairEvidence
+    );
     if (preservedBase && signatures.size) await this.mutateStaleProvenance(async (saved) => {
       for (const [p, signature] of signatures) {
         let obligation = saved.obligations[p];
@@ -28428,7 +28436,11 @@ var ObtsObsidianClient = class {
       null,
       false,
       null,
-      true
+      true,
+      null,
+      [],
+      false,
+      { keepPaths: pendingClassification === "fast_forward" ? queuedOwnPaths : [] }
     );
     if (state.local_main !== pulled.manifest.target_main) {
       await this.acknowledgeAppliedMain(pulled.manifest.target_main);
@@ -31139,6 +31151,9 @@ var ObtsObsidianClient = class {
       for (const [filePath, oid] of targetEntries) {
         if (priorEntries.get(filePath) !== oid) affected.add(filePath);
       }
+      for (const keptPath of options.keepPaths || []) affected.delete(keptPath);
+      const keptServer = requireCleanVisibleState && !rebuild ? await this.conflictedProposalKeptServerPaths(targetMain, targetEntries) : { paths: /* @__PURE__ */ new Set(), entries: /* @__PURE__ */ new Map() };
+      for (const keptServerPath of keptServer.paths) if (!protectsPath(keptServerPath)) affected.add(keptServerPath);
       if (preserveConsentLocalPaths) {
         journal.deferred_local_paths = this.expandDeferredApplyPaths(journal, /* @__PURE__ */ new Set(), [...affected]);
       }
@@ -31217,7 +31232,7 @@ var ObtsObsidianClient = class {
           const ownAccepted = await this.ownAcceptedDerivedPaths(state, targetMain, priorProvenance);
           const locallyChangedPaths = stagedRecovery.results.filter((result) => !this.fingerprintMatchesTarget(result.fingerprint, targetEntries.get(result.filePath)) && !(ownAccepted.paths.has(result.filePath) ? this.fingerprintMatchesTreePath(result.fingerprint, result.filePath, ownAccepted.entries) : expectedVisibleTrees.some(
             (entries) => this.fingerprintMatchesTreePath(result.fingerprint, result.filePath, entries)
-          ))).map((result) => result.filePath);
+          ) || keptServer.paths.has(result.filePath) && this.fingerprintMatchesTreePath(result.fingerprint, result.filePath, keptServer.entries))).map((result) => result.filePath);
           journal.deferred_local_paths = this.expandDeferredApplyPaths(
             journal,
             /* @__PURE__ */ new Set(),
@@ -32222,6 +32237,27 @@ var ObtsObsidianClient = class {
         if (!obligation) saved.obligations[p] = { base, generation: 0, signature: "uncaptured" };
       }
     });
+  }
+  // OBTS-SYNC-ACK-001: a conflicted proposal X is not P. When the target
+  // resolves X (X is its ancestor) but kept the server's bytes on a path X
+  // changed, a file still equal to X's entry there takes the target's bytes;
+  // X's text stays in the conflict record. Any other file there is local work.
+  async conflictedProposalKeptServerPaths(targetMain, targetEntries) {
+    const none = { paths: /* @__PURE__ */ new Set(), entries: /* @__PURE__ */ new Map() };
+    const queue = await this.readQueue();
+    const x = queue.status === "conflicted" ? queue.pending_commit : null;
+    if (!x || !await this.commitExists(x) || !await this.isAncestor(x, targetMain)) return none;
+    const entries = await this.listTreeBlobOids(x);
+    const paths = new Set((await this.commitFootprint(x)).filter((q) => entries.get(q) !== targetEntries.get(q)));
+    return { paths, entries };
+  }
+  // Paths a single-parent commit changed relative to its parent.
+  async commitFootprint(commit2) {
+    const parsed = (await git.readCommit({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, oid: commit2 })).commit;
+    if (parsed.parent.length !== 1) return [];
+    const tree = await this.listTreeBlobOids(commit2);
+    const parent = await this.listTreeBlobOids(parsed.parent[0]);
+    return [.../* @__PURE__ */ new Set([...tree.keys(), ...parent.keys()])].filter((p) => tree.get(p) !== parent.get(p)).sort();
   }
   staleHorizonBase(horizon, filePath) {
     return Object.entries(horizon.held_bases || {}).find(([p]) => changedPathsConflict(p, filePath))?.[1] || horizon.base;
