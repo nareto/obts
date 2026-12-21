@@ -1460,6 +1460,151 @@ describe('rename or move into a folder the accepted own commit does not contain'
   });
 });
 
+// OBTS-SYNC-RENAME-001: a successor rename collapses the pending pair A->B,
+// recorded at local_main while the own commit P uploaded, into A->C. The
+// collapsed pair keeps A, its base and its events, so it is the same pair and
+// advances to P under the same guards on A, B and C.
+describe('a second rename that collapses a pending pair while the apply of the accepted own commit starts', () => {
+  const continued = LOCAL.replace('local', 'local continued');
+
+  // The single-writer torture seed 528: the first rename is recorded while P
+  // waits to upload; the second one while P's apply starts, either before the
+  // pre-apply upgrade or after it read the pair and before it advanced it.
+  async function renameTwiceAroundOwnUpload(when: 'before' | 'during', alsoDuring: (f: any) => Promise<void> = async () => undefined) {
+    const f = await fixture();
+    await f.core.adapter.write('note.md', LOCAL);
+    const p = await f.core.createLocalCommit('ordinary proposal before the renames');
+    await f.core.writeQueue({ pending_commit: p, pending_proposal_base: null, expected_device_ref: f.m0, status: 'queued_local', attempts: 0 });
+    await f.core.writeState({ ...await f.plugin.readState(), local_head: p });
+    await f.core.adapter.rename('note.md', 'renamed.md');
+    await f.core.recordLocalRenameHint('note.md', 'renamed.md');
+    expect((await f.provenance()).rename_pairs[0]).toMatchObject({ source_path: 'note.md', destination_path: 'renamed.md', base: f.m0 });
+    expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('merged');
+    const fx = { ...f, p };
+    const second = async () => {
+      await f.core.adapter.rename('renamed.md', 'final.md');
+      await f.core.adapter.write('final.md', continued);
+      await f.core.recordLocalRenameHint('renamed.md', 'final.md');
+      await alsoDuring(fx);
+    };
+    if (when === 'before') await second();
+    else {
+      const carried = f.core.acceptedRenamePairCarried.bind(f.core);
+      let injected = false;
+      f.core.acceptedRenamePairCarried = async (...args: any[]) => {
+        const result = await carried(...args);
+        if (!injected) { injected = true; await second(); }
+        return result;
+      };
+    }
+    return fx;
+  }
+
+  it.each(['before', 'during'] as const)('advances the collapsed pair to the accepted own commit when the second rename lands %s the pre-apply upgrade', async (when) => {
+    const f = await renameTwiceAroundOwnUpload(when);
+    const state = await f.plugin.readState();
+    expect(await f.core.preApplyAuthoringBase(state, f.p)).toBe(f.p);
+    expect((await f.provenance()).rename_pairs).toEqual([expect.objectContaining({
+      source_path: 'note.md', destination_path: 'final.md', base: f.p
+    })]);
+  });
+
+  it.each(['before', 'during'] as const)('merges the collapsed rename of the single writer when the second rename lands %s the pre-apply upgrade', async (when) => {
+    const f = await renameTwiceAroundOwnUpload(when);
+    await f.core.pullAndApply(true);
+    expect((await f.provenance()).rename_pairs).toEqual([]);
+    const q = await f.plugin.readQueue();
+    expect(q.pending_rename_pairs).toEqual([{ source_path: 'note.md', destination_path: 'final.md' }]);
+    const result = await f.core.uploadQueuedCommit(q);
+    expect({ base: q.pending_proposal_base, status: result.status }).toEqual({ base: f.p, status: 'merged' });
+    expect(await f.canonical('final.md')).toBe(continued);
+    await expect(f.canonical('note.md')).rejects.toThrow();
+    expect(await readFile(join(f.dir, 'final.md'), 'utf8')).toBe(continued);
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+  });
+
+  // Rule 2 control: an OBTS write into any name the collapsed pair passed
+  // through leaves a horizon before it writes, so the pair keeps the old base.
+  it.each(['note.md', 'renamed.md', 'final.md'])('keeps the collapsed pair base while a horizon an apply left on %s is live', async (path) => {
+    const f = await renameTwiceAroundOwnUpload('during', async (fx) => {
+      await fx.core.mutateStaleProvenance(async (saved: any) => {
+        saved.horizons.push({ apply_id: 'apply_endpoint', base: fx.m0, touched: [path], expiry: Date.now() + HORIZON_LIVE_MS });
+      });
+    });
+    await f.core.preApplyAuthoringBase(await f.plugin.readState(), f.p);
+    expect((await f.provenance()).rename_pairs).toEqual([expect.objectContaining({
+      source_path: 'note.md', destination_path: 'final.md', base: f.m0
+    })]);
+  });
+
+  // Rule 2 control: another device's change to the source differs from P in
+  // the target, so the collapsed pair keeps the old base.
+  it('keeps the collapsed pair base when the target differs from the accepted own commit at the source', async () => {
+    const f = await renameTwiceAroundOwnUpload('during');
+    const target = await f.remote('remote replacement of the rename source\n', { 'untouched.md': 'remote\n' });
+    const state = await f.plugin.readState();
+    const pulled = await f.core.pull(state.vault_id, state.device_id, await f.core.readDeviceToken(), f.m0, 'latest', 0);
+    await f.core.importPack(pulled.packfile);
+    await f.core.preApplyAuthoringBase(state, target);
+    expect((await f.provenance()).rename_pairs).toEqual([expect.objectContaining({
+      source_path: 'note.md', destination_path: 'final.md', base: f.m0
+    })]);
+  });
+
+  // Rule 2 control: another device's change to the source after the collapsed
+  // rename was proposed at P ends in a merge or a protected conflict.
+  it.each(['disjoint', 'overlap'] as const)('keeps another device\'s %s source edit made after the collapsed rename was applied', async (kind) => {
+    const f = await renameTwiceAroundOwnUpload('during');
+    await f.core.pullAndApply(true);
+    const q = await f.plugin.readQueue();
+    expect(q.pending_proposal_base).toBe(f.p);
+    const remoteText = kind === 'disjoint' ? LOCAL.replace('first', 'remote first') : LOCAL.replace('local', 'remote local');
+    const remote = await f.remote(remoteText);
+    const result = await f.core.uploadQueuedCommit(q);
+    expect(await readFile(join(f.dir, 'final.md'), 'utf8')).toBe(continued);
+    if (kind === 'disjoint') {
+      expect(result.status).toBe('merged');
+      expect(await f.canonical('final.md')).toBe(continued.replace('first', 'remote first'));
+      await expect(f.canonical('note.md')).rejects.toThrow();
+    } else {
+      expect(result.status).toBe('conflicted');
+      expect(await f.server.git.getRef(f.vaultId, 'refs/heads/main')).toBe(remote);
+      expect(await f.canonical('note.md')).toBe(remoteText);
+    }
+  });
+
+  // Rule 2 control: an editor that still shows the pre-apply bytes saves them
+  // after an apply wrote the note, and the note is renamed twice: the
+  // collapsed pair is still proposed at the pre-apply base.
+  it('still proposes a stale editor save renamed twice at the pre-apply base', async () => {
+    const f = await fixture();
+    const remote = await f.remote();
+    await f.core.pullAndApply(true);
+    const stale = BASE.replace('last', 'typed in a stale view');
+    await f.core.adapter.write('note.md', stale);
+    await f.core.adapter.rename('note.md', 'renamed.md');
+    await f.core.recordLocalRenameHint('note.md', 'renamed.md');
+    await f.core.adapter.rename('renamed.md', 'final.md');
+    await f.core.recordLocalRenameHint('renamed.md', 'final.md');
+    expect((await f.provenance()).rename_pairs).toEqual([expect.objectContaining({
+      source_path: 'note.md', destination_path: 'final.md', base: f.m0
+    })]);
+    await expire(f.core);
+    const q = await f.plugin.readQueue();
+    expect(q.pending_proposal_base).toBe(f.m0);
+    const result = await f.core.uploadQueuedCommit(q);
+    expect(await readFile(join(f.dir, 'final.md'), 'utf8')).toBe(stale);
+    if (result.status === 'merged') {
+      expect(await f.canonical('final.md')).toBe(REMOTE.replace('last', 'typed in a stale view'));
+      await expect(f.canonical('note.md')).rejects.toThrow();
+    } else {
+      expect(result.status).toBe('conflicted');
+      expect(await f.server.git.getRef(f.vaultId, 'refs/heads/main')).toBe(remote);
+      expect(await f.canonical()).toBe(REMOTE);
+    }
+  });
+});
+
 describe('moving a note back into the folder its accepted move left', () => {
   const edited = BASE.replace('last', 'typed after moving back');
 

@@ -7329,20 +7329,27 @@ class ObtsObsidianClient {
       for (const pair of saved.rename_pairs.filter((candidate) =>
         (candidate.base === state.local_main || loweredByOwnCohort(candidate)) &&
         !candidate.blocked_commit && !candidate.lineage_confirmed)) {
-        const endpoints = [pair.source_path, pair.destination_path];
-        const overlaps = (path) => endpoints.some((endpoint) => changedPathsConflict(endpoint, path));
-        // P's own capture of an endpoint settled above is not independent evidence.
-        const independentCapture = (current, path) => overlaps(path) &&
-          !(current.intent.commit === p && settledCohort.has(path));
-        const hasIndependentEvidence = (current) =>
-          Object.keys(current.obligations).some(overlaps) ||
-          current.horizons.some((horizon) => horizon.touched.some(overlaps)) ||
-          current.held_proposals.some((heldProposal) => Object.keys(heldProposal.fallbacks).some(overlaps)) ||
-          current.intent && (Object.keys(current.intent.captures).some((path) => independentCapture(current, path)) ||
-            (current.intent.rename_pairs || []).some((other) => [other.source_path, other.destination_path].some(overlaps))) ||
-          current.rename_pairs.some((other) =>
-            !(other.source_path === pair.source_path && other.destination_path === pair.destination_path) &&
-            [other.source_path, other.destination_path].some(overlaps));
+        // A successor rename may collapse this pair A->B into A->C while this
+        // preApply runs. A->C keeps A, the base and the events A->B started
+        // with, so it is the same pair, checked on every name it passed through.
+        const sameLineage = (candidate) => candidate.source_path === pair.source_path && candidate.base === pair.base &&
+          pair.events.every((event, index) => candidate.events[index]?.source_path === event.source_path &&
+            candidate.events[index].destination_path === event.destination_path);
+        const hasIndependentEvidence = (current) => {
+          const endpoints = [pair.source_path, pair.destination_path,
+            ...current.rename_pairs.filter(sameLineage).map((candidate) => candidate.destination_path)];
+          const overlaps = (path) => endpoints.some((endpoint) => changedPathsConflict(endpoint, path));
+          // P's own capture of an endpoint settled above is not independent evidence.
+          const independentCapture = (path) => overlaps(path) &&
+            !(current.intent.commit === p && settledCohort.has(path));
+          return Object.keys(current.obligations).some(overlaps) ||
+            current.horizons.some((horizon) => horizon.touched.some(overlaps)) ||
+            current.held_proposals.some((heldProposal) => Object.keys(heldProposal.fallbacks).some(overlaps)) ||
+            Boolean(current.intent) && (Object.keys(current.intent.captures).some(independentCapture) ||
+              (current.intent.rename_pairs || []).some((other) => [other.source_path, other.destination_path].some(overlaps))) ||
+            current.rename_pairs.some((other) => !sameLineage(other) &&
+              [other.source_path, other.destination_path].some(overlaps));
+        };
         if (hasIndependentEvidence(await this.readStaleProvenance())) continue;
         if (!await this.acceptedRenamePairCarried(p, targetMain, pair)) continue;
         await this.mutateStaleProvenance(async (current) => {
@@ -7351,8 +7358,7 @@ class ObtsObsidianClient {
           const latestAccepted = latestQueue.pending_commit
             ? { commit: latestQueue.pending_commit, base: latestQueue.pending_proposal_base }
             : current.accepted_proposal;
-          const latestPair = current.rename_pairs.find((candidate) =>
-            candidate.source_path === pair.source_path && candidate.destination_path === pair.destination_path);
+          const latestPair = current.rename_pairs.find(sameLineage);
           if (latestAccepted?.commit !== p || (latestAccepted.base || null) !== (accepted.base || null) ||
               current.intent?.commit === p && latestAccepted.base !== current.intent.base ||
               latestState.local_head !== p || latestState.local_main !== state.local_main ||
@@ -7361,7 +7367,7 @@ class ObtsObsidianClient {
               latestPair?.base !== pair.base || latestPair.blocked_commit ||
               latestPair.lineage_confirmed || !await this.isAncestor(p, targetMain) ||
               await this.isAncestor(p, latestState.local_main) || hasIndependentEvidence(current) ||
-              !await this.acceptedRenamePairCarried(p, targetMain, pair)) return;
+              !await this.acceptedRenamePairCarried(p, targetMain, latestPair)) return;
           latestPair.base = p;
         });
       }

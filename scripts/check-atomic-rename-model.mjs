@@ -25,9 +25,9 @@ try {
   if (sanyAuthoring.status !== 0) throw new Error(`SANY authoring companion failed:\n${sanyAuthoring.output}`);
   const sanyFallback = run('sany', ['OBTSRenameFallback.tla']);
   if (sanyFallback.status !== 0) throw new Error(`SANY fallback companion failed:\n${sanyFallback.output}`);
-  const registration = /- id: OBTS-FM-014\n\s+status: focused bounded model\n\s+path: architecture\/models\/formal\/OBTSAtomicRename\.tla\n\s+architecture_revision: 46\n\s+checks: architecture\/models\/formal\/configs\/fm014-atomic-rename\.cfg\n\s+companion_path: architecture\/models\/formal\/OBTSRenameAuthoring\.tla\n\s+companion_architecture_revision: 96\n\s+fallback_companion_path: architecture\/models\/formal\/OBTSRenameFallback\.tla\n\s+fallback_companion_architecture_revision: 56\n\s+refines:\n\s+- OBTS-SYNC-RENAME-001\n\s+- OBTS-PER-RENAME-001/u;
-  if (!registration.test(architecture) || !Number.isInteger(revision) || revision < 96) {
-    throw new Error('architecture/manifest.yaml must register FM014 and its authoring and fallback companions against both rename contracts at revision 96 or later.');
+  const registration = /- id: OBTS-FM-014\n\s+status: focused bounded model\n\s+path: architecture\/models\/formal\/OBTSAtomicRename\.tla\n\s+architecture_revision: 46\n\s+checks: architecture\/models\/formal\/configs\/fm014-atomic-rename\.cfg\n\s+companion_path: architecture\/models\/formal\/OBTSRenameAuthoring\.tla\n\s+companion_architecture_revision: 102\n\s+fallback_companion_path: architecture\/models\/formal\/OBTSRenameFallback\.tla\n\s+fallback_companion_architecture_revision: 56\n\s+refines:\n\s+- OBTS-SYNC-RENAME-001\n\s+- OBTS-PER-RENAME-001/u;
+  if (!registration.test(architecture) || !Number.isInteger(revision) || revision < 102) {
+    throw new Error('architecture/manifest.yaml must register FM014 and its authoring and fallback companions against both rename contracts at revision 102 or later.');
   }
   const checks = [
     { id: 'rename-safety', mutation: 'none', property: 'AllSafety', minDistinct: 100, minDepth: 12 },
@@ -133,6 +133,10 @@ try {
     { id: 'rename-authoring-new-folder-merge', mutation: 'reach-new-folder-rename-merge', property: 'WitnessNotReached', expectation: 'reach', actions: ['RecordRenameBeforeAcceptance', 'AcceptAfterRename', 'PinNewBase', 'PersistNewBase', 'IntegrateProposal'], minDepth: 6 },
     { id: 'rename-authoring-new-folder-remote-overlap-conflict', mutation: 'reach-new-folder-rename-remote-overlap-conflict', property: 'WitnessNotReached', expectation: 'reach', actions: ['RecordRenameBeforeAcceptance', 'AcceptAfterRename', 'PersistNewBase', 'RemoteAdvanceOverlap', 'IntegrateProposal'], minDepth: 7 },
     { id: 'rename-authoring-mutant-new-folder-is-hierarchy-issue', mutation: 'mutant-new-folder-is-hierarchy-issue', property: 'SingleWriterRenameNeverConflicts', expectation: 'reject', actions: ['RecordRenameBeforeAcceptance', 'AcceptAfterRename', 'KeepPairBaseAfterRename', 'IntegrateProposal'], minDepth: 5 },
+    { id: 'rename-authoring-collapsed-successor-merge', mutation: 'reach-collapsed-rename-merge', property: 'WitnessNotReached', expectation: 'reach', actions: ['RecordRenameBeforeAcceptance', 'AcceptAfterRename', 'CollapseSuccessorRename', 'PersistNewBase', 'IntegrateProposal'], minDepth: 6 },
+    { id: 'rename-authoring-collapsed-successor-remote-source-conflict', mutation: 'reach-collapsed-rename-remote-source-conflict', property: 'WitnessNotReached', expectation: 'reach', actions: ['AcceptAfterRename', 'CollapseSuccessorRename', 'KeepPairBaseAfterRename', 'IntegrateProposal'], minDepth: 6 },
+    { id: 'rename-authoring-collapsed-successor-stale-save-conflict', mutation: 'reach-collapsed-rename-stale-save-conflict', property: 'WitnessNotReached', expectation: 'reach', actions: ['CollapseSuccessorRename', 'StaleSaveOverCollapsedPair', 'KeepPairBaseAfterRename', 'IntegrateProposal'], minDepth: 7 },
+    { id: 'rename-authoring-mutant-collapsed-pair-keeps-base', mutation: 'mutant-collapsed-pair-keeps-base', property: 'SingleWriterRenameNeverConflicts', expectation: 'reject', actions: ['AcceptAfterRename', 'CollapseSuccessorRename', 'KeepPairBaseAfterRename', 'IntegrateProposal'], minDepth: 6 },
     { id: 'rename-authoring-mutant-stale-upload-ignore-rebase', mutation: 'mutant-stale-upload-ignore-rebase', property: 'NoSilentOwnTextLoss', expectation: 'reject', actions: ['RecordRenameDuringStaleUpload', 'StaleSaveAfterCapture', 'AcceptStaleUpload', 'SettleStaleCohortAndAdvance', 'IntegrateProposal'], minDepth: 6 }
   );
   const fallback = 'OBTSRenameFallback';

@@ -1038,6 +1038,10 @@ const suiteCoverage: Record<string, number> = {};
  * folder again: the undone move left an obligation on the note's path inside the folder, which the
  * capture of the folder did not take, so it kept the folder's obligation past the acceptance and
  * gave the second move the base from before that sync (OBTS-SYNC-STALE-001).
+ * Seed 528 (6 steps) renames a note while the writer's own edit commit waits to upload, and renames
+ * it again while the apply of that accepted commit starts: the second rename collapsed the pending
+ * pair while the pre-apply upgrade evaluated it, so the pair kept the pre-upload base
+ * (OBTS-SYNC-RENAME-001).
  */
 const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = [
   {
@@ -1224,6 +1228,20 @@ const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = 
       { op: 'move', note: 'N0', folder: 'f2' },
       { op: 'sync', mode: 'poll' },
       { op: 'tagAdd', note: 'N0', tag: 't449x010' }
+    ]
+  },
+  {
+    name: 'a rename while an own edit waits to upload, then a second rename while the apply of the accepted edit starts: the collapsed pair takes the accepted commit as base',
+    seed: 528,
+    steps: [
+      { op: 'create', note: 'N0', folder: '', name: 'n0', frag: 'w528x000' },
+      { op: 'other', frag: 'o528x004' },
+      { op: 'sync', mode: 'full', inject: { point: 'after-pull', steps: [
+        { op: 'insert', note: 'N0', frag: 'w528x006', line: 0.46298765460960567, pos: 0.676554593257606, newLine: false, via: 'disk' }
+      ] } },
+      { op: 'insert', note: 'N0', frag: 'w528x009', line: 0.7631746775005013, pos: 0.15908731427043676, newLine: false, via: 'disk' },
+      { op: 'rename', note: 'N0', name: 'n528x016' },
+      { op: 'sync', mode: 'hinted', inject: { point: 'apply-start', steps: [{ op: 'rename', note: 'N0', name: 'n528x018' }] } }
     ]
   }
 ];
