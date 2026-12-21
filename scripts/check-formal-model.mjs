@@ -69,6 +69,8 @@ const requiredChecks = new Map([
   ['fm001-stale-negative-cohort-folder-old-rule', 'negative-control'],
   ['fm001-stale-negative-cohort-folder-ignore-evidence', 'negative-control'],
   ['fm001-stale-negative-cohort-folder-ignore-carried', 'negative-control'],
+  ['fm001-stale-reach-cohort-folder-in-out', 'reachability'],
+  ['fm001-stale-negative-cohort-folder-uncaptured-descendant', 'negative-control'],
   ['fm001-stale-disjoint', 'positive-safety'],
   ['fm001-stale-overlap', 'positive-safety'],
   ['fm001-stale-binary', 'positive-safety'],

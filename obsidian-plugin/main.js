@@ -32277,8 +32277,11 @@ var ObtsObsidianClient = class {
       current = await this.readStaleProvenance();
       base = current.obligations[stale[0]].base;
       for (const p of stale) if (await this.isAncestor(current.obligations[p].base, base)) base = current.obligations[p].base;
-      cohort = stale.filter((p) => current.obligations[p].base === base && !current.held_proposals.some((h) => Object.keys(h.fallbacks).some((q) => changedPathsConflict(p, q))));
+      const cohortMember = (p) => current.obligations[p].base === base && !current.held_proposals.some((h) => Object.keys(h.fallbacks).some((q) => changedPathsConflict(p, q)));
+      cohort = stale.filter(cohortMember);
       if (!cohort.length) return false;
+      const folders = cohort.slice();
+      cohort.push(...Object.keys(current.obligations).filter((p) => !cohort.includes(p) && cohortMember(p) && folders.some((folder) => p.startsWith(`${folder}/`))));
       renamePairs = current.rename_pairs.filter((pair) => cohort.includes(pair.source_path) || cohort.includes(pair.destination_path));
       target = await this.listTreeBlobOids(targetMain);
       const baseTree = await this.listTreeBlobOids(base);

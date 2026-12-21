@@ -1034,6 +1034,10 @@ const suiteCoverage: Record<string, number> = {};
  * Seeds 242, 238, 321 and 241 (8, 7, 9 and 9 steps) move a note out of a folder and later back into
  * it: the obligations the accepted move out left on the note's old path and on the folder it emptied
  * used to survive, so the move back claimed the base from before that move (OBTS-SYNC-STALE-001).
+ * Seed 449 (9 steps) moves a note into a folder and straight back before a sync, then into that
+ * folder again: the undone move left an obligation on the note's path inside the folder, which the
+ * capture of the folder did not take, so it kept the folder's obligation past the acceptance and
+ * gave the second move the base from before that sync (OBTS-SYNC-STALE-001).
  */
 const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = [
   {
@@ -1205,6 +1209,21 @@ const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = 
       { op: 'insert', note: 'N241x019', frag: 'w241x027', line: 0.4825207442045212, pos: 0.05666507314890623, newLine: false, via: 'disk' },
       { op: 'sync', mode: 'full' },
       { op: 'tagAdd', note: 'N241x030', tag: 't241x034' }
+    ]
+  },
+  {
+    name: 'an edit, a move into a folder and straight back, a sync, then the move into that folder again and a tag: the undone move\'s obligation on the note\'s path inside the folder survives the acceptance',
+    seed: 449,
+    steps: [
+      { op: 'create', note: 'N0', folder: '', name: 'n0', frag: 'w449x000' },
+      { op: 'sync', mode: 'hinted' },
+      { op: 'insert', note: 'N0', frag: 'w449x001', line: 0.19791443995200098, pos: 0.7586738574318588, newLine: false, via: 'disk' },
+      { op: 'move', note: 'N0', folder: 'f2' },
+      { op: 'move', note: 'N0', folder: '' },
+      { op: 'sync', mode: 'full' },
+      { op: 'move', note: 'N0', folder: 'f2' },
+      { op: 'sync', mode: 'poll' },
+      { op: 'tagAdd', note: 'N0', tag: 't449x010' }
     ]
   }
 ];

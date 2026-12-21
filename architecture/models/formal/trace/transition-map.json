@@ -3069,10 +3069,12 @@
           ],
           "code": [
             "obsidian-plugin/src/main.cjs:7254-7310",
-            "obsidian-plugin/src/main.cjs:7389-7416"
+            "obsidian-plugin/src/main.cjs:7389-7416",
+            "obsidian-plugin/src/main.cjs:9046-9055"
           ],
           "tests": [
-            "tests/plugin-stale-proposal.test.ts:1463-1587"
+            "tests/plugin-stale-proposal.test.ts:1463-1587",
+            "tests/plugin-stale-proposal.test.ts:1589-1737"
           ]
         },
         "HoldPDerived": {

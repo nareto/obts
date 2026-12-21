@@ -3158,8 +3158,8 @@
       "maximumDistinctStates": 100000,
       "maximumDepth": 250,
       "baseline": {
-        "generated": 17,
-        "distinct": 6,
+        "generated": 23,
+        "distinct": 8,
         "depth": 2,
         "minGenerated": 14,
         "minDistinct": 4,
@@ -3179,8 +3179,8 @@
       "requiredWitness": "AcknowledgeFolderCohort",
       "minimumTraceDepth": 2,
       "baseline": {
-        "generated": 3,
-        "distinct": 2,
+        "generated": 5,
+        "distinct": 4,
         "depth": 2,
         "minGenerated": 2,
         "minDistinct": 2,
@@ -3221,8 +3221,8 @@
       "requiredWitness": "AcknowledgeFolderCohort",
       "minimumTraceDepth": 2,
       "baseline": {
-        "generated": 4,
-        "distinct": 3,
+        "generated": 6,
+        "distinct": 5,
         "depth": 2,
         "minGenerated": 2,
         "minDistinct": 2,
@@ -3242,11 +3242,53 @@
       "requiredWitness": "AcknowledgeFolderCohort",
       "minimumTraceDepth": 2,
       "baseline": {
-        "generated": 7,
-        "distinct": 6,
+        "generated": 4,
+        "distinct": 3,
         "depth": 2,
         "minGenerated": 4,
-        "minDistinct": 4,
+        "minDistinct": 3,
+        "minDepth": 1
+      }
+    },
+    {
+      "id": "fm001-stale-reach-cohort-folder-in-out",
+      "model": "OBTSStaleProposal",
+      "config": "configs/stale-reach-cohort-folder-in-out.cfg",
+      "kind": "reachability",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "NoInOutFolderCohortSettlement",
+      "requiredWitness": "AcknowledgeFolderCohort",
+      "minimumTraceDepth": 2,
+      "baseline": {
+        "generated": 3,
+        "distinct": 2,
+        "depth": 2,
+        "minGenerated": 2,
+        "minDistinct": 2,
+        "minDepth": 1
+      }
+    },
+    {
+      "id": "fm001-stale-negative-cohort-folder-uncaptured-descendant",
+      "model": "OBTSStaleProposal",
+      "config": "configs/stale-negative-cohort-folder-uncaptured-descendant.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "CohortFolderOwnMoveBackNoConflict",
+      "requiredWitness": "AcknowledgeFolderCohort",
+      "minimumTraceDepth": 2,
+      "baseline": {
+        "generated": 3,
+        "distinct": 2,
+        "depth": 2,
+        "minGenerated": 2,
+        "minDistinct": 2,
         "minDepth": 1
       }
     },

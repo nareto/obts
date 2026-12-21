@@ -2,7 +2,7 @@
 EXTENDS Naturals, FiniteSets, TLC
 
 (***************************************************************************
-FM001/FM002 focused provenance companion, architecture revisions 36, 62, 92, 93 and 99.
+FM001/FM002 focused provenance companion, architecture revisions 36, 62, 92, 93, 99 and 101.
 Refines OBTS-SAF-002, OBTS-SAF-005, OBTS-SYNC-STALE-001,
 OBTS-SYNC-BASE-001, OBTS-SYNC-IMM-001, OBTS-PER-STALE-001. Four paths:
 p touched/stale, q inherited/known fresh revert, u untouched/fresh,
@@ -351,15 +351,28 @@ NoOwnEchoFootprint == ~(Scenario = "footprint" /\ r.stage = "done" /\ r.fpKind =
 \* only and every overlapping obligation of another path is older evidence.
 \* ClearAtCleanup settles every carried path whatever the evidence; WrongBase
 \* settles a path C does not carry.
+\* Revision 101 adds the move-in-and-back shape ("in-out" kinds): before P's
+\* capture the note at m was moved into d at n and straight back, and P
+\* changed m's bytes. The undone move left an obligation at B on n, under d,
+\* although n is absent at B, in P, in C and on disk. P's capture of the folder
+\* d captures n with it. Then the user moves the note from m into d at n and
+\* edits it. Values: B[m]="old", P[m]=C[m]="typed", n absent. In
+\* "in-out-foreign" another device wrote a file at n after P, so C differs
+\* from P under d. MixFresh is the pre-revision-101 capture: d's capture
+\* leaves n's obligation out of P's cohort, where it is evidence against d.
 CfPaths == {"n", "d", "m"}
-CfKinds == {"own", "older-same", "other-cohort", "rebased", "foreign-note"}
+CfInOutKinds == {"in-out", "in-out-foreign"}
+CfKinds == {"own", "older-same", "other-cohort", "rebased", "foreign-note"} \cup CfInOutKinds
+CfCohort(kind) == IF kind \in CfInOutKinds /\ MixFresh THEN {"d", "m"} ELSE CfPaths
 CfOwnOverlap(x) == CASE x = "n" -> {"d"} [] x = "d" -> {"n"} [] OTHER -> {}
-CfCarried(kind, x) == WrongBase \/ ~(kind = "foreign-note" /\ x = "m")
+CfCarried(kind, x) == WrongBase \/
+  (~(kind = "foreign-note" /\ x = "m") /\ ~(kind = "in-out-foreign" /\ x \in {"n", "d"}))
 CfBlocked(kind, x) ==
   \/ kind = "older-same" /\ x = "n"
   \/ kind = "other-cohort" /\ x \in {"d", "n"}
   \/ kind = "rebased" /\ x \in {"d", "n"}
-CfEligible(kind) == {x \in CfPaths : CfCarried(kind, x) /\ (ClearAtCleanup \/ ~CfBlocked(kind, x))}
+  \/ kind \in CfInOutKinds /\ MixFresh /\ x = "d"
+CfEligible(kind) == {x \in CfCohort(kind) : CfCarried(kind, x) /\ (ClearAtCleanup \/ ~CfBlocked(kind, x))}
 CfClosed(S) == \A x \in S : CfOwnOverlap(x) \subseteq S
 \* The largest set of eligible paths whose own overlapping captures settle too.
 CfSettle(kind) ==
@@ -373,25 +386,30 @@ AcknowledgeFolderCohort ==
     r' = [r EXCEPT !.stage = "done", !.cfKind = kind, !.cfSettled = CfSettle(kind)]
 CfLate == r.cfKind \in {"older-same", "other-cohort", "rebased"}
 CfClaimed == IF CfPaths \subseteq r.cfSettled THEN "C" ELSE IF r.cfKind = "older-same" THEN "O" ELSE "B"
-CfMain(x) == IF x = "n" THEN "absent" ELSE IF r.cfKind = "foreign-note" THEN "server" ELSE "typed"
-CfBase(x) == CASE CfClaimed = "C" -> CfMain(x)
-  [] x = "n" -> IF CfClaimed = "O" THEN "old" ELSE "typed"
-  [] OTHER -> "absent"
+CfMain(x) == IF x = "n" THEN (IF r.cfKind = "in-out-foreign" THEN "server" ELSE "absent")
+  ELSE IF r.cfKind = "foreign-note" THEN "server" ELSE "typed"
+CfBase(x) == IF CfClaimed = "C" THEN CfMain(x)
+  ELSE IF r.cfKind \in CfInOutKinds THEN (IF x = "m" THEN "old" ELSE "absent")
+  ELSE IF x = "n" THEN (IF CfClaimed = "O" THEN "old" ELSE "typed")
+  ELSE "absent"
 CfDevice(x) == IF x = "m" THEN "absent" ELSE IF CfLate THEN "late" ELSE "continued"
 CfPathConflict(x) == CfMain(x) # CfBase(x) /\ CfDevice(x) # CfBase(x) /\ CfMain(x) # CfDevice(x)
 CfConflict == \E x \in {"n", "m"} : CfPathConflict(x)
 CfResult(x) == IF CfConflict \/ CfDevice(x) = CfBase(x) THEN CfMain(x) ELSE CfDevice(x)
-\* Moving the note back into the folder it left and editing it merges.
-CohortFolderOwnMoveBackNoConflict == Scenario = "cohort-folder" /\ r.stage = "done" /\ r.cfKind = "own" =>
+\* Moving the note back into the folder it left and editing it merges, and so
+\* does moving it into a folder it once entered and left before P's capture.
+CohortFolderOwnMoveBackNoConflict == Scenario = "cohort-folder" /\ r.stage = "done" /\ r.cfKind \in {"own", "in-out"} =>
   ~CfConflict /\ CfResult("n") = "continued" /\ CfResult("m") = "absent"
 \* Older or independent evidence, or a re-base, keeps the base: a late save
 \* surfaces a conflict and never silently drops P's moved bytes.
 CohortFolderDoubtNotLost == Scenario = "cohort-folder" /\ r.stage = "done" /\ CfLate =>
   CfConflict /\ CfResult("m") = "typed"
-\* Another device's change to the note after P is merged or protected.
-CohortFolderForeignNoteNotLost == Scenario = "cohort-folder" /\ r.stage = "done" /\ r.cfKind = "foreign-note" =>
+\* Another device's change to the note, or inside the folder, after P is
+\* merged or protected.
+CohortFolderForeignNoteNotLost == Scenario = "cohort-folder" /\ r.stage = "done" /\ r.cfKind \in {"foreign-note", "in-out-foreign"} =>
   "server" \in {CfResult("n"), CfResult("m")}
 NoOwnFolderCohortSettlement == ~(Scenario = "cohort-folder" /\ r.stage = "done" /\ r.cfKind = "own" /\ r.cfSettled = CfPaths)
+NoInOutFolderCohortSettlement == ~(Scenario = "cohort-folder" /\ r.stage = "done" /\ r.cfKind = "in-out" /\ r.cfSettled = CfPaths)
 \* Rebuild holds a later same-line edit on P's recorded footprint. Independent
 \* older evidence cannot be upgraded. Durable identity/fallback survive a crash.
 PrepareOriginalPins ==
