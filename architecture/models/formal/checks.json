@@ -21,6 +21,7 @@
     "modules/OBTSApplyRefinement",
     "modules/OBTSSafety",
     "OBTSStaleProposal",
+    "OBTSOwnLineageClaim",
     "OBTSDeltaApply",
     "OBTSMainAdvance",
     "OBTSDirectoryCheckpoint",
@@ -4135,6 +4136,144 @@
         "minGenerated": 7841,
         "minDistinct": 4025,
         "minDepth": 4
+      }
+    },
+    {
+      "id": "fm001-own-lineage-single-writer",
+      "model": "OBTSOwnLineageClaim",
+      "config": "configs/own-lineage-single-writer.cfg",
+      "kind": "positive-safety",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 100,
+      "baseline": {
+        "generated": 10336,
+        "distinct": 3026,
+        "depth": 16,
+        "minGenerated": 5168,
+        "minDistinct": 1513,
+        "minDepth": 8
+      }
+    },
+    {
+      "id": "fm001-own-lineage-single-writer-deep",
+      "model": "OBTSOwnLineageClaim",
+      "config": "configs/own-lineage-single-writer-deep.cfg",
+      "kind": "positive-safety",
+      "timeoutMs": 300000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 1000000,
+      "maximumDepth": 100,
+      "baseline": {
+        "generated": 1047206,
+        "distinct": 275899,
+        "depth": 24,
+        "minGenerated": 523603,
+        "minDistinct": 137949,
+        "minDepth": 12
+      }
+    },
+    {
+      "id": "fm001-own-lineage-two-device",
+      "model": "OBTSOwnLineageClaim",
+      "config": "configs/own-lineage-two-device.cfg",
+      "kind": "positive-safety",
+      "timeoutMs": 300000,
+      "heapMb": 2048,
+      "maximumDistinctStates": 3000000,
+      "maximumDepth": 100,
+      "baseline": {
+        "generated": 4963980,
+        "distinct": 1460196,
+        "depth": 22,
+        "minGenerated": 2481990,
+        "minDistinct": 730098,
+        "minDepth": 11
+      }
+    },
+    {
+      "id": "fm001-own-lineage-reach-claim",
+      "model": "OBTSOwnLineageClaim",
+      "config": "configs/own-lineage-reach-claim.cfg",
+      "kind": "reachability",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 100,
+      "expectedInvariant": "ReachClaimMain",
+      "requiredWitness": "CaptureUpload",
+      "minimumTraceDepth": 7,
+      "baseline": {
+        "generated": 647,
+        "distinct": 269,
+        "depth": 7,
+        "minGenerated": 323,
+        "minDistinct": 134,
+        "minDepth": 3
+      }
+    },
+    {
+      "id": "fm001-own-lineage-reach-ordinary-after-claim",
+      "model": "OBTSOwnLineageClaim",
+      "config": "configs/own-lineage-reach-ordinary-after-claim.cfg",
+      "kind": "reachability",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 100,
+      "expectedInvariant": "ReachOrdinaryAfterClaim",
+      "requiredWitness": "CaptureUpload",
+      "minimumTraceDepth": 11,
+      "baseline": {
+        "generated": 5627,
+        "distinct": 1961,
+        "depth": 11,
+        "minGenerated": 2813,
+        "minDistinct": 980,
+        "minDepth": 5
+      }
+    },
+    {
+      "id": "fm001-own-lineage-negative-today-records",
+      "model": "OBTSOwnLineageClaim",
+      "config": "configs/own-lineage-negative-today-records.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 300000,
+      "heapMb": 2048,
+      "maximumDistinctStates": 3000000,
+      "maximumDepth": 100,
+      "expectedInvariant": "NoSilentLossByRule",
+      "requiredWitness": "RetireRecord",
+      "minimumTraceDepth": 13,
+      "baseline": {
+        "generated": 2739410,
+        "distinct": 1083596,
+        "depth": 13,
+        "minGenerated": 1369705,
+        "minDistinct": 541798,
+        "minDepth": 6
+      }
+    },
+    {
+      "id": "fm001-own-lineage-negative-record-lost",
+      "model": "OBTSOwnLineageClaim",
+      "config": "configs/own-lineage-negative-record-lost.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 300000,
+      "heapMb": 2048,
+      "maximumDistinctStates": 3000000,
+      "maximumDepth": 100,
+      "expectedInvariant": "NoSilentLossByRule",
+      "requiredWitness": "ApplyTarget",
+      "minimumTraceDepth": 12,
+      "baseline": {
+        "generated": 1331960,
+        "distinct": 554732,
+        "depth": 12,
+        "minGenerated": 665980,
+        "minDistinct": 277366,
+        "minDepth": 6
       }
     }
   ]

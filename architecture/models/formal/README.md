@@ -17,6 +17,7 @@ Formal models are bounded refinements of stable contracts in `architecture/contr
 | TLC configuration | `OBTSApplyRecovery.cfg`, `OBTSApplyRecoveryLiveness.cfg` |
 | Executable check | `npm run test:formal` |
 | In-place companion / revision | `OBTSApplyInPlace.tla`, revision 36; gated modify/delete safety, liveness, recovery/seam witnesses and gate-off/external controls; `OBTSStaleProposal.tla` provenance companion (revision 36, acknowledgement per-path rule revisions 62 and 92, touched footprint revision 93, captured folder settlement revision 99, folder capture of the paths under it revision 101) |
+| Own-lineage companion / revision | `OBTSOwnLineageClaim.tla`, revision 105; the own-lineage base claim of `OBTS-SYNC-OWN-001` with the last-write and capture records of `OBTS-PER-OWN-001`: single-writer, deep single-writer and two-device safety, claim and ordinary-after-claim witnesses, and controls for today's records alone and for a write record lost in a crash |
 | Unreadable-journal companion / revision | `OBTSApplyJournalHeal.tla`, revision 72; quarantine-before-disturb ordering, identity-bound reconstruction, evidence-derived phase, retirement proof, torn-marker repair on resume, fail-closed block and rebuild escape; six mandatory negative controls |
 
 The model covers one client, one path, the captured local version, one concurrent local edit, a target server version, recovery staging/publication, mutation, verification, ref and coordination publication, acknowledgement intent, cleanup, one crash, and restart. Values stand for exact bytes plus path identity and provenance.
@@ -221,6 +222,28 @@ TLC 2.19, one worker, fingerprint polynomial 0, 1 GiB heap. `REACHED` and `REJEC
 | `fm001-stale-negative-held-new-fallback` | REJECTED | 29 | 20 | 4 |
 | `fm001-stale-held-repair` | PASS | 614 | 261 | 11 |
 | `fm001-stale-negative-held-repair-exemption` | REJECTED | 22 | 15 | 4 |
+
+### Own-lineage base claim companion (revision 105)
+
+`OBTSOwnLineageClaim.tla` checks OBTS-SYNC-OWN-001 and the two records of OBTS-PER-OWN-001 on one path p whose content is a set of tokens. Device d is the writer under test; device a fast-forwards main, adding a token or deleting one once; the owner resolves conflicts (`use_device`, `keep_server`, `keep_both`) and restores p from history. The server keeps today's three-way decision from the claimed base. The client first picks a base the way the stale-provenance records may (`adversarial`: any entry no newer than the true origin of the bytes), then the decision replaces it with `local_main` when (a) every entry in between that changes p is an own upload integrated unchanged and (b) and (c) hold. Client mechanisms are a stale editor buffer after a plugin write, a second local program writing under it, a retained pull target applied while the own upload is in conflict, and a rebuild that keeps the bytes of a queued upload. `AckDefer` is the clean check of OBTS-SYNC-ACK-001, `CatchupM0` the catch-up's M0 cap.
+
+`RecordLife` names what condition (b) reads. The accepted rule is `horizoncap`: no live horizon of a plugin write (`d.wrec`), and every own upload in range was captured on a parent containing the last plugin write into p (`d.wtgt`, the last-write record) while no such horizon was live (`sClean`, the capture record). `ClaimMovesHeld` moves the records that held B to the claimed T (`d.floor`); a later plugin write or a save from a stale buffer clears it, and an own upload accepted unchanged settles it. A proposal whose base is newer than its bytes' true origin, by a claim or by a moved record, counts as decided by the rule (`ruled`), so `NoSilentLossByRule` covers both. `RecordLost` stands for a crash between a write and both of its records; under the horizon lifetimes a crash also reloads the editor.
+
+Checked properties: `SingleWriterNeverConflicts` (rule 1: with device a never changing p and no restore, no proposal conflicts), `SingleWriterDeletionsLand`, `SingleWriterNoObtsWrite`, `NoSilentLoss` (rule 2: no token leaves main without a conflict unless d deleted it on purpose), `NoSilentLossByRule` (the same, for proposals the rule decided), `NoUnseenForeignRemoval` (no proposal of d removes a token of device a that d never had). At five main entries `NoSilentLoss` also fails for today's older base claims alone, without the rule (a token another device re-added is dropped by a later merge), which is why the five-entry controls use `NoSilentLossByRule`.
+
+| Check | Setting | Result |
+| --- | --- | --- |
+| `fm001-own-lineage-single-writer` | a never changes p, stale buffer, second writer, retained target, 4 entries | PASS: `NoSilentLoss`, `NoSilentLossByRule`, `SingleWriterNeverConflicts`, `SingleWriterDeletionsLand`, `SingleWriterNoObtsWrite` |
+| `fm001-own-lineage-single-writer-deep` | the same, 6 entries, 3 tokens of d | PASS: `NoSilentLoss`, `NoSilentLossByRule`, `SingleWriterNeverConflicts` |
+| `fm001-own-lineage-two-device` | two devices, every mechanism, one restore, 4 entries | PASS: `NoSilentLoss`, `NoSilentLossByRule`, `NoUnseenForeignRemoval`, `SingleWriterNeverConflicts` |
+| `fm001-own-lineage-reach-claim` | single writer | REACHED: a claim of `local_main` whose content differs from B's |
+| `fm001-own-lineage-reach-ordinary-after-claim` | single writer | REACHED: after such a claim, the next proposal takes `local_main` without a claim |
+| `fm001-own-lineage-negative-today-records` | two devices, 5 entries, no restore, today's horizon (`horizon`) without the last-write and capture records and without the M0 cap | REJECTED `NoSilentLossByRule`: a catch-up pass writes another device's older entry over P's path, the horizon elapses once no editor is stale, and the claim drops P's text |
+| `fm001-own-lineage-negative-record-lost` | two devices, 5 entries, no restore, no M0 cap, a write record that never ends (`never`) but may be lost in a crash | REJECTED `NoSilentLossByRule`: the write record is lost, and the claim drops P's text |
+
+Evidence that is not part of the suite (TLC 2.19, one worker, fingerprint polynomial 0, the model before `ClaimMovesHeld` was added, so without the floor): with two devices at 5 main entries and no restore, `horizoncap` passes `NoSilentLossByRule` without the M0 cap (27,407,119 distinct states) and with it (28,771,630 distinct states, also `NoUnseenForeignRemoval`). The same run with lost records was stopped after 45 minutes without a violation, so it is not a result. With the M0 cap, today's horizon fails at 5 entries in 15 states (trace K: an own upload captured while an editor still held pre-write bytes, then a stale save drops a second local writer's text), 3,587,462 distinct states, too large for the suite.
+
+The model has one path, so renames, the paths S of a proposal and the pruning of the records are argued in the contracts, not checked. Crash and restart are a lost record, not a step. Folders are outside the model: condition (d) of OBTS-SYNC-OWN-001 keeps the base for a folder whose own state the device cannot prove, and executable controls cover it (`tests/plugin-stale-directory-obligation.test.ts`, the folder describes of `tests/plugin-stale-proposal.test.ts`).
 
 ### Known omissions
 

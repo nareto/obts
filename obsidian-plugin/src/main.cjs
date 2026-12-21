@@ -48,6 +48,10 @@ const SYNC_DEBOUNCE_MS = 1500;
 const EMPTY_JSON_BODY = "{}";
 const BACKGROUND_SYNC_INTERVAL_MS = 10 * 1000;
 const STALE_SETTLE_MARGIN_MS = 250;
+// OBTS-PER-OWN-001: own commits whose capture the stale provenance keeps.
+const OWN_CAPTURE_LIMIT = 64;
+// OBTS-SYNC-OWN-001: a longer first-parent walk from local_main to B is unproven.
+const OWN_LINEAGE_WALK_LIMIT = 256;
 const PERIODIC_INVENTORY_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const PERIODIC_FULL_AUDIT_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 const MIGRATED_FULL_AUDIT_DELAY_MS = 24 * 60 * 60 * 1000;
@@ -4937,6 +4941,7 @@ class ObtsObsidianClient {
     };
     const internalPath = (path) => path === ".git" || path.startsWith(".git/") || path === ".obts" || path.startsWith(".obts/");
     if (internalPath(source) && internalPath(destination)) return;
+    await this.carryLastPluginWritesAcrossRename(source, destination);
     if (!isSyncableVaultPath(source) || !isSyncableVaultPath(destination) || source === destination || source.toLowerCase() === destination.toLowerCase()) {
       return await unpaired();
     }
@@ -5559,6 +5564,10 @@ class ObtsObsidianClient {
     await this.mutateStaleProvenance(async (saved) => {
       saved.queued_replacement = { old_commit: commit, old_tree: parsed.tree, new_commit: rebuilt, new_tree: tree,
         local_ref: localRef, base: queue.pending_proposal_base || null };
+      // OBTS-PER-OWN-001: the replacement keeps the original capture.
+      const capture = saved.own_captures.find((c) => c.commit === commit);
+      if (capture) saved.own_captures = [...saved.own_captures.filter((c) => c.commit !== rebuilt),
+        Object.assign({}, capture, { commit: rebuilt })].slice(-OWN_CAPTURE_LIMIT);
       for (const held of saved.held_proposals.filter((h) => h.commit === commit)) {
         held.commit = rebuilt;
         held.replacement = { old_commit: commit, old_tree: parsed.tree, new_commit: rebuilt, new_tree: tree, local_ref: localRef, base: queue.pending_proposal_base || null };
@@ -8854,7 +8863,8 @@ class ObtsObsidianClient {
   async readStaleProvenance() {
     const saved = await readRecoveryJsonStrict(this.fsp, this.staleProvenancePath,
       "stale_provenance_corrupt", "Stale authoring evidence needs explicit recovery.");
-    if (!saved) return { version: 4, horizons: [], obligations: {}, intent: null, accepted_proposal: null, held_proposals: [], queued_replacement: null, rename_pairs: [] };
+    if (!saved) return { version: 5, horizons: [], obligations: {}, intent: null, accepted_proposal: null, held_proposals: [], queued_replacement: null, rename_pairs: [],
+      last_writes: {}, last_write_epoch: null, own_captures: [] };
     const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
     const oid = (value) => typeof value === "string" && /^[0-9a-f]{40}$/u.test(value);
     const paths = (value) => Array.isArray(value) && value.every((p) => typeof p === "string" && isSafeJournalPath(p));
@@ -8866,7 +8876,7 @@ class ObtsObsidianClient {
     const intent = saved.intent;
     const replacement = (r) => object(r) && oid(r.old_commit) && oid(r.old_tree) && oid(r.new_commit) && oid(r.new_tree) &&
       oid(r.local_ref) && nullableOid(r.base);
-    if (!object(saved) || ![1, 2, 3, 4].includes(saved.version) || !Array.isArray(saved.horizons) || saved.horizons.some((h) =>
+    if (!object(saved) || ![1, 2, 3, 4, 5].includes(saved.version) || !Array.isArray(saved.horizons) || saved.horizons.some((h) =>
       !object(h) || !isApplyId(h.apply_id) || !oid(h.base) || !paths(h.touched) || !Number.isFinite(h.expiry) ||
       !(h.held_bases === undefined || object(h.held_bases) && Object.entries(h.held_bases).every(([p, b]) => isSafeJournalPath(p) && oid(b)))) ||
       !object(saved.obligations) || Object.entries(saved.obligations).some(([p, o]) =>
@@ -8897,10 +8907,18 @@ class ObtsObsidianClient {
           oid(h.replacement.new_commit) && oid(h.replacement.new_tree) && h.replacement.new_commit === h.commit &&
           nullableOid(h.replacement.base) && oid(h.replacement.local_ref)))) ||
       !(saved.version < 3 && saved.queued_replacement === undefined || saved.queued_replacement === null || replacement(saved.queued_replacement)) ||
-      !(saved.version < 4 && saved.rename_pairs === undefined || validRenamePairs(saved.rename_pairs))) {
+      !(saved.version < 4 && saved.rename_pairs === undefined || validRenamePairs(saved.rename_pairs)) ||
+      !(saved.version < 5 && saved.last_writes === undefined || object(saved.last_writes) &&
+        Object.entries(saved.last_writes).every(([p, c]) => isSafeJournalPath(p) && oid(c))) ||
+      !(saved.version < 5 && saved.last_write_epoch === undefined || nullableOid(saved.last_write_epoch)) ||
+      !(saved.version < 5 && saved.own_captures === undefined || Array.isArray(saved.own_captures) && saved.own_captures.every((c) =>
+        object(c) && oid(c.commit) && oid(c.capture_parent) && paths(c.horizon_paths)))) {
       throw new ObtsBlockedError("stale_provenance_corrupt", "Stale authoring evidence needs explicit recovery.");
     }
-    saved.version = 4;
+    saved.version = 5;
+    saved.last_writes ??= {};
+    saved.last_write_epoch ??= null;
+    saved.own_captures ??= [];
     saved.accepted_proposal ??= null;
     saved.held_proposals ??= [];
     saved.queued_replacement ??= null;
@@ -8911,6 +8929,9 @@ class ObtsObsidianClient {
   async mutateStaleProvenance(fn) {
     const run = this.staleMutation.then(async () => {
       const saved = await this.readStaleProvenance();
+      // OBTS-PER-OWN-001: every earlier plugin write wrote a commit that the
+      // local_main of the record's creation contains.
+      if (!saved.last_write_epoch) saved.last_write_epoch = (await this.readState()).local_main || null;
       const result = await fn(saved);
       // A protected ref, not just a JSON hash, retains every base's Git closure.
       const bases = new Set([...saved.horizons.map((h) => h.base),
@@ -9068,6 +9089,189 @@ class ObtsObsidianClient {
         const pathBase = this.staleHorizonBase(horizon, p);
         if (!saved.obligations[p]) saved.obligations[p] = { base: pathBase, generation: 0, signature: "uncaptured" };
         else if (await this.isAncestor(pathBase, saved.obligations[p].base)) saved.obligations[p].base = pathBase;
+      }
+      // OBTS-PER-OWN-001: the journal records the target and the touched paths
+      // before the first mutation; this fold runs before the first write, after
+      // the last one and at startup recovery of the journal.
+      if (await this.commitExists(journal.target_main)) await this.recordLastPluginWrites(saved, journal.target_main, touched);
+    });
+  }
+
+  // OBTS-PER-OWN-001: a horizon of a plugin write (an apply, catch-up step or
+  // repair); a retirement handover horizon is bookkeeping.
+  isPluginWriteHorizon(horizon) {
+    return !horizon.apply_id.startsWith("apply_handover_");
+  }
+
+  // OBTS-PER-OWN-001: the commits a path's last plugin writes wrote (entries on
+  // the path, a folder above it or a path below it, and the epoch unless the
+  // path has an entry of its own), or null when nothing proves the last write.
+  lastPluginWrites(saved, filePath) {
+    const entries = Object.entries(saved.last_writes).filter(([p]) => changedPathsConflict(p, filePath)).map(([, commit]) => commit);
+    if (Object.hasOwn(saved.last_writes, filePath)) return [...new Set(entries)];
+    return saved.last_write_epoch ? [...new Set([...entries, saved.last_write_epoch])] : null;
+  }
+
+  // An entry never moves to an older commit: a fold of an older write's
+  // journal after a newer write keeps the newer one.
+  async recordLastPluginWrites(saved, commit, paths) {
+    const older = new Map();
+    for (const p of paths) {
+      const current = saved.last_writes[p];
+      if (current && current !== commit) {
+        if (!older.has(current)) older.set(current, await this.isAncestor(commit, current));
+        if (older.get(current)) continue;
+      }
+      saved.last_writes[p] = commit;
+    }
+    await this.pruneLastPluginWrites(saved);
+  }
+
+  // OBTS-PER-OWN-001 bound: F is the oldest held base (or capture parent of a
+  // recorded own commit) that every other one and local_main descend from, or
+  // local_main when nothing is held. Entries F contains read as the epoch F.
+  async pruneLastPluginWrites(saved) {
+    const localMain = (await this.readState()).local_main;
+    if (!localMain || !saved.last_write_epoch) return;
+    const queue = await this.readQueue();
+    const held = [...new Set([
+      ...Object.values(saved.obligations).map((o) => o.base), ...saved.rename_pairs.map((pair) => pair.base),
+      ...saved.horizons.flatMap((h) => [h.base, ...Object.values(h.held_bases || {})]),
+      ...saved.held_proposals.flatMap((h) => [h.commit, ...Object.values(h.fallbacks)]),
+      saved.intent?.base, queue.pending_proposal_base, queue.pending_upload_base,
+      ...saved.own_captures.map((c) => c.capture_parent)
+    ].filter(Boolean))];
+    let floor = localMain;
+    for (const candidate of held) {
+      if (candidate === floor) continue;
+      if (!(await this.commitExists(candidate))) return;
+      if (await this.isAncestor(candidate, floor)) floor = candidate;
+      else if (!(await this.isAncestor(floor, candidate))) return;
+    }
+    if (!(await this.isAncestor(saved.last_write_epoch, floor))) return;
+    saved.last_write_epoch = floor;
+    const contained = new Map();
+    for (const [p, commit] of Object.entries(saved.last_writes)) {
+      if (!contained.has(commit)) contained.set(commit, await this.isAncestor(commit, floor));
+      if (contained.get(commit)) delete saved.last_writes[p];
+    }
+  }
+
+  // OBTS-PER-OWN-001: the capture record of an own commit, written when the
+  // commit is created and before it is queued.
+  async recordOwnCapture(commit, captureParent) {
+    if (!captureParent) return;
+    await this.mutateStaleProvenance(async (saved) => {
+      const writeHorizons = saved.horizons.filter((h) => this.isPluginWriteHorizon(h));
+      let horizonPaths = [];
+      if (writeHorizons.length) {
+        const tree = await this.listTreeBlobOids(commit);
+        const parent = await this.listTreeBlobOids(captureParent);
+        const footprint = [...new Set([...tree.keys(), ...parent.keys()])].filter((p) => tree.get(p) !== parent.get(p));
+        horizonPaths = footprint.filter((p) => writeHorizons.some((h) => h.touched.some((q) => changedPathsConflict(p, q)))).sort();
+      }
+      saved.own_captures = [...saved.own_captures.filter((c) => c.commit !== commit),
+        { commit, capture_parent: captureParent, horizon_paths: horizonPaths }].slice(-OWN_CAPTURE_LIMIT);
+    });
+  }
+
+  // OBTS-SYNC-OWN-001: T (local_main) when every path of S proves that only this
+  // device's own accepted uploads changed it since B and that no plugin write
+  // or stale editor could have put other bytes there; null keeps B.
+  async ownLineageClaim(saved, localMain, base, paths) {
+    if (!localMain || !base || base === localMain || !paths.length || !(await this.isAncestor(base, localMain))) return null;
+    const overlaps = (p, list) => list.some((q) => changedPathsConflict(p, q));
+    // (b) no write doubt now.
+    const queue = await this.readQueue();
+    if (queue.status === "conflicted" || saved.intent?.outcome === "conflicted" || saved.rename_pairs.some((pair) => pair.blocked_commit)) return null;
+    if (await this.readDurableCatchup()) return null;
+    const journal = await readApplyJournalStrict(this.fsp, this.applyJournalPath);
+    if (journal && paths.some((p) => overlaps(p, this.applyTouchedPaths(journal)))) return null;
+    if (saved.horizons.some((h) => this.isPluginWriteHorizon(h) && paths.some((p) => overlaps(p, h.touched)))) return null;
+    if (saved.held_proposals.some((h) => paths.some((p) => overlaps(p, Object.keys(h.fallbacks))))) return null;
+    // (d) folders. A Git tree holds no empty folder and the device keeps no
+    // canonical folder set per commit, so (a) proves nothing about a folder's
+    // own state. A folder of S claims only while the device holds the folder
+    // state its last apply or reconciliation recorded (the disk matches the
+    // observed folders) and no pending directory intent touches it.
+    const directories = await this.readDirectoryState();
+    const observed = new Set(directories.observed_dirs);
+    for (const p of paths) {
+      const stat = typeof this.adapter.stat === "function" ? await this.adapter.stat(p) : null;
+      const onDisk = stat?.type === "folder";
+      const folder = onDisk || observed.has(p) || directories.pending_intents.some((i) => i.path === p || i.path.startsWith(`${p}/`));
+      if (!folder) continue;
+      if (onDisk !== observed.has(p)) return null;
+      if (directories.pending_intents.some((i) => changedPathsConflict(i.path, p))) return null;
+    }
+    // (a) own lineage on T's first-parent walk down to B.
+    const state = await this.readState();
+    const captures = new Map(saved.own_captures.map((capture) => [capture.commit, capture]));
+    const uploads = [];
+    let commit = localMain;
+    for (let steps = 0; ; steps += 1) {
+      if (steps >= OWN_LINEAGE_WALK_LIMIT || !(await this.commitExists(commit))) return null;
+      const parsed = (await git.readCommit({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, oid: commit })).commit;
+      if (!parsed.parent.length) return null;
+      const first = parsed.parent[0];
+      const tree = await this.listTreeBlobOids(commit);
+      const parent = await this.listTreeBlobOids(first);
+      const differing = [...new Set([...tree.keys(), ...parent.keys()])].filter((q) => tree.get(q) !== parent.get(q));
+      const changed = paths.filter((p) => overlaps(p, differing));
+      if (changed.length) {
+        const ownMerge = parsed.parent.length === 2 && parsed.message.startsWith("obts: merge device changes") &&
+          Boolean(state.device_id) && parsed.message.split("\n").includes(`device_id=${state.device_id}`);
+        const upload = parsed.parent.length === 1 ? commit : ownMerge ? parsed.parent[1] : null;
+        const capture = upload && captures.get(upload);
+        if (!capture) return null;
+        if (upload !== commit) {
+          const uploaded = await this.listTreeBlobOids(upload);
+          if (differing.some((q) => overlaps(q, changed) && tree.get(q) !== uploaded.get(q))) return null;
+        }
+        uploads.push({ capture, changed });
+      }
+      if (first === base || await this.isAncestor(first, base)) break;
+      commit = first;
+    }
+    // (c) no write doubt at the capture of any own upload in range.
+    for (const { capture, changed } of uploads) for (const p of changed) {
+      if (overlaps(p, capture.horizon_paths)) return null;
+      const writes = this.lastPluginWrites(saved, p);
+      if (!writes) return null;
+      for (const written of writes) if (!(await this.isAncestor(written, capture.capture_parent))) return null;
+    }
+    return localMain;
+  }
+
+  // OBTS-SYNC-OWN-001: the records that held B on the claimed paths move to T.
+  moveHeldBasesToClaim(saved, base, claimed, paths) {
+    const onPaths = (p) => paths.some((q) => changedPathsConflict(p, q));
+    for (const [p, obligation] of Object.entries(saved.obligations)) if (onPaths(p) && obligation.base === base) obligation.base = claimed;
+    for (const pair of saved.rename_pairs) if ((onPaths(pair.source_path) || onPaths(pair.destination_path)) && pair.base === base) pair.base = claimed;
+    for (const horizon of saved.horizons.filter((h) => !this.isPluginWriteHorizon(h))) for (const p of horizon.touched.filter(onPaths)) {
+      if (this.staleHorizonBase(horizon, p) !== base) continue;
+      horizon.held_bases ||= {};
+      horizon.held_bases[p] = claimed;
+    }
+  }
+
+  // OBTS-PER-OWN-001: a rename moves bytes without changing their origin, so
+  // both endpoints (and the paths under them) take the newer last write.
+  async carryLastPluginWritesAcrossRename(source, destination) {
+    const saved = await this.readStaleProvenance();
+    if (!Object.keys(saved.last_writes).some((p) => changedPathsConflict(p, source) || changedPathsConflict(p, destination))) return;
+    await this.mutateStaleProvenance(async (current) => {
+      const localMain = (await this.readState()).local_main;
+      const under = (root, p) => p === root ? "" : p.startsWith(`${root}/`) ? p.slice(root.length) : null;
+      const suffixes = new Set(Object.keys(current.last_writes).flatMap((p) =>
+        [under(source, p), under(destination, p)].filter((suffix) => suffix !== null)));
+      for (const suffix of suffixes) {
+        const ends = [`${source}${suffix}`, `${destination}${suffix}`];
+        const [a, b] = ends.map((p) => current.last_writes[p] || current.last_write_epoch);
+        let newer = a && b ? (await this.isAncestor(a, b) ? b : await this.isAncestor(b, a) ? a : localMain) : localMain;
+        if (!newer) newer = a || b;
+        if (!newer) continue;
+        for (const p of ends) current.last_writes[p] = newer;
       }
     });
   }
@@ -9266,9 +9470,20 @@ class ObtsObsidianClient {
     const captures = Object.fromEntries(cohort.map((p) => [p, current.obligations[p].generation]));
     const held = [...new Set([...target.keys(), ...snapshot.entries.keys()])]
       .filter((p) => !cohort.includes(p) && target.get(p) !== snapshot.entries.get(p)?.entry.oid);
+    // OBTS-SYNC-OWN-001: S is every path the cohort commit changes against
+    // targetMain and both endpoints of its pairs; the cohort's own paths go
+    // with it, because their obligations move with the commit's base.
+    const proposed = [...new Set([...target.keys(), ...snapshot.entries.keys()])].filter((p) =>
+      cohort.some((q) => changedPathsConflict(p, q)) && target.get(p) !== snapshot.entries.get(p)?.entry.oid);
+    const claimPaths = [...new Set([...proposed, ...cohort, ...renamePairs.flatMap((pair) => [pair.source_path, pair.destination_path])])].sort();
+    // A first read only gates the work; the claim is decided again inside the
+    // publication of the intent, which keeps B when it no longer holds there.
+    const claimed = await this.ownLineageClaim(current, (await this.readState()).local_main === targetMain ? targetMain : null, base, claimPaths);
+    const claim = claimed ? { to: claimed, paths: claimPaths, confirmed: false } : null;
     const captureId = randomHex(8);
-    const commit = await this.createStaleCohortCommit(targetMain, snapshot, cohort, base, captures, renamePairs, captureId);
+    const commit = await this.createStaleCohortCommit(targetMain, snapshot, cohort, base, captures, renamePairs, captureId, claim);
     if (!commit) return false;
+    if (claim?.confirmed) base = claim.to;
     await this.plugin.flushWatcherHints?.();
     await this.updateQueue(async (q) => Object.assign({}, q, {
       pending_commit: commit, pending_proposal_base: base, pending_rename_pairs: renamePairs.map(({ source_path, destination_path }) => ({ source_path, destination_path })),
@@ -9282,7 +9497,7 @@ class ObtsObsidianClient {
     return true;
   }
 
-  async createStaleCohortCommit(parent, snapshot, paths, base, captures, renamePairs = [], captureId = randomHex(8)) {
+  async createStaleCohortCommit(parent, snapshot, paths, base, captures, renamePairs = [], captureId = randomHex(8), claim = null) {
     await this.verifyLocalPolicySnapshot(snapshot);
     const entries = await this.flattenTree(parent);
     // Partial overlay with structural closure. Do not copy unrelated fresh bytes.
@@ -9299,7 +9514,22 @@ class ObtsObsidianClient {
     // stranded commit even if its identity was not published before the crash.
     await this.mutateStaleProvenance(async (saved) => {
       if (saved.intent && !saved.intent.outcome) throw new ObtsBlockedError("stale_intent_mismatch", "A frozen proposal still owns stale authoring evidence.");
-      saved.intent = { parent, tree, base, captures, rename_pairs: renamePairs, capture_id: captureId, commit: null, outcome: null, main: null };
+      // OBTS-SYNC-OWN-001: the claim is decided on the provenance this
+      // publication writes, and the records that held B move to the claimed
+      // base in it; when the claim no longer holds, B stands and nothing moves.
+      let intentBase = base;
+      let intentPairs = renamePairs;
+      if (claim) {
+        claim.confirmed = (await this.readState()).local_main === claim.to &&
+          await this.ownLineageClaim(saved, claim.to, base, claim.paths) === claim.to;
+        if (claim.confirmed) {
+          this.moveHeldBasesToClaim(saved, base, claim.to, claim.paths);
+          intentBase = claim.to;
+          intentPairs = renamePairs.map((pair) => Object.assign({}, pair, { base: claim.to }));
+        }
+      }
+      saved.intent = { parent, tree, base: intentBase, captures, rename_pairs: intentPairs,
+        capture_id: captureId, commit: null, outcome: null, main: null };
       saved.rename_pairs = saved.rename_pairs.filter((pair) => !renamePairs.some((captured) =>
         captured.source_path === pair.source_path && captured.destination_path === pair.destination_path));
     });
@@ -10497,6 +10727,7 @@ class ObtsObsidianClient {
       commit: { tree, parent: base ? [base] : [], message, author: identity, committer: identity }
     });
     await this.updateRef("refs/heads/local", commit, base);
+    await this.recordOwnCapture(commit, base);
     return commit;
   }
 

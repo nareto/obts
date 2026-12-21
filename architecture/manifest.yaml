@@ -1,5 +1,5 @@
 schema_version: 1
-revision: 104
+revision: 105
 status: current
 updated: 2026-12-21
 authoritative_artifacts:
@@ -24,6 +24,8 @@ formal_models:
     provenance_architecture_revision: 101
     heal_path: architecture/models/formal/OBTSApplyJournalHeal.tla
     heal_architecture_revision: 72
+    own_lineage_path: architecture/models/formal/OBTSOwnLineageClaim.tla
+    own_lineage_architecture_revision: 105
     checks: architecture/models/formal/checks.json
     transition_map: architecture/models/formal/trace/transition-map.json
     refines:
@@ -36,6 +38,8 @@ formal_models:
       - OBTS-SYNC-STALE-001
       - OBTS-SYNC-BASE-001
       - OBTS-SYNC-IMM-001
+      - OBTS-SYNC-OWN-001
+      - OBTS-PER-OWN-001
   - id: OBTS-FM-002
     status: accepted
     path: architecture/models/formal/OBTSDistributedSync.tla

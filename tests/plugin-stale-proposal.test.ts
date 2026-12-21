@@ -1366,8 +1366,11 @@ describe('rename or move into a folder the accepted own commit does not contain'
     await f.core.pullAndApply(true);
     expect((await f.provenance()).rename_pairs).toEqual([]);
     const q = await f.plugin.readQueue();
+    // OBTS-SYNC-OWN-001: only P's unchanged integration lies between P and
+    // local_main on the pair's paths, so the proposal claims local_main.
+    const localMain = (await f.plugin.readState()).local_main;
     const result = await f.core.uploadQueuedCommit(q);
-    expect({ base: q.pending_proposal_base, status: result.status }).toEqual({ base: f.p, status: 'merged' });
+    expect({ base: q.pending_proposal_base, status: result.status }).toEqual({ base: localMain, status: 'merged' });
     expect(await f.canonical(destination)).toBe(continued);
     await expect(f.canonical('note.md')).rejects.toThrow();
     expect(await f.canonical('untouched.md')).toBe('remote unrelated edit\n');
@@ -1416,7 +1419,8 @@ describe('rename or move into a folder the accepted own commit does not contain'
     const f = await moveWhileOwnCommitUploads('folder/note.md');
     await f.core.pullAndApply(true);
     const q = await f.plugin.readQueue();
-    expect(q.pending_proposal_base).toBe(f.p);
+    // OBTS-SYNC-OWN-001: the pair claims local_main, P's unchanged integration.
+    expect(q.pending_proposal_base).toBe((await f.plugin.readState()).local_main);
     const remoteText = kind === 'disjoint' ? LOCAL.replace('first', 'remote first') : LOCAL.replace('local', 'remote local');
     const remote = await f.remote(remoteText);
     const result = await f.core.uploadQueuedCommit(q);
@@ -3270,7 +3274,9 @@ describe('continued authoring after an acknowledged proposal', () => {
     expect((await f.core.uploadQueuedCommit(q)).status).toBe('merged');
     const recorded = (await pair()).base;
     await f.core.pullAndApply(true);
-    expect((await pair()).base).toBe(carried ? p : recorded);
+    // OBTS-SYNC-OWN-001: a carried pair advanced to P claims local_main, P's
+    // unchanged integration, when its cohort is queued.
+    expect((await pair()).base).toBe(carried ? (await f.plugin.readState()).local_main : recorded);
     if (carried) {
       expect(recorded).toBe(c);
       for (let attempt = 0; attempt < 4 && !(await f.plugin.readState()).last_error_code; attempt += 1) {
@@ -4797,5 +4803,524 @@ describe('a catch-up step that carries the device\'s own accepted commit', () =>
       expect(status).toBe('Conflict resolution needed');
       expect(await f.canonical()).toBe(LOCAL);
     }
+  });
+});
+
+// OBTS-PER-OWN-001: the last plugin write into each path and the capture
+// record of each own commit, read by OBTS-SYNC-OWN-001.
+describe('last plugin write and own capture records', () => {
+  const rawProvenance = async (dir: string) => JSON.parse(await readFile(join(dir, '.obts', 'stale-provenance.json'), 'utf8'));
+
+  it('records the target of an apply before its write is visible', async () => {
+    let dir = '';
+    let atWrite: any;
+    vi.spyOn(NodeDataAdapter.prototype, 'writeBinary').mockImplementation(async function (this: NodeDataAdapter, path, bytes) {
+      if (dir && path === 'note.md' && Buffer.from(bytes).toString() === REMOTE && !atWrite) atWrite = await rawProvenance(dir);
+      return nativeWrite.call(this, path, bytes);
+    });
+    const f = await fixture();
+    const c = await f.remote();
+    dir = f.dir;
+    await f.core.pullAndApply(true);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(REMOTE);
+    expect(atWrite.last_writes['note.md']).toBe(c);
+    expect(f.core.lastPluginWrites(await f.provenance(), 'note.md')).toEqual([c]);
+  });
+
+  it('keeps the record across a crash and restart, and startup recovery folds a journal the record missed', async () => {
+    const f = await fixture();
+    const c = await f.remote();
+    f.core.clearApplyState = async () => { throw new Error('crash after C written'); };
+    await expect(f.core.pullAndApply(true)).rejects.toThrow('crash after C');
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(REMOTE);
+    expect((await f.provenance()).last_writes['note.md']).toBe(c);
+    // A crash between the journal and its first fold: the record lacks the write.
+    await f.core.mutateStaleProvenance(async (saved: any) => { saved.last_writes = {}; saved.last_write_epoch = f.m0; });
+    expect(f.core.lastPluginWrites(await f.provenance(), 'note.md')).toEqual([f.m0]);
+    const next = await f.restart();
+    await next.plugin.syncOnce();
+    expect(next.core.lastPluginWrites(await next.core.readStaleProvenance(), 'note.md')).toEqual([c]);
+  });
+
+  it('carries the last write to both endpoints of a rename', async () => {
+    const f = await fixture();
+    const c = await f.remote();
+    await f.core.pullAndApply(true);
+    await f.core.mutateStaleProvenance(async (saved: any) => { saved.last_writes = { 'note.md': c }; saved.last_write_epoch = f.m0; });
+    await f.core.adapter.rename('note.md', 'moved.md');
+    await f.core.recordLocalRenameHint('note.md', 'moved.md');
+    const saved = await f.provenance();
+    expect(saved.last_writes['note.md']).toBe(c);
+    expect(saved.last_writes['moved.md']).toBe(c);
+    expect(f.core.lastPluginWrites(saved, 'moved.md')).toEqual([c]);
+  });
+
+  it('reads a path with no entry as the epoch, set to local_main when the record is first created', async () => {
+    const f = await fixture();
+    const localMain = (await f.plugin.readState()).local_main;
+    await writeFile(join(f.dir, '.obts', 'stale-provenance.json'), JSON.stringify({ version: 4, horizons: [], obligations: {}, intent: null,
+      accepted_proposal: null, held_proposals: [], queued_replacement: null, rename_pairs: [] }));
+    const upgraded = await f.provenance();
+    expect(upgraded.last_write_epoch).toBe(null);
+    expect(f.core.lastPluginWrites(upgraded, 'untouched.md')).toBe(null);
+    await f.core.mutateStaleProvenance(async () => undefined);
+    const saved = await f.provenance();
+    expect(saved).toMatchObject({ version: 5, last_write_epoch: localMain, last_writes: {} });
+    expect(f.core.lastPluginWrites(saved, 'untouched.md')).toEqual([localMain]);
+  });
+
+  it('records an own commit captured without a live write horizon', async () => {
+    const f = await fixture();
+    await writeFile(join(f.dir, 'note.md'), LOCAL);
+    expect((await f.plugin.syncOnce()).status).toBe('Synced');
+    const commit = (await f.plugin.readState()).server_device_ref;
+    const saved = await f.provenance();
+    expect(saved.own_captures.find((entry: any) => entry.commit === commit)).toEqual({ commit, capture_parent: f.m0, horizon_paths: [] });
+  });
+
+  it('records an own commit captured while a write horizon touched its path', async () => {
+    const f = await fixture();
+    const c = await f.remote();
+    await f.core.pullAndApply(true);
+    await f.core.mutateStaleProvenance(async (saved: any) => { for (const h of saved.horizons) h.expiry = Date.now() + HORIZON_LIVE_MS; });
+    await f.core.adapter.write('note.md', LOCAL);
+    await f.core.queueStaleCohort(c, f.m0);
+    const queue = await f.plugin.readQueue();
+    expect(queue.pending_proposal_base).toBe(f.m0);
+    const saved = await f.provenance();
+    expect(saved.own_captures.find((entry: any) => entry.commit === queue.pending_commit))
+      .toEqual({ commit: queue.pending_commit, capture_parent: c, horizon_paths: ['note.md'] });
+  });
+});
+
+// OBTS-SYNC-OWN-001: a proposal whose explicit base is older than local_main
+// claims local_main when only the device's own accepted uploads changed its
+// paths since that base and no plugin write or stale editor could have put
+// other bytes there; anything unproven keeps the base.
+describe('own-lineage base claim', () => {
+  const FIRST = BASE.replace('last', 'own first edit');
+  const SECOND = BASE.replace('last', 'own first edit, typed on');
+  const THIRD = BASE.replace('last', 'own first edit, typed on again');
+  async function syncUntilSettled(f: Awaited<ReturnType<typeof fixture>>) {
+    let status = '';
+    for (let attempt = 0; attempt < 6 && !['Synced', 'Conflict resolution needed'].includes(status); attempt += 1) {
+      status = (await f.plugin.syncOnce()).status;
+    }
+    return status;
+  }
+  async function queueCohort(f: Awaited<ReturnType<typeof fixture>>) {
+    const state = await f.plugin.readState();
+    await f.core.queueStaleCohort(state.local_main, state.server_device_ref);
+    return await f.plugin.readQueue();
+  }
+  // The device's own upload U reaches main as a fast-forward; bookkeeping then
+  // holds the note at the pre-upload base, as the open sequences left it.
+  async function ownUploadUnderOldBookkeeping() {
+    const f = await fixture();
+    await f.core.adapter.write('note.md', FIRST);
+    expect((await f.plugin.syncOnce()).status).toBe('Synced');
+    const u = (await f.plugin.readState()).local_main;
+    expect(u).not.toBe(f.m0);
+    expect(await f.canonical()).toBe(FIRST);
+    await f.core.mutateStaleProvenance(async (saved: any) => {
+      saved.obligations['note.md'] = { base: f.m0, generation: 0, signature: 'uncaptured' };
+    });
+    await f.core.adapter.write('note.md', SECOND);
+    await f.plugin.recordLocalChangeHint(['note.md']);
+    return { f, u };
+  }
+  async function expectOrdinaryNextProposal(f: Awaited<ReturnType<typeof fixture>>, path: string) {
+    expect((await f.provenance()).obligations[path]).toBeUndefined();
+    await f.core.adapter.write(path, THIRD);
+    await f.plugin.recordLocalChangeHint([path]);
+    expect(await queueCohort(f)).toMatchObject({ pending_commit: null });
+    expect(await syncUntilSettled(f)).toBe('Synced');
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+    expect(await f.canonical(path)).toBe(THIRD);
+  }
+
+  it('one writer: an own fast-forward in range lets the proposal claim local_main, and the next proposal is ordinary', async () => {
+    const { f, u } = await ownUploadUnderOldBookkeeping();
+    const q = await queueCohort(f);
+    expect(q.pending_proposal_base).toBe(u);
+    expect((await f.provenance()).obligations['note.md'].base).toBe(u);
+    expect(await syncUntilSettled(f)).toBe('Synced');
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+    expect(await f.canonical()).toBe(SECOND);
+    await expectOrdinaryNextProposal(f, 'note.md');
+  });
+
+  it('one writer: an own server merge in range lets a rename pair claim local_main, and the next proposal is ordinary', async () => {
+    const f = await fixture();
+    await f.remote(BASE, { 'other.md': 'other\n' });
+    await f.core.adapter.write('note.md', FIRST);
+    expect(await syncUntilSettled(f)).toBe('Synced');
+    const merge = (await f.plugin.readState()).local_main;
+    const parsed = (await git.readCommit({ fs: f.core.fs, dir: f.core.vaultDir, gitdir: f.core.gitdir, oid: merge! })).commit;
+    expect(parsed.parent).toHaveLength(2);
+    expect(await f.canonical()).toBe(FIRST);
+    // A rename recorded while the upload was in flight keeps the pre-upload base.
+    await f.core.adapter.rename('note.md', 'moved.md');
+    await f.core.mutateStaleProvenance(async (saved: any) => {
+      saved.rename_pairs.push({ source_path: 'note.md', destination_path: 'moved.md', base: f.m0, generation: 0,
+        events: [{ source_path: 'note.md', destination_path: 'moved.md' }] });
+    });
+    await f.core.adapter.write('moved.md', SECOND);
+    await f.plugin.recordLocalChangeHint(['note.md', 'moved.md']);
+    const q = await queueCohort(f);
+    expect(q.pending_proposal_base).toBe(merge);
+    expect(q.pending_rename_pairs).toEqual([{ source_path: 'note.md', destination_path: 'moved.md' }]);
+    expect(await syncUntilSettled(f)).toBe('Synced');
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+    expect(await f.canonical('moved.md')).toBe(SECOND);
+    await expect(f.canonical('note.md')).rejects.toThrow();
+    await expectOrdinaryNextProposal(f, 'moved.md');
+  });
+
+  // Control (rule 2): another device's change to the note lies between the
+  // base and local_main, so the proposal keeps the base and merges.
+  it('keeps the base when another device\'s commit in range changed the path', async () => {
+    const f = await fixture();
+    await f.core.adapter.write('note.md', FIRST);
+    expect((await f.plugin.syncOnce()).status).toBe('Synced');
+    const u = (await f.plugin.readState()).local_main;
+    const c = await f.remote(FIRST.replace('first', 'remote'));
+    await f.core.adapter.write('note.md', SECOND);
+    await f.core.pullAndApply(true);
+    expect((await f.plugin.readState()).local_main).toBe(c);
+    await markHorizonsExpired(f.core);
+    const q = await queueCohort(f);
+    expect(q.pending_proposal_base).toBe(u);
+    expect(await syncUntilSettled(f)).toBe('Synced');
+    expect(await f.canonical()).toBe(SECOND.replace('first', 'remote'));
+  });
+
+  // Control (rule 2): the capture record proves nothing about an own commit it
+  // does not list, so the proposal keeps the base and ends in a protected conflict.
+  it('keeps the base when the capture record does not cover an own commit in range', async () => {
+    const { f } = await ownUploadUnderOldBookkeeping();
+    await f.core.mutateStaleProvenance(async (saved: any) => { saved.own_captures = []; });
+    expect((await queueCohort(f)).pending_proposal_base).toBe(f.m0);
+    expect(await syncUntilSettled(f)).toBe('Conflict resolution needed');
+    expect(await f.canonical()).toBe(FIRST);
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(SECOND);
+  });
+
+  // Control (rule 2): an own upload captured while a horizon of a plugin write
+  // touched the path may hold bytes an editor saved from before that write.
+  it('keeps the base when an own upload in range was captured under a live write horizon', async () => {
+    const { f } = await ownUploadUnderOldBookkeeping();
+    await f.core.mutateStaleProvenance(async (saved: any) => { for (const c of saved.own_captures) c.horizon_paths = ['note.md']; });
+    expect((await queueCohort(f)).pending_proposal_base).toBe(f.m0);
+  });
+
+  // Control (rule 2): a plugin write into the path that the own upload's
+  // capture parent does not contain (a catch-up pass, a kept-main write-back).
+  it('keeps the base when the last plugin write into the path came after an own upload\'s capture parent', async () => {
+    const { f, u } = await ownUploadUnderOldBookkeeping();
+    await f.core.mutateStaleProvenance(async (saved: any) => { saved.last_writes['note.md'] = u; });
+    expect((await queueCohort(f)).pending_proposal_base).toBe(f.m0);
+  });
+
+  // Control (rule 2): a live horizon of a plugin write on the path.
+  it('keeps the base while a horizon of a plugin write touches the path', async () => {
+    const { f, u } = await ownUploadUnderOldBookkeeping();
+    await f.core.mutateStaleProvenance(async (saved: any) => {
+      saved.horizons.push({ apply_id: `apply_${Date.now()}_0123456789abcdef`, base: u, touched: ['note.md'], expiry: Date.now() + HORIZON_LIVE_MS });
+    });
+    expect((await queueCohort(f)).pending_proposal_base).toBe(f.m0);
+  });
+
+  // A live plugin-write horizon that appears on the path after the first read
+  // but before the intent is published: the claim is decided again there.
+  async function injectWriteHorizonBeforeIntent(f: Awaited<ReturnType<typeof fixture>>, u: string) {
+    const create = f.core.createStaleCohortCommit.bind(f.core);
+    const seen: any[] = [];
+    f.core.createStaleCohortCommit = async (...args: any[]) => {
+      seen.push(args[7]);
+      await f.core.mutateStaleProvenance(async (saved: any) => {
+        saved.horizons.push({ apply_id: `apply_${Date.now()}_0123456789abcdef`, base: u, touched: ['note.md'], expiry: Date.now() + HORIZON_LIVE_MS });
+      });
+      return create(...args);
+    };
+    return seen;
+  }
+
+  it('keeps the base and moves no record when a write horizon appears on the path before the intent is published', async () => {
+    const { f, u } = await ownUploadUnderOldBookkeeping();
+    const seen = await injectWriteHorizonBeforeIntent(f, u!);
+    const q = await queueCohort(f);
+    // The first read had decided to claim; the publication kept B.
+    expect(seen).toEqual([{ to: u, paths: ['note.md'], confirmed: false }]);
+    expect(q.pending_proposal_base).toBe(f.m0);
+    const saved = await f.provenance();
+    expect(saved.intent.base).toBe(f.m0);
+    expect(saved.obligations['note.md'].base).toBe(f.m0);
+  });
+
+  // A proposal that keeps B queues what the code without the decision queues:
+  // the same tree, message, base, pairs and queue fields, the same intent, and
+  // the same obligations, pairs and horizon bases.
+  it.each(['the capture record misses the own commit', 'a write horizon appears before the intent'] as const)(
+    'queues the same proposal and records as without the decision when it keeps the base: %s', async (kind) => {
+      const run = async (decide: boolean) => {
+        const { f, u } = await ownUploadUnderOldBookkeeping();
+        if (kind === 'the capture record misses the own commit') {
+          await f.core.mutateStaleProvenance(async (saved: any) => { saved.own_captures = []; });
+        } else await injectWriteHorizonBeforeIntent(f, u!);
+        if (!decide) f.core.ownLineageClaim = async () => null;
+        // The horizons the earlier syncs left (touching no path) elapse after
+        // 3 s; whether classification drops them depends on host speed, so
+        // both runs drop them before it.
+        await markHorizonsExpired(f.core);
+        const q = await queueCohort(f);
+        const commit = (await git.readCommit({ fs: f.core.fs, dir: f.core.vaultDir, gitdir: f.core.gitdir, oid: q.pending_commit! })).commit;
+        const saved = await f.provenance();
+        const ids = (text: string) => text.replaceAll(f.m0, 'M0').replaceAll(u!, 'U');
+        return ids(JSON.stringify({
+          tree: commit.tree, parent: commit.parent, message: commit.message,
+          queue: { base: q.pending_proposal_base, pairs: q.pending_rename_pairs, expected: q.expected_device_ref, changed: q.changed_paths, status: q.status },
+          intent: { ...saved.intent, capture_id: null, commit: null },
+          obligations: saved.obligations, rename_pairs: saved.rename_pairs,
+          horizons: saved.horizons.map((h: any) => ({ base: h.base, touched: h.touched, held: h.held_bases ?? null }))
+            .sort((a: any, b: any) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
+        }));
+      };
+      const withDecision = await run(true);
+      expect(withDecision).toContain('"base":"M0"');
+      expect(withDecision).toBe(await run(false));
+    });
+});
+
+describe('own-lineage base claim with a stale editor and a second local writer', () => {
+  // Control (rule 2), trace K's shape: an apply writes the note, a second local
+  // program adds a line, the device's own upload is captured while the apply's
+  // horizon still lives, then an editor still holding the pre-apply bytes saves
+  // over the file. The second writer's line stays in main, by a merge or a
+  // protected conflict.
+  it('keeps the second writer\'s text after a stale editor save over an upload captured under a live write horizon', async () => {
+    const f = await fixture();
+    const c = await f.remote();
+    await f.core.pullAndApply(true);
+    await f.core.mutateStaleProvenance(async (saved: any) => { for (const h of saved.horizons) h.expiry = Date.now() + HORIZON_LIVE_MS; });
+    expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(REMOTE);
+    const secondWriter = `${REMOTE}second writer line\n`;
+    await f.core.adapter.write('note.md', secondWriter);
+    await f.core.queueStaleCohort(c, f.m0);
+    const q = await f.plugin.readQueue();
+    const capture = (await f.provenance()).own_captures.find((entry: any) => entry.commit === q.pending_commit);
+    expect(capture.horizon_paths).toEqual(['note.md']);
+    expect((await f.plugin.syncOnce()).status).toBe('Synced');
+    expect(await f.canonical()).toBe(secondWriter);
+    // The stale editor saves the pre-apply bytes with the user's typing.
+    await f.core.adapter.write('note.md', LOCAL);
+    await f.plugin.recordLocalChangeHint(['note.md']);
+    await markHorizonsExpired(f.core);
+    let status = '';
+    for (let attempt = 0; attempt < 6 && !['Synced', 'Conflict resolution needed'].includes(status); attempt += 1) {
+      status = (await f.plugin.syncOnce()).status;
+      await markHorizonsExpired(f.core);
+    }
+    expect(['Synced', 'Conflict resolution needed']).toContain(status);
+    expect(await f.canonical()).toContain('second writer line');
+  });
+});
+
+// OBTS-SYNC-OWN-001 controls for a note inside a folder.
+describe('own-lineage base claim under a folder', () => {
+  const FIRST = 'inner first\n\nmiddle\n\nlast\n';
+  const SECOND = 'inner first, typed on\n\nmiddle\n\nlast\n';
+  async function syncUntilSettled(f: Awaited<ReturnType<typeof fixture>>) {
+    let status = '';
+    for (let attempt = 0; attempt < 6 && !['Synced', 'Conflict resolution needed'].includes(status); attempt += 1) {
+      status = (await f.plugin.syncOnce()).status;
+    }
+    return status;
+  }
+  async function queueCohort(f: Awaited<ReturnType<typeof fixture>>) {
+    const state = await f.plugin.readState();
+    await f.core.queueStaleCohort(state.local_main, state.server_device_ref);
+    return await f.plugin.readQueue();
+  }
+
+  // Control (rule 2): an apply that creates a folder and writes another
+  // device's bytes into a note inside it lists the note itself.
+  it('keeps the base while the horizon of an apply that wrote the note inside a new folder lives', async () => {
+    const f = await fixture();
+    const c = await f.remote(BASE, { 'folder/inner.md': FIRST });
+    await f.core.pullAndApply(true);
+    await f.core.mutateStaleProvenance(async (saved: any) => { for (const h of saved.horizons) h.expiry = Date.now() + HORIZON_LIVE_MS; });
+    const horizon = (await f.provenance()).horizons.find((h: any) => h.touched.includes('folder/inner.md'));
+    expect(horizon).toBeTruthy();
+    await f.core.adapter.write('folder/inner.md', SECOND);
+    await f.core.queueStaleCohort(c, f.m0);
+    const q = await f.plugin.readQueue();
+    expect(q.pending_proposal_base).toBe(f.m0);
+    const capture = (await f.provenance()).own_captures.find((entry: any) => entry.commit === q.pending_commit);
+    expect(capture.horizon_paths).toContain('folder/inner.md');
+    // Both sides added the note at the base: a protected conflict keeps both.
+    expect(await syncUntilSettled(f)).toBe('Conflict resolution needed');
+    expect(await f.canonical('folder/inner.md')).toBe(FIRST);
+    expect(await readFile(join(f.dir, 'folder', 'inner.md'), 'utf8')).toBe(SECOND);
+  });
+
+  // Control (rule 2): another device deleted the folder that holds the note,
+  // so its commit is in range and the proposal keeps the base.
+  it('keeps the base when another device deleted the folder that holds the note', async () => {
+    const f = await fixture();
+    await mkdir(join(f.dir, 'folder'));
+    await writeFile(join(f.dir, 'folder', 'inner.md'), FIRST);
+    expect(await syncUntilSettled(f)).toBe('Synced');
+    const u = (await f.plugin.readState()).local_main;
+    const prior = await f.server.git.getRef(f.vaultId, 'refs/heads/main');
+    const tree = await f.server.git.createTreeFromCommitWithChanges({ vaultId: f.vaultId, sourceCommit: prior!, writes: new Map(), deletes: ['folder/inner.md'] });
+    const c = await f.server.git.createMainCommitFromTree({ vaultId: f.vaultId, tree, parentMain: prior!, subject: 'remote folder delete', body: '', actor: 'fixture' });
+    await f.server.git.updateRef(f.vaultId, 'refs/heads/main', c, prior);
+    await f.server.store.mutate((db: any) => { db.vaults.find((v: any) => v.vault_id === f.vaultId)!.current_main = c; });
+    await f.core.adapter.write('folder/inner.md', SECOND);
+    await f.core.pullAndApply(true);
+    expect((await f.plugin.readState()).local_main).toBe(c);
+    await markHorizonsExpired(f.core);
+    const q = await queueCohort(f);
+    expect(q.pending_proposal_base).toBe(u);
+    const status = await syncUntilSettled(f);
+    expect(['Synced', 'Conflict resolution needed']).toContain(status);
+    expect(await readFile(join(f.dir, 'folder', 'inner.md'), 'utf8')).toBe(SECOND);
+  });
+});
+
+// OBTS-SYNC-OWN-001 (d): a Git tree holds no empty folder, so another device's
+// folder change between B and T is not a blob change and (a) cannot see it.
+// While the device has a pending change to such a folder of the cohort, the
+// proposal keeps B, and the outcome is the one the directory rules give
+// without the decision.
+describe('own-lineage base claim and another device\'s explicit folder change', () => {
+  async function twoDevices() {
+    const root = await mkdtemp(join(tmpdir(), 'obts-own-lineage-folder-'));
+    roots.push(root);
+    const server = await createObtsServer({ dataDir: join(root, 'server'), sessionSecret: 'own-lineage-folder-secret' }, { readiness: { autoStart: false } });
+    servers.push(server);
+    const url = await server.app.listen({ port: 0, host: '127.0.0.1' });
+    const setup = await server.app.inject({ method: 'POST', url: '/api/v1/setup', payload: { username: 'owner', password: 'own-lineage-folder-password' } });
+    const headers = { cookie: setup.headers['set-cookie'], 'x-obts-csrf': setup.json().csrf_token };
+    const vaultId = (await server.app.inject({ method: 'POST', url: '/api/v1/vaults', headers, payload: { display_name: 'Own lineage folders' } })).json().vault_id as string;
+    const pair = async (dir: string, deviceName: string) => {
+      await mkdir(dir, { recursive: true });
+      const plugin = new ObtsPluginClient(dir, { serverUrl: url, deviceName });
+      const connection = await plugin.startOnboarding('fixture');
+      expect((await server.app.inject({ method: 'POST', url: `/api/v1/connections/${connection.connection_id}/approve`, headers,
+        payload: { selection: 'existing_vault', vault_id: vaultId } })).statusCode).toBe(200);
+      const analysis = await plugin.analyzeOnboarding(connection.connection_id, connection.connection_secret);
+      await plugin.finishOnboarding({ connectionId: connection.connection_id, secret: connection.connection_secret, analysis, mode: 'use_server' });
+      return plugin;
+    };
+    const settle = async (plugin: ObtsPluginClient) => {
+      let status = '';
+      for (let cycle = 0; cycle < 6 && !['Synced', 'Conflict resolution needed'].includes(status); cycle += 1) status = (await plugin.syncOnce()).status;
+      return status;
+    };
+    const otherDir = join(root, 'other');
+    const other = await pair(otherDir, 'folder-other');
+    await writeFile(join(otherDir, 'note.md'), BASE);
+    await other.syncOnce({ confirmInitialImport: true });
+    expect(await settle(other)).toBe('Synced');
+    const dir = join(root, 'device');
+    const plugin = await pair(dir, 'folder-device');
+    expect(await settle(plugin)).toBe('Synced');
+    const serverDirectories = async () =>
+      [...((await server.store.snapshot()).directory_state_by_vault[vaultId]?.explicit_dirs ?? [])].sort();
+    const canonical = async (path: string) => {
+      const main = (await server.git.getRef(vaultId, 'refs/heads/main'))!;
+      return (await server.git.readBlobAtPath(vaultId, main, path)).toString();
+    };
+    return { server, other, otherDir, plugin, dir, core: plugin.client as any, settle, serverDirectories, canonical };
+  }
+
+  // kind "delete": the folder is canonical, the other device deletes it and the
+  // device adds a folder inside it. kind "create": the other device creates a
+  // folder the device also created locally, still pending.
+  async function scenario(kind: 'delete' | 'create', decide: boolean) {
+    const f = await twoDevices();
+    if (kind === 'delete') {
+      await mkdir(join(f.otherDir, 'E'));
+      expect(await f.settle(f.other)).toBe('Synced');
+      expect(await f.settle(f.plugin)).toBe('Synced');
+      expect(await f.serverDirectories()).toContain('E');
+    }
+    const b = (await f.plugin.readState()).local_main!;
+    // The device's own upload U, a fast-forward.
+    await writeFile(join(f.dir, 'note.md'), BASE.replace('last', 'own first edit'));
+    expect(await f.settle(f.plugin)).toBe('Synced');
+    const u = (await f.plugin.readState()).local_main!;
+    // The other device's folder change lands between B and T.
+    if (kind === 'delete') await rm(join(f.otherDir, 'E'), { recursive: true });
+    else await mkdir(join(f.otherDir, 'E'));
+    expect(await f.settle(f.other)).toBe('Synced');
+    expect((await f.serverDirectories()).includes('E')).toBe(kind === 'create');
+    await f.core.pullAndApply(true);
+    const t = (await f.plugin.readState()).local_main!;
+    expect(t).not.toBe(u);
+    expect((await f.plugin.readQueue()).pending_commit).toBeFalsy();
+    // The device's own pending change to that folder.
+    await mkdir(join(f.dir, 'E', 'Inner'), { recursive: true });
+    await f.core.reconcileDirectoryState();
+    expect((await f.core.readDirectoryState()).pending_intents.some((i: any) => i.path.startsWith('E'))).toBe(true);
+    // Bookkeeping held at B on the folder and the note, then the next edit.
+    await f.core.mutateStaleProvenance(async (saved: any) => {
+      saved.obligations.E = { base: b, generation: 0, signature: 'uncaptured' };
+      saved.obligations['note.md'] = { base: b, generation: 0, signature: 'uncaptured' };
+      for (const h of saved.horizons) h.expiry = Date.now() - 1;
+    });
+    await writeFile(join(f.dir, 'note.md'), BASE.replace('last', 'own first edit, typed on'));
+    await f.plugin.recordLocalChangeHint(['note.md']);
+    if (!decide) f.core.ownLineageClaim = async () => null;
+    await f.core.queueStaleCohort(t, (await f.plugin.readState()).server_device_ref);
+    const q = await f.plugin.readQueue();
+    const commit = q.pending_commit ? (await git.readCommit({ fs: f.core.fs, dir: f.core.vaultDir, gitdir: f.core.gitdir, oid: q.pending_commit })).commit : null;
+    const saved = await f.core.readStaleProvenance();
+    // Commit ids differ between fixtures: name each commit of local_main's
+    // first-parent history by its depth.
+    const names = new Map<string, string>();
+    for (let commit: string | undefined = t, depth = 0; commit; depth += 1) {
+      names.set(commit, `C${depth}`);
+      commit = (await git.readCommit({ fs: f.core.fs, dir: f.core.vaultDir, gitdir: f.core.gitdir, oid: commit })).commit.parent[0];
+    }
+    const ids = (text: string) => [...names].reduce((out, [commit, name]) => out.replaceAll(commit, name), text);
+    const queued = ids(JSON.stringify({
+      tree: commit?.tree ?? null, message: commit?.message ?? null,
+      queue: { base: q.pending_proposal_base, pairs: q.pending_rename_pairs, changed: q.changed_paths, status: q.status },
+      intent: saved.intent && { ...saved.intent, capture_id: null, commit: null, parent: null },
+      // A folder obligation's signature hashes its pending directory intents'
+      // ids, which carry a time and a random suffix.
+      obligations: Object.fromEntries(Object.entries(saved.obligations).map(([p, o]: [string, any]) =>
+        [p, { ...o, signature: p === 'E' || p.startsWith('E/') ? 'folder' : o.signature }]))
+    }));
+    const status = await f.settle(f.plugin);
+    const outcome = {
+      status,
+      directories: await f.serverDirectories(),
+      note: await f.canonical('note.md'),
+      local: (await f.core.readDirectoryState()).pending_intents.map((i: any) => [i.op, i.path]).sort()
+    };
+    return { f, b, t, q, saved, queued, outcome };
+  }
+
+  it.each(['delete', 'create'] as const)('keeps the base, and the directory outcome, when another device\'s folder %s lies between B and T', async (kind) => {
+    const withDecision = await scenario(kind, true);
+    // The cohort keeps its recorded base: the folder's obligation base, no
+    // newer than B (an earlier apply's horizon on the folder may lower it).
+    const base = withDecision.q.pending_proposal_base;
+    expect(base).not.toBe(withDecision.t);
+    expect(base).toBe(withDecision.saved.obligations.E.base);
+    expect(await withDecision.f.core.isAncestor(base, withDecision.b)).toBe(true);
+    const without = await scenario(kind, false);
+    expect(withDecision.queued).toBe(without.queued);
+    // The folder ends as the directory rules make it without the decision.
+    // The note may differ: once the folder's cohort is queued, a later cohort
+    // holding only the note can claim on its own evidence.
+    expect({ directories: withDecision.outcome.directories, local: withDecision.outcome.local })
+      .toEqual({ directories: without.outcome.directories, local: without.outcome.local });
+    expect(['Synced', 'Conflict resolution needed']).toContain(withDecision.outcome.status);
+    if (withDecision.outcome.status === 'Synced') expect(withDecision.outcome.note).toBe(BASE.replace('last', 'own first edit, typed on'));
   });
 });

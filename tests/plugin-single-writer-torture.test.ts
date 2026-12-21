@@ -1045,6 +1045,9 @@ const suiteCoverage: Record<string, number> = {};
  * it again while the apply of that accepted commit starts: the second rename collapsed the pending
  * pair while the pre-apply upgrade evaluated it, so the pair kept the pre-upload base
  * (OBTS-SYNC-RENAME-001).
+ * Seeds 612 and 627 propose a note at a base older than the writer's own upload that main
+ * integrated since, through a rename pair with an own server merge in range; the own-lineage
+ * claim takes local_main instead (OBTS-SYNC-OWN-001).
  */
 const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = [
   {
@@ -1257,6 +1260,37 @@ const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = 
       { op: 'insert', note: 'N0', frag: 'w528x009', line: 0.7631746775005013, pos: 0.15908731427043676, newLine: false, via: 'disk' },
       { op: 'rename', note: 'N0', name: 'n528x016' },
       { op: 'sync', mode: 'hinted', inject: { point: 'apply-start', steps: [{ op: 'rename', note: 'N0', name: 'n528x018' }] } }
+    ]
+  },
+  {
+    name: 'an own upload merged with another device\'s change elsewhere, then an edit and a move into a folder: the move claims the own merge',
+    seed: 612,
+    steps: [
+      { op: 'create', note: 'N0', folder: '', name: 'n0', frag: 'w612x000' },
+      { op: 'mkdir', folder: 'f3' },
+      { op: 'sync', mode: 'full' },
+      { op: 'move', note: 'N0', folder: '' },
+      { op: 'sync', mode: 'poll' },
+      { op: 'tagAdd', note: 'N0', tag: 't612x006' },
+      { op: 'rmdir', folder: 'f3' },
+      { op: 'sync', mode: 'full', inject: { point: 'after-pull', steps: [{ op: 'tagRemove', note: 'N0', tag: 't612x006' }] } },
+      { op: 'other', frag: 'o612x007' },
+      { op: 'sync', mode: 'poll' },
+      { op: 'insert', note: 'N0', frag: 'w612x009', line: 0.041834870586171746, pos: 0.8648582168389112, newLine: false, via: 'disk' },
+      { op: 'move', note: 'N0', folder: 'f3' }
+    ]
+  },
+  {
+    name: 'a move during the pull of an own upload, own uploads merged with another device\'s changes elsewhere, then an edit and a rename: the rename claims the own merge',
+    seed: 627,
+    steps: [
+      { op: 'create', note: 'N0', folder: '', name: 'n0', frag: 'w627x000' },
+      { op: 'sync', mode: 'hinted', inject: { point: 'after-pull', steps: [{ op: 'move', note: 'N0', folder: 'f1' }] } },
+      { op: 'other', frag: 'o627x005' },
+      { op: 'sync', mode: 'hinted', inject: { point: 'snapshot', steps: [{ op: 'other', frag: 'o627x006' }, { op: 'insert', note: 'N0', frag: 'w627x008', line: 0.6919004109222442, pos: 0.023801779840141535, newLine: false, via: 'disk' }] } },
+      { op: 'sync', mode: 'poll' },
+      { op: 'insert', note: 'N0', frag: 'w627x010', line: 0.04162073461338878, pos: 0.839041962986812, newLine: true, via: 'disk' },
+      { op: 'rename', note: 'N0', name: 'n627x013' }
     ]
   }
 ];

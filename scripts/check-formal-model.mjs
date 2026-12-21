@@ -110,6 +110,9 @@ const requiredChecks = new Map([
   ['fm001-stale-negative-all-or-nothing-identity', 'negative-control'],
   ['fm001-stale-negative-rebind-retry', 'negative-control'],
   ['fm001-stale-negative-replace-oldest-base', 'negative-control'],
+  ...['single-writer', 'single-writer-deep', 'two-device'].map((id) => [`fm001-own-lineage-${id}`, 'positive-safety']),
+  ...['reach-claim', 'reach-ordinary-after-claim'].map((id) => [`fm001-own-lineage-${id}`, 'reachability']),
+  ...['negative-today-records', 'negative-record-lost'].map((id) => [`fm001-own-lineage-${id}`, 'negative-control']),
   ...['same-path', 'disjoint-directory', 'server-recovery-contract', 'bridge-handoff', 'all-actors', 'apply-refinement',
     'directory-baseline-delivered', 'directory-baseline-rebase', 'directory-baseline-intervening', 'directory-baseline-history-lost', 'directory-baseline-historical']
     .map((id) => [`fm002-${id}`, 'positive-safety']),
