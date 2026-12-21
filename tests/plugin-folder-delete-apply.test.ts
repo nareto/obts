@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -312,5 +312,81 @@ describe('a folder the user deletes while the apply writes stays deleted (OBTS-S
     expect(await isDirectory(join(f.dir, 'F'))).toBe(false);
     expect(await f.serverDirectories()).not.toContain('F');
     expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+  });
+});
+
+describe('a pending folder creation never outlives the folder it describes (OBTS-SYNC-DIR-002)', () => {
+  const pendingIntents = async (core: Core) =>
+    (await core.readDirectoryState()).pending_intents.map((intent: any) => [intent.op, intent.path]);
+
+  /** The user renames `n.md` and makes the empty folder `G`; the rename pair proposal leaves `G`'s creation pending. */
+  async function renameAndMakeFolder(f: Awaited<ReturnType<typeof folderFixture>>) {
+    await rename(join(f.dir, 'n.md'), join(f.dir, 'm.md'));
+    await f.plugin.recordLocalRenameHint('n.md', 'm.md');
+    await mkdir(join(f.dir, 'G'));
+    await f.plugin.recordLocalChangeHint(['G']);
+    const applies: Array<{ explicit: string[]; pending: string[] }> = [];
+    const apply = f.core.applyTargetMain.bind(f.core);
+    f.core.applyTargetMain = async (...args: any[]) => {
+      applies.push({ explicit: args[6], pending: (await f.core.readDirectoryState()).pending_intents.map((intent: any) => `${intent.op} ${intent.path}`) });
+      return apply(...args);
+    };
+    return { applies, restore: () => { f.core.applyTargetMain = apply; } };
+  }
+
+  // Seed 600 of the seeded single-writer test: the rename pair proposal has an
+  // explicit base and leaves the folder's create intent pending, the target of
+  // its accepted commit does not list the folder, and the user removes the
+  // folder while that apply writes.
+  it('records the deletion of a new folder the user removes while the apply of an own rename writes, so its creation never reaches the server', async () => {
+    const f = await folderFixture();
+    const watched = await renameAndMakeFolder(f);
+    const hook = deleteFolderWhenApplyWrites(f.core, f.dir, 'G');
+    await f.plugin.syncOnce({ hintedCapture: true });
+    hook.restore();
+    watched.restore();
+    expect(hook.deletions).toEqual(['G']);
+    expect(watched.applies.some((call) => !call.explicit.includes('G') && call.pending.includes('create G'))).toBe(true);
+    expect(await isDirectory(join(f.dir, 'G'))).toBe(false);
+    expect(await pendingIntents(f.core)).toContainEqual(['delete', 'G']);
+    expect(await pendingIntents(f.core)).not.toContainEqual(['create', 'G']);
+    expect(await settle(f.plugin)).toBe('Synced');
+    expect(await isDirectory(join(f.dir, 'G'))).toBe(false);
+    expect(await f.serverDirectories()).not.toContain('G');
+    expect(await f.canonical('m.md')).toBe('note 0\n');
+    expect(await f.canonical('n.md')).toBeNull();
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+  });
+
+  // Controls (rule 2): a folder the user made and kept is still uploaded, and a
+  // folder the apply itself removed under another device's deletion keeps its
+  // pending creation for the server to decide.
+  it('still uploads a new folder the user keeps when the rename pair proposal left its creation pending', async () => {
+    const f = await folderFixture();
+    const watched = await renameAndMakeFolder(f);
+    await f.plugin.syncOnce({ hintedCapture: true });
+    watched.restore();
+    expect(watched.applies.some((call) => !call.explicit.includes('G') && call.pending.includes('create G'))).toBe(true);
+    expect(await isDirectory(join(f.dir, 'G'))).toBe(true);
+    expect(await settle(f.plugin)).toBe('Synced');
+    expect(await isDirectory(join(f.dir, 'G'))).toBe(true);
+    expect(await f.serverDirectories()).toContain('G');
+    expect(await f.canonical('m.md')).toBe('note 0\n');
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+  });
+
+  it('keeps the creation pending when the apply itself removes the new folder under another device\'s deletion of its parent', async () => {
+    const f = await folderFixture();
+    expect(await settle(f.other)).toBe('Synced');
+    expect(await isDirectory(join(f.otherDir, 'F'))).toBe(true);
+    await mkdir(join(f.dir, 'F', 'G'));
+    await f.core.reconcileDirectoryState();
+    expect(await pendingIntents(f.core)).toEqual([['create', 'F/G']]);
+    await rmdir(join(f.otherDir, 'F'));
+    expect(await settle(f.other)).toBe('Synced');
+    expect(await f.serverDirectories()).not.toContain('F');
+    await f.core.pullAndApply(true);
+    expect(await isDirectory(join(f.dir, 'F', 'G'))).toBe(false);
+    expect(await pendingIntents(f.core)).toEqual([['create', 'F/G']]);
   });
 });

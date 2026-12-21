@@ -200,14 +200,16 @@
       "model": "OBTSFolderApply",
       "config": "configs/folder-apply-safety.cfg",
       "kind": "positive-safety",
-      "maximumDepth": 40,
+      "timeoutMs": 180000,
+      "maximumDistinctStates": 2000000,
+      "maximumDepth": 60,
       "baseline": {
-        "generated": 225655,
-        "distinct": 58869,
-        "depth": 25,
-        "minGenerated": 112827,
-        "minDistinct": 29434,
-        "minDepth": 12
+        "generated": 5194307,
+        "distinct": 1183024,
+        "depth": 41,
+        "minGenerated": 2597153,
+        "minDistinct": 591512,
+        "minDepth": 20
       }
     },
     {
@@ -229,6 +231,16 @@
       "expectedInvariant": "NoDeletionKeptDuringApply",
       "requiredWitness": "ApplyWrite",
       "minimumTraceDepth": 4
+    },
+    {
+      "id": "fm002-folder-apply-reach-stale-create",
+      "model": "OBTSFolderApply",
+      "config": "configs/folder-apply-reach-stale-create.cfg",
+      "kind": "reachability",
+      "maximumDepth": 40,
+      "expectedInvariant": "NoStaleCreateDecided",
+      "requiredWitness": "ApplyFinish",
+      "minimumTraceDepth": 8
     },
     {
       "id": "fm002-folder-apply-negative-materialize-all",
@@ -259,6 +271,26 @@
       "expectedInvariant": "TargetFolderPresent",
       "requiredWitness": "ApplyRemoveOwn",
       "minimumTraceDepth": 5
+    },
+    {
+      "id": "fm002-folder-apply-negative-keep-stale-create",
+      "model": "OBTSFolderApply",
+      "config": "configs/folder-apply-negative-keep-stale-create.cfg",
+      "kind": "negative-control",
+      "maximumDepth": 40,
+      "expectedInvariant": "UserFolderDeletionKept",
+      "requiredWitness": "ProposeCreate",
+      "minimumTraceDepth": 10
+    },
+    {
+      "id": "fm002-folder-apply-negative-drop-own-removed-create",
+      "model": "OBTSFolderApply",
+      "config": "configs/folder-apply-negative-drop-own-removed-create.cfg",
+      "kind": "negative-control",
+      "maximumDepth": 40,
+      "expectedInvariant": "UserCreationKept",
+      "requiredWitness": "ApplyRemoveOwn",
+      "minimumTraceDepth": 8
     },
     {
       "id": "fm001-safety",

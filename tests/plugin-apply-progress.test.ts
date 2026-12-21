@@ -120,7 +120,7 @@ describe('mobile post-apply progress', () => {
     await mkdir(join(client.root, 'empty'));
     const initializationLabels: string[] = [];
     client.plugin.updateInitializationProgress = (label: string) => initializationLabels.push(label);
-    await client.core.preserveDirectoryChangesFromTarget(new Map(), [], new Set(), initialization);
+    await client.core.preserveDirectoryChangesFromTarget(new Map(), [], new Set(), initialization, {});
     const labels = initialization ? initializationLabels : client.progress.map(event => event.label);
     expect(labels).toContain('Applying (listing vault files)');
     expect(labels).toContain('Applying (checking directories) 0/1');

@@ -7895,7 +7895,9 @@ class ObtsObsidianClient {
         preservedDirectoryIntents = await this.preserveDirectoryChangesFromTarget(
           targetEntries,
           explicitDirectorySet,
-          residualTombstoneDirectories
+          residualTombstoneDirectories,
+          false,
+          journal
         );
       }
       this.reportOperationProgress("Applying (finishing)", "apply_finalize");
@@ -8157,7 +8159,8 @@ class ObtsObsidianClient {
           targetEntries,
           journal.explicit_directories || [],
           residualTombstoneDirectories,
-          true
+          true,
+          journal
         )
         : [];
       this.plugin.setInitializationStage("Restoring interrupted apply refs", "recovery_refs");
@@ -8406,7 +8409,8 @@ class ObtsObsidianClient {
           targetEntries,
           journal.explicit_directories || [],
           residualTombstoneDirectories,
-          true
+          true,
+          journal
         );
       }
       this.plugin.setInitializationStage("Restoring interrupted apply refs", "recovery_refs");
@@ -13993,7 +13997,7 @@ class ObtsObsidianClient {
     return { status: keptRoots.length > 0 ? "Ahead" : "Synced", main: recovery.target_main };
   }
 
-  async preserveDirectoryChangesFromTarget(targetEntries, explicitDirectories, residualTombstoneDirectories = new Set(), initialization = false) {
+  async preserveDirectoryChangesFromTarget(targetEntries, explicitDirectories, residualTombstoneDirectories, initialization, journal) {
     const report = this.createLocalApplyProgress(initialization, "directory_inventory");
     report("Applying (listing vault files)");
     const previous = await this.readDirectoryState();
@@ -14007,13 +14011,30 @@ class ObtsObsidianClient {
       for (const dirPath of directoryPrefixes(filePath)) expectedDirs.add(dirPath);
     }
     const currentDirSet = new Set(currentDirs);
+    // OBTS-SYNC-DIR-002: this reconciliation resets the observation to the
+    // disk, so it first decides each pending create intent whose folder the
+    // last observation saw and that is absent now: the user removed the folder,
+    // and its deletion replaces the creation. A folder in the pre-apply
+    // inventory under a directory deletion of the apply, or where the target
+    // places a file at its path or an ancestor's, may have been removed by the
+    // apply itself, so its creation stays pending for the server to decide.
+    const previouslyObserved = new Set(previous.observed_dirs);
+    const preApplyDirectories = new Set(journal.pre_apply_directories || []);
+    const ownDeletes = (journal.directory_intents || []).filter((intent) => intent.op === "delete").map((intent) => intent.path);
+    const applyMayHaveRemoved = (dirPath) => preApplyDirectories.has(dirPath) && (
+      ownDeletes.some((ownDelete) => dirPath === ownDelete || dirPath.startsWith(`${ownDelete}/`)) ||
+      [dirPath, ...directoryPrefixes(dirPath)].some((entryPath) => targetEntries.has(entryPath)));
+    const removedCreatedDirs = previous.pending_intents
+      .filter((intent) => intent.op === "create" && !policy.ignores(intent.path, true) &&
+        previouslyObserved.has(intent.path) && !currentDirSet.has(intent.path) && !applyMayHaveRemoved(intent.path))
+      .map((intent) => intent.path);
     const currentDirectoryCtimes = await this.captureDirectoryCreationTimes(currentDirs,
       (completed, total) => report("Applying (checking directories)", completed, total));
     const changes = [
       ...explicitEmptyDirectories(currentDirs, currentFiles)
         .filter((dirPath) => !expectedDirs.has(dirPath) && !residualTombstoneDirectories.has(dirPath))
         .map((dirPath) => ({ op: "create", path: dirPath })),
-      ...topmostDirectories([...expectedDirs].filter((dirPath) => !currentDirSet.has(dirPath)))
+      ...topmostDirectories([...[...expectedDirs].filter((dirPath) => !currentDirSet.has(dirPath)), ...removedCreatedDirs])
         .map((dirPath) => ({ op: "delete", path: dirPath }))
     ];
     const created = await this.createDirectoryIntents(previous, changes);

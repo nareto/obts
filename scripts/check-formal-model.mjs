@@ -148,8 +148,9 @@ const requiredChecks = new Map([
   ...['pruned-serve', 'seeded-serve'].map((id) => [`fm002-directory-checkpoint-reach-${id}`, 'reachability']),
   ...['no-fold', 'stale-fold', 'seed-at-oldest'].map((id) => [`fm002-directory-checkpoint-negative-${id}`, 'negative-control']),
   ['fm002-folder-apply-safety', 'positive-safety'],
-  ...['kept-deletion', 'kept-during-apply'].map((id) => [`fm002-folder-apply-reach-${id}`, 'reachability']),
-  ...['materialize-all', 'plan-only', 'ignore-own-removal'].map((id) => [`fm002-folder-apply-negative-${id}`, 'negative-control']),
+  ...['kept-deletion', 'kept-during-apply', 'stale-create'].map((id) => [`fm002-folder-apply-reach-${id}`, 'reachability']),
+  ...['materialize-all', 'plan-only', 'ignore-own-removal', 'keep-stale-create', 'drop-own-removed-create']
+    .map((id) => [`fm002-folder-apply-negative-${id}`, 'negative-control']),
   ...['safety', 'safety-wide', 'clean-base-safety', 'catchup-safety'].map((id) => [`fm002-delta-${id}`, 'positive-safety']),
   ['fm002-delta-liveness', 'positive-liveness'],
   ...['ref-only', 'deferred', 'untouched', 'inventory-rescue', 'own-deletion-deferred', 'catchup-deletion-deferred'].map((id) => [`fm002-delta-reach-${id}`, 'reachability']),

@@ -1027,7 +1027,10 @@ const suiteCoverage: Record<string, number> = {};
  * the other device writes only its own note. Seeds 116, 73 and 107 (2, 5 and 3 steps) delete a
  * folder whose deletion is not yet on the server when an apply of the writer's own accepted commit
  * still lists it; that apply used to create the folder again (OBTS-SYNC-DIR-002). Seed 268 (2 steps)
- * deletes the folder while that apply writes, after it planned with the folder present.
+ * deletes the folder while that apply writes, after it planned with the folder present. Seed 600
+ * (6 steps) makes the folder after a rename: the rename pair proposal left the folder's creation
+ * pending, the user deleted the folder while the apply of the accepted rename wrote, and the next
+ * proposal used to upload the creation, so the apply of its accepted commit created the folder again.
  * Seed 193 (8 steps) renames a note while a catch-up applies the other device's earlier commit before
  * the one carrying the writer's queued rename; seed 80 (5 steps) edits a note across the same kind
  * of catch-up, whose last step used to keep the base from before the writer's own upload.
@@ -1126,6 +1129,18 @@ const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = 
     name: 'a folder deleted while the apply of the accepted commit that creates it writes: the apply leaves it deleted',
     seed: 268,
     steps: [
+      { op: 'mkdir', folder: 'f2' },
+      { op: 'sync', mode: 'hinted', inject: { point: 'apply-write', steps: [{ op: 'rmdir', folder: 'f2' }] } }
+    ]
+  },
+  {
+    name: 'a folder made after a rename and deleted while the apply of the accepted rename writes: the next proposal carries the deletion, not the creation',
+    seed: 600,
+    steps: [
+      { op: 'create', note: 'N0', folder: '', name: 'n0', frag: 'w600x000' },
+      { op: 'sync', mode: 'full' },
+      { op: 'sync', mode: 'hinted' },
+      { op: 'rename', note: 'N0', name: 'n600x003' },
       { op: 'mkdir', folder: 'f2' },
       { op: 'sync', mode: 'hinted', inject: { point: 'apply-write', steps: [{ op: 'rmdir', folder: 'f2' }] } }
     ]

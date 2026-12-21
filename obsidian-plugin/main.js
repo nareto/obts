@@ -24238,7 +24238,7 @@ var {
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.10";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.11";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -31255,7 +31255,9 @@ var ObtsObsidianClient = class {
         preservedDirectoryIntents = await this.preserveDirectoryChangesFromTarget(
           targetEntries,
           explicitDirectorySet,
-          residualTombstoneDirectories
+          residualTombstoneDirectories,
+          false,
+          journal
         );
       }
       this.reportOperationProgress("Applying (finishing)", "apply_finalize");
@@ -31478,7 +31480,8 @@ var ObtsObsidianClient = class {
         targetEntries,
         journal.explicit_directories || [],
         residualTombstoneDirectories,
-        true
+        true,
+        journal
       ) : [];
       this.plugin.setInitializationStage("Restoring interrupted apply refs", "recovery_refs");
       if (!await this.validateApplyJournalPolicy(journal)) return false;
@@ -31717,7 +31720,8 @@ var ObtsObsidianClient = class {
           targetEntries,
           journal.explicit_directories || [],
           residualTombstoneDirectories,
-          true
+          true,
+          journal
         );
       }
       this.plugin.setInitializationStage("Restoring interrupted apply refs", "recovery_refs");
@@ -36614,7 +36618,7 @@ var ObtsObsidianClient = class {
     await this.fsp.rm(this.directoryRecoveryPath, { force: true });
     return { status: keptRoots.length > 0 ? "Ahead" : "Synced", main: recovery.target_main };
   }
-  async preserveDirectoryChangesFromTarget(targetEntries, explicitDirectories, residualTombstoneDirectories = /* @__PURE__ */ new Set(), initialization = false) {
+  async preserveDirectoryChangesFromTarget(targetEntries, explicitDirectories, residualTombstoneDirectories, initialization, journal) {
     const report = this.createLocalApplyProgress(initialization, "directory_inventory");
     report("Applying (listing vault files)");
     const previous = await this.readDirectoryState();
@@ -36628,13 +36632,18 @@ var ObtsObsidianClient = class {
       for (const dirPath of directoryPrefixes(filePath)) expectedDirs.add(dirPath);
     }
     const currentDirSet = new Set(currentDirs);
+    const previouslyObserved = new Set(previous.observed_dirs);
+    const preApplyDirectories = new Set(journal.pre_apply_directories || []);
+    const ownDeletes = (journal.directory_intents || []).filter((intent) => intent.op === "delete").map((intent) => intent.path);
+    const applyMayHaveRemoved = (dirPath) => preApplyDirectories.has(dirPath) && (ownDeletes.some((ownDelete) => dirPath === ownDelete || dirPath.startsWith(`${ownDelete}/`)) || [dirPath, ...directoryPrefixes(dirPath)].some((entryPath) => targetEntries.has(entryPath)));
+    const removedCreatedDirs = previous.pending_intents.filter((intent) => intent.op === "create" && !policy.ignores(intent.path, true) && previouslyObserved.has(intent.path) && !currentDirSet.has(intent.path) && !applyMayHaveRemoved(intent.path)).map((intent) => intent.path);
     const currentDirectoryCtimes = await this.captureDirectoryCreationTimes(
       currentDirs,
       (completed, total) => report("Applying (checking directories)", completed, total)
     );
     const changes = [
       ...explicitEmptyDirectories(currentDirs, currentFiles).filter((dirPath) => !expectedDirs.has(dirPath) && !residualTombstoneDirectories.has(dirPath)).map((dirPath) => ({ op: "create", path: dirPath })),
-      ...topmostDirectories([...expectedDirs].filter((dirPath) => !currentDirSet.has(dirPath))).map((dirPath) => ({ op: "delete", path: dirPath }))
+      ...topmostDirectories([...[...expectedDirs].filter((dirPath) => !currentDirSet.has(dirPath)), ...removedCreatedDirs]).map((dirPath) => ({ op: "delete", path: dirPath }))
     ];
     const created = await this.createDirectoryIntents(previous, changes);
     const pendingIntents = compactDirectoryIntents([
