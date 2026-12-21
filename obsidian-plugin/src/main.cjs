@@ -139,6 +139,20 @@ const OPERATION_STATUS_HEARTBEAT_MS = 30 * 1000;
 const STATUS_LAG_NOTICE_DELAY_MS = 30 * 1000;
 const STATUS_NOTICE_DURATION_MS = 15 * 1000;
 const INITIALIZATION_STALL_DIAGNOSTIC_MS = 30 * 1000;
+// The status bar shows one steady word while routine syncs follow each other.
+// Quiet lasts four watcher debounces: longer than the gap between two routine
+// syncs while the user keeps typing, so the indicator does not flip between
+// them, and short enough that "Synced" follows soon after the user stops. An
+// operation longer than the stall threshold shows its stage again so a large
+// transfer is not a bare word.
+const STATUS_BAR_QUIET_MS = SYNC_DEBOUNCE_MS * 4;
+const STATUS_BAR_LONG_OPERATION_MS = INITIALIZATION_STALL_DIAGNOSTIC_MS;
+const STATUS_BAR_DETAILED_OPERATIONS = new Set([
+  "Rebuilding from server",
+  "Completing sync setup",
+  "Replacing local vault",
+  "Recovering upload checkpoint"
+]);
 const MOBILE_PACK_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const DESKTOP_GIT_PACK_CACHE_BYTES = 64 * 1024 * 1024;
 const MOBILE_GIT_OBJECT_MEMO_ENTRIES = 50000;
@@ -288,6 +302,13 @@ module.exports = class ObtsPlugin extends Plugin {
     this.syncTimingUnsupported = false;
     this.deviceNameRevision = 0;
     this.currentStatusLabel = null;
+    this.statusBarLastPresentation = null;
+    this.statusBarAttention = null;
+    this.statusBarWork = false;
+    this.statusBarLastWorkAt = 0;
+    this.statusBarQuietTimer = null;
+    this.statusBarDetailedOperation = false;
+    this.statusBarOperationStartedAt = null;
     this.sessionStatusState = null;
     this.statusNeedsRecoveryNotice = false;
     this.degradedStatusTimer = null;
@@ -1238,6 +1259,7 @@ module.exports = class ObtsPlugin extends Plugin {
     this.initializationDiagnosticToken = null;
     if (this.settingTab) this.settingTab.clearOperationRefreshTimer();
     this.clearOperationProgress();
+    this.clearStatusBarQuietTimer();
     this.clearDegradedStatusTimer();
     if (this.syncTimingFlushTimer !== null) {
       window.clearTimeout(this.syncTimingFlushTimer);
@@ -1820,7 +1842,48 @@ module.exports = class ObtsPlugin extends Plugin {
     const presentation = statusPresentation(label);
     const previousBase = statusBaseLabel(this.currentStatusLabel);
     this.currentStatusLabel = presentation.label;
-    if (this.status) this.status.setText(`obts: ${presentation.label}`);
+    this.statusBarLastPresentation = presentation;
+    this.updateStatusBarDisplay(presentation, options);
+    this.handleStatusTransition(previousBase, presentation.base, options.notify !== false);
+  }
+
+  clearStatusBarQuietTimer() {
+    if (this.statusBarQuietTimer !== null) {
+      window.clearTimeout(this.statusBarQuietTimer);
+      this.statusBarQuietTimer = null;
+    }
+  }
+
+  armStatusBarQuietTimer() {
+    this.clearStatusBarQuietTimer();
+    const remaining = Math.max(0, this.statusBarLastWorkAt + STATUS_BAR_QUIET_MS - Date.now());
+    this.statusBarQuietTimer = window.setTimeout(() => {
+      this.statusBarQuietTimer = null;
+      if (this.unloaded || this.syncRunning || this.syncQueued || !this.clientReady) return;
+      if (this.statusBarAttention || this.statusBarDetailedOperation || !this.statusBarWork) return;
+      if (!this.statusBarLastPresentation) return;
+      this.statusBarWork = false;
+      this.renderStatusBarDisplay("Synced", this.statusBarLastPresentation);
+    }, remaining);
+  }
+
+  statusBarLongOperation() {
+    if (!this.syncRunning) return false;
+    if (this.activeOperationSlow) return true;
+    return this.statusBarOperationStartedAt !== null && Date.now() - this.statusBarOperationStartedAt >= STATUS_BAR_LONG_OPERATION_MS;
+  }
+
+  statusBarLongOperationLabel(presentation) {
+    if (presentation.label !== "Synced") return presentation.label;
+    const label = this.activeOperationProgressLabel || presentation.label;
+    return this.activeOperationSlow ? `${label} (taking longer than expected)` : label;
+  }
+
+  renderStatusBarDisplay(displayedLabel, detailPresentation) {
+    const presentation = statusPresentation(displayedLabel);
+    const detailLabel = detailPresentation ? detailPresentation.label : displayedLabel;
+    const title = detailLabel === displayedLabel ? presentation.title : `${displayedLabel}. ${detailLabel}. ${presentation.action}`;
+    if (this.status) this.status.setText(`obts: ${displayedLabel}`);
     for (const element of [this.status, this.mobileStatus]) {
       if (!element) continue;
       if (element.classList) {
@@ -1830,17 +1893,90 @@ module.exports = class ObtsPlugin extends Plugin {
         element.classList.add(`obts-status--${presentation.tone}`);
       }
       if (typeof element.setAttribute === "function") {
-        element.setAttribute("title", presentation.title);
-        element.setAttribute("aria-label", `obts sync status: ${presentation.label}. ${presentation.action}`);
+        element.setAttribute("title", title);
+        element.setAttribute("aria-label", `obts sync status: ${displayedLabel}${detailLabel === displayedLabel ? "" : ` (${detailLabel})`}. ${presentation.action}`);
         element.setAttribute("data-obts-status", presentation.base.toLowerCase().replace(/ /gu, "-"));
       }
     }
-    this.handleStatusTransition(previousBase, presentation.base, options.notify !== false);
+  }
+
+  // The status bar smooths routine stages into one steady word and moves the
+  // stage to the tooltip. Attention states and user-started import/rebuild
+  // operations keep their own text at once; a long operation shows its stage
+  // again. The detailed label remains currentStatusLabel for settings and
+  // device-status reports.
+  updateStatusBarDisplay(presentation, options = {}) {
+    const label = presentation.label;
+    const now = Date.now();
+    const attentionKind = statusBarAttentionKind(label);
+    if (attentionKind) {
+      this.statusBarAttention = { label, persistent: attentionKind === "persistent" };
+      this.statusBarWork = false;
+      this.clearStatusBarQuietTimer();
+      this.renderStatusBarDisplay(label, presentation);
+      return;
+    }
+    if (this.statusBarAttention) {
+      const persistentLatch = this.statusBarAttention.persistent;
+      const endsAtOnce = Boolean(options.authoritative) || label === "Synced" || label === "Not paired";
+      if (endsAtOnce || (!persistentLatch && !this.syncRunning && !options.refresh)) this.statusBarAttention = null;
+    }
+    if (this.statusBarAttention) {
+      this.renderStatusBarDisplay(this.statusBarAttention.label, presentation);
+      return;
+    }
+    if (this.statusBarDetailedOperation) {
+      this.statusBarWork = false;
+      this.clearStatusBarQuietTimer();
+      this.renderStatusBarDisplay(label, presentation);
+      return;
+    }
+    if (isStatusBarRoutineWorkLabel(label)) {
+      this.statusBarWork = true;
+      this.statusBarLastWorkAt = now;
+      this.clearStatusBarQuietTimer();
+      if (this.statusBarLongOperation()) this.renderStatusBarDisplay(label, presentation);
+      else this.renderStatusBarDisplay("Syncing", presentation);
+      if (!this.syncRunning) this.armStatusBarQuietTimer();
+      return;
+    }
+    if (label === "Synced") {
+      if (this.syncRunning || this.syncQueued) {
+        this.statusBarWork = true;
+        this.statusBarLastWorkAt = now;
+        this.clearStatusBarQuietTimer();
+        if (this.statusBarLongOperation()) this.renderStatusBarDisplay(this.statusBarLongOperationLabel(presentation), presentation);
+        else this.renderStatusBarDisplay("Syncing", presentation);
+        return;
+      }
+      if (this.statusBarWork) {
+        if (now - this.statusBarLastWorkAt >= STATUS_BAR_QUIET_MS) {
+          this.statusBarWork = false;
+          this.clearStatusBarQuietTimer();
+          this.renderStatusBarDisplay("Synced", presentation);
+        } else {
+          this.armStatusBarQuietTimer();
+          this.renderStatusBarDisplay("Syncing", presentation);
+        }
+        return;
+      }
+      this.clearStatusBarQuietTimer();
+      this.renderStatusBarDisplay("Synced", presentation);
+      return;
+    }
+    this.statusBarWork = false;
+    this.clearStatusBarQuietTimer();
+    this.renderStatusBarDisplay(label, presentation);
+  }
+
+  refreshStatusBarDisplay() {
+    if (this.unloaded || !this.statusBarLastPresentation) return;
+    this.updateStatusBarDisplay(this.statusBarLastPresentation, { refresh: true });
   }
 
   setPersistedStatus(state, options = {}) {
     if (state) this.sessionStatusState = state;
-    this.setStatus(this.persistedStatusLabel(state), options);
+    this.setStatus(this.persistedStatusLabel(state), Object.assign({}, options, { authoritative: true }));
   }
 
   /**
@@ -2633,6 +2769,9 @@ module.exports = class ObtsPlugin extends Plugin {
       }
     });
     this.syncRunning = true;
+    this.statusBarOperationStartedAt = startedAt;
+    this.statusBarDetailedOperation = trigger === "user" && STATUS_BAR_DETAILED_OPERATIONS.has(initialLabel);
+    this.clearStatusBarQuietTimer();
     this.activeOperationProgressLabel = initialLabel;
     this.activeOperationDiagnosticPoint = null;
     this.activeOperationSlow = false;
@@ -2671,6 +2810,9 @@ module.exports = class ObtsPlugin extends Plugin {
       if (lease && typeof lease.resolveCompletion === "function") lease.resolveCompletion();
     }
     this.syncRunning = false;
+    this.statusBarOperationStartedAt = null;
+    this.statusBarDetailedOperation = false;
+    this.refreshStatusBarDisplay();
     this.scheduleStaleProvenanceSettle();
   }
 };
@@ -11211,7 +11353,7 @@ class ObtsObsidianClient {
     if (vaultStatus === "blocked_integrity") {
       if (state.last_error_code !== "blocked_integrity") {
         await this.markBlocked("blocked_integrity");
-        this.plugin.setStatus((await this.readState()).status_label, { notify: false });
+        this.plugin.setStatus((await this.readState()).status_label, { notify: false, authoritative: true });
       }
       if (throwIfBlocked) {
         throw new ObtsTransportError(409, "blocked_integrity", "Vault persistent state failed integrity checks.");
@@ -11228,7 +11370,7 @@ class ObtsObsidianClient {
       this.plugin.syncQueued = true;
       if (typeof this.plugin.clearTransientSyncFailures === "function") this.plugin.clearTransientSyncFailures();
       const resumedState = await this.readState();
-      this.plugin.setStatus(resumedState.status_label, { notify: false });
+      this.plugin.setStatus(resumedState.status_label, { notify: false, authoritative: true });
       if (typeof this.plugin.scheduleQueuedSync === "function") this.plugin.scheduleQueuedSync(0);
     }
     return true;
@@ -16829,7 +16971,7 @@ function statusPresentation(label) {
   const action = base === "Conflict resolution needed" ? "Click to open the conflict dashboard." : "Click to open obts settings for details.";
   let tone = "neutral";
   if (base === "Synced") tone = "success";
-  else if (["Checking", "Verifying contents", "Preparing upload", "Uploading", "Applying", "Merging", "Server retrying", "Repairing baseline", "Finishing update", "Waiting for operation", "Paused"].includes(base)) tone = "active";
+  else if (["Syncing", "Checking", "Verifying contents", "Preparing upload", "Uploading", "Applying", "Merging", "Server retrying", "Repairing baseline", "Finishing update", "Waiting for operation", "Paused"].includes(base)) tone = "active";
   else if (["Ahead", "Behind", "Offline", "Out of sync"].includes(base)) tone = "warning";
   else if (["Conflict resolution needed", "Out of sync — file exceeds upload limit", "Out of sync — upload limit exceeded", "Out of sync — local recovery required", "Out of sync — file names need repair", "Blocked", "Server repair required", "Integrity failure", "Recovery required", "Restart required"].includes(base)) tone = "danger";
   return {
@@ -16839,6 +16981,18 @@ function statusPresentation(label) {
     action,
     title: `${normalized}. ${action}`
   };
+}
+
+function statusBarAttentionKind(label) {
+  const base = statusBaseLabel(label);
+  if (isPersistentAttentionStatus(base) || label === "Out of sync" || label.startsWith("Out of sync ")) return "persistent";
+  if (label === "Offline" || label === "Paused" || label === "Server retrying" || label.startsWith("Checking (server unavailable")) return "transient";
+  return null;
+}
+
+function isStatusBarRoutineWorkLabel(label) {
+  if (/^(?:Downloaded \d+ (?:sync|onboarding) chunks(?: · .*)?|Verified \d+ transferred file records)$/u.test(label)) return true;
+  return ["Checking", "Verifying contents", "Preparing upload", "Uploading", "Merging", "Applying", "Finishing update", "Ahead", "Behind"].includes(statusBaseLabel(label));
 }
 
 function statusAttentionMessage(base) {

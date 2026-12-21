@@ -445,17 +445,21 @@ describe('mobile plugin artifact', () => {
     (plugin as any).setStatus('Not paired');
 
     const initialNoticeCount = notices.length;
+    // Routine progress stays one steady "Syncing" on the status bar; the fine
+    // stage remains in the tooltip and the settings status row.
     (plugin as any).setStatus('Checking 3/5');
-    expect(statusItem.text).toBe('obts: Checking 3/5');
-    expect(statusItem.attributes['data-obts-status']).toBe('checking');
+    expect(statusItem.text).toBe('obts: Syncing');
+    expect(statusItem.attributes['data-obts-status']).toBe('syncing');
+    expect(statusItem.attributes.title).toContain('Checking 3/5');
     (plugin as any).setStatus('Uploading 2/4');
-    expect(statusItem.text).toBe('obts: Uploading 2/4');
+    expect(statusItem.text).toBe('obts: Syncing');
+    expect(statusItem.attributes.title).toContain('Uploading 2/4');
     expect(statusItem.classes).toContain('obts-status');
     expect(statusItem.classes).toContain('obts-status--active');
-    expect(statusItem.attributes['data-obts-status']).toBe('uploading');
+    expect(statusItem.attributes['data-obts-status']).toBe('syncing');
     expect(ribbonItem.classes).toContain('obts-ribbon-status');
     expect(ribbonItem.classes).toContain('obts-status--active');
-    expect(ribbonItem.attributes['data-obts-status']).toBe('uploading');
+    expect(ribbonItem.attributes['data-obts-status']).toBe('syncing');
     (plugin as any).setStatus('Conflict resolution needed');
     expect(statusItem.classes).toContain('obts-status--danger');
     expect(statusItem.attributes.title).toContain('conflict dashboard');
@@ -1426,6 +1430,9 @@ describe('mobile plugin artifact', () => {
     (plugin as any).reportOperationStall = async (phase: { phaseId: string; observation: string }) => {
       phaseObservations.push({ phaseId: phase.phaseId, observation: phase.observation });
     };
+    // The server reports the vault active again, so the earlier attention label
+    // has ended before this operation's progress is observed.
+    (plugin as any).setStatus('Synced');
     expect((plugin as any).beginSync('Sync now')).toBe(true);
     (plugin as any).setOperationProgress('Applying 1/2', 'apply_write');
     expect((plugin as any).operationDetails()).toMatchObject({
@@ -1436,7 +1443,10 @@ describe('mobile plugin artifact', () => {
     });
     expect((plugin as any).operationStatusHeartbeatTimer).not.toBeNull();
     expect((plugin as any).isSyncInProgress()).toBe(true);
-    expect(statusItem.text).toBe('obts: Applying 1/2');
+    // A short routine operation shows the steady word; its stage is in the tooltip
+    // until the long-operation threshold shows it in the bar again.
+    expect(statusItem.text).toBe('obts: Syncing');
+    expect(statusItem.attributes.title).toContain('Applying 1/2');
     const timersBeforeProgress = operationTimerCallbacks.slice();
     const phaseId = (plugin as any).activeMeasuredPhase.phaseId;
     (plugin as any).setOperationProgress('Applying 2/2', 'apply_write');

@@ -39,6 +39,7 @@ export const pluginTests = [
   'tests/plugin-apply-tail-cost.test.ts',
   'tests/plugin-committed-tail-racy-clean.test.ts',
   'tests/plugin-settings-status.test.ts',
+  'tests/plugin-status-bar-steady.test.ts',
   'tests/plugin-sync-timing-flush.test.ts',
   'tests/plugin-request-deadline.test.ts',
   'tests/plugin-adapter-write-gate.test.ts',
