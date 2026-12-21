@@ -2,7 +2,7 @@
 EXTENDS Naturals, FiniteSets, TLC
 
 (***************************************************************************
-FM001/FM002 focused provenance companion, architecture revisions 36, 62, 92 and 93.
+FM001/FM002 focused provenance companion, architecture revisions 36, 62, 92, 93 and 99.
 Refines OBTS-SAF-002, OBTS-SAF-005, OBTS-SYNC-STALE-001,
 OBTS-SYNC-BASE-001, OBTS-SYNC-IMM-001, OBTS-PER-STALE-001. Four paths:
 p touched/stale, q inherited/known fresh revert, u untouched/fresh,
@@ -24,7 +24,7 @@ No fair delivery/liveness or actual implementation conformance is claimed.
 CONSTANTS Scenario, WrongBase, ClearAtCleanup, NullRetry, MixFresh,
           OlderBaseDiff, AllOrNothingIdentity, RebindRetry, ReplaceOldBase
 ASSUME Scenario \in {"disjoint", "overlap", "binary", "delete", "identical",
-                   "mixed-binary", "mixed-delete", "later-apply", "handover", "ack", "noop", "held", "held-repair", "footprint"}
+                   "mixed-binary", "mixed-delete", "later-apply", "handover", "ack", "noop", "held", "held-repair", "footprint", "cohort-folder"}
 ASSUME WrongBase \in BOOLEAN /\ ClearAtCleanup \in BOOLEAN
 ASSUME NullRetry \in BOOLEAN /\ MixFresh \in BOOLEAN
 ASSUME OlderBaseDiff \in BOOLEAN /\ AllOrNothingIdentity \in BOOLEAN
@@ -68,9 +68,9 @@ Init == r = [stage |-> IF Scenario = "handover" THEN "result" ELSE IF Scenario =
   postRestartRetry |-> FALSE, postRestartIntegrated |-> FALSE, restartCommit |-> 0,
   authored |-> {}, identities |-> {}, divergent |-> {}, integrationBefore |-> [x \in Paths |-> Value("absent", {})],
   laterApplied |-> FALSE, laterProposal |-> FALSE, newerBaseP |-> {}, ackKind |-> None, ackBase |-> None, retirementBase |-> None, heldKind |-> None, heldBase |-> None, heldFallback |-> M0, heldIdentity |-> "P", heldOlder |-> FALSE, heldResult |-> None, heldAssociation |-> TRUE, heldPin |-> None, heldRepaired |-> FALSE, heldRecordedMain |-> M0,
-  fpKind |-> None, fpLive |-> FALSE]
+  fpKind |-> None, fpLive |-> FALSE, cfKind |-> None, cfSettled |-> {}]
 
-Run == r.running /\ Scenario \notin {"handover", "ack", "noop", "held", "held-repair", "footprint"}
+Run == r.running /\ Scenario \notin {"handover", "ack", "noop", "held", "held-repair", "footprint", "cohort-folder"}
 Save(kind) ==
   /\ Run /\ r.generation = 0
   /\ (r.journal \/ r.horizon) /\ "p" \in r.touched
@@ -335,6 +335,63 @@ FootprintOwnEchoNoFalseConflict == Scenario = "footprint" /\ r.stage = "done" /\
 FootprintForeignWriteNotLost == Scenario = "footprint" /\ r.stage = "done" /\ r.fpKind = "foreign-write" =>
   FpFirst.conflict /\ FpFirst.result = "server"
 NoOwnEchoFootprint == ~(Scenario = "footprint" /\ r.stage = "done" /\ r.fpKind = "own-echo" /\ r.fpLive)
+\* Revision 99 cohort-folder projection. P, accepted at recorded base B, moved a
+\* note from n inside folder d to m outside it; P's intent captured n, m and the
+\* folder d, which the move left empty, all at B. The acknowledgement decides
+\* which of P's cohort paths settle; then the user moves the note back to n
+\* and edits it, and the device proposes n and the absence of m at C if no path
+\* of the note kept its obligation, else at the kept base (sticky evidence).
+\* Kinds: "own" single writer; "older-same" an obligation on n at a base O
+\* older than B; "other-cohort" d's obligation is not P's unchanged capture;
+\* "rebased" a live horizon touches d (and so n) after P's capture; in those
+\* three the device's n may be a late save derived from older bytes. In
+\* "foreign-note" another device changed the note at m after P, so C differs
+\* from P on m. Values: O[n]="old", B[n]="typed", P[m]=C[m]="typed" or "server".
+\* OlderBaseDiff is the pre-revision-99 rule: the cohort is P's changed files
+\* only and every overlapping obligation of another path is older evidence.
+\* ClearAtCleanup settles every carried path whatever the evidence; WrongBase
+\* settles a path C does not carry.
+CfPaths == {"n", "d", "m"}
+CfKinds == {"own", "older-same", "other-cohort", "rebased", "foreign-note"}
+CfOwnOverlap(x) == CASE x = "n" -> {"d"} [] x = "d" -> {"n"} [] OTHER -> {}
+CfCarried(kind, x) == WrongBase \/ ~(kind = "foreign-note" /\ x = "m")
+CfBlocked(kind, x) ==
+  \/ kind = "older-same" /\ x = "n"
+  \/ kind = "other-cohort" /\ x \in {"d", "n"}
+  \/ kind = "rebased" /\ x \in {"d", "n"}
+CfEligible(kind) == {x \in CfPaths : CfCarried(kind, x) /\ (ClearAtCleanup \/ ~CfBlocked(kind, x))}
+CfClosed(S) == \A x \in S : CfOwnOverlap(x) \subseteq S
+\* The largest set of eligible paths whose own overlapping captures settle too.
+CfSettle(kind) ==
+  IF OlderBaseDiff THEN {x \in CfEligible(kind) \ {"d"} : CfOwnOverlap(x) = {}}
+  ELSE IF ClearAtCleanup THEN CfEligible(kind)
+  ELSE CHOOSE S \in SUBSET CfEligible(kind) : CfClosed(S) /\
+    \A T \in SUBSET CfEligible(kind) : CfClosed(T) => T \subseteq S
+AcknowledgeFolderCohort ==
+  /\ r.running /\ Scenario = "cohort-folder" /\ r.stage = "plan"
+  /\ \E kind \in CfKinds :
+    r' = [r EXCEPT !.stage = "done", !.cfKind = kind, !.cfSettled = CfSettle(kind)]
+CfLate == r.cfKind \in {"older-same", "other-cohort", "rebased"}
+CfClaimed == IF CfPaths \subseteq r.cfSettled THEN "C" ELSE IF r.cfKind = "older-same" THEN "O" ELSE "B"
+CfMain(x) == IF x = "n" THEN "absent" ELSE IF r.cfKind = "foreign-note" THEN "server" ELSE "typed"
+CfBase(x) == CASE CfClaimed = "C" -> CfMain(x)
+  [] x = "n" -> IF CfClaimed = "O" THEN "old" ELSE "typed"
+  [] OTHER -> "absent"
+CfDevice(x) == IF x = "m" THEN "absent" ELSE IF CfLate THEN "late" ELSE "continued"
+CfPathConflict(x) == CfMain(x) # CfBase(x) /\ CfDevice(x) # CfBase(x) /\ CfMain(x) # CfDevice(x)
+CfConflict == \E x \in {"n", "m"} : CfPathConflict(x)
+CfResult(x) == IF CfConflict \/ CfDevice(x) = CfBase(x) THEN CfMain(x) ELSE CfDevice(x)
+\* Moving the note back into the folder it left and editing it merges.
+CohortFolderOwnMoveBackNoConflict == Scenario = "cohort-folder" /\ r.stage = "done" /\ r.cfKind = "own" =>
+  ~CfConflict /\ CfResult("n") = "continued" /\ CfResult("m") = "absent"
+\* Older or independent evidence, or a re-base, keeps the base: a late save
+\* surfaces a conflict and never silently drops P's moved bytes.
+CohortFolderDoubtNotLost == Scenario = "cohort-folder" /\ r.stage = "done" /\ CfLate =>
+  CfConflict /\ CfResult("m") = "typed"
+\* Another device's change to the note after P is merged or protected.
+CohortFolderForeignNoteNotLost == Scenario = "cohort-folder" /\ r.stage = "done" /\ r.cfKind = "foreign-note" =>
+  "server" \in {CfResult("n"), CfResult("m")}
+NoOwnFolderCohortSettlement == ~(Scenario = "cohort-folder" /\ r.stage = "done" /\ r.cfKind = "own" /\ r.cfSettled = CfPaths)
 \* Rebuild holds a later same-line edit on P's recorded footprint. Independent
 \* older evidence cannot be upgraded. Durable identity/fallback survive a crash.
 PrepareOriginalPins ==
@@ -448,7 +505,7 @@ Next == PreMutationSave \/ GateQueuedSave \/ PostApplyFlush \/ ApplyMutation
   \/ RejectDifferentRetryBase \/ IntegrateThreeWay \/ ApplySettledContent \/ HandoverPendingConflict \/ LaterApplyDefersSticky \/ RecaptureLatestSticky
   \/ SettleFreshSequentially \/ Finish \/ Crash \/ Restart
   \/ RetirementPublication \/ LateRetirementSave \/ NoopSettlement \/ AcknowledgeProposal
-  \/ ApplyOwnAcceptedFootprint
+  \/ ApplyOwnAcceptedFootprint \/ AcknowledgeFolderCohort
   \/ PrepareOriginalPins \/ AdvanceHeldCanonical \/ CorruptCompanion \/ RepairCompanion \/ HeldCrash \/ HoldPDerived \/ ReplaceHeldP \/ SettleHeldP \/ ProposeHeldP
   \/ (r.stage \in {"ready", "done"} /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
@@ -545,6 +602,7 @@ CompanionActions == {
   "NoopSettlement",
   "AcknowledgeProposal",
   "ApplyOwnAcceptedFootprint",
+  "AcknowledgeFolderCohort",
   "PrepareOriginalPins",
   "AdvanceHeldCanonical",
   "CorruptCompanion",

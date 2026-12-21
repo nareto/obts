@@ -1030,6 +1030,9 @@ const suiteCoverage: Record<string, number> = {};
  * Seed 193 (8 steps) renames a note while a catch-up applies the other device's earlier commit before
  * the one carrying the writer's queued rename; seed 80 (5 steps) edits a note across the same kind
  * of catch-up, whose last step used to keep the base from before the writer's own upload.
+ * Seeds 242, 238, 321 and 241 (8, 7, 9 and 9 steps) move a note out of a folder and later back into
+ * it: the obligations the accepted move out left on the note's old path and on the folder it emptied
+ * used to survive, so the move back claimed the base from before that move (OBTS-SYNC-STALE-001).
  */
 const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = [
   {
@@ -1136,6 +1139,63 @@ const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = 
       ] } },
       { op: 'sync', mode: 'poll' },
       { op: 'insert', note: 'N0', frag: 'w80x013', line: 0.339076888281852, pos: 0.5437360575888306, newLine: true, via: 'editor' }
+    ]
+  },
+  {
+    name: 'a note moved into a folder, out to another folder, back into the first and edited: the obligations the move out left on the note and its folder survive the acceptance',
+    seed: 242,
+    steps: [
+      { op: 'create', note: 'N0', folder: '', name: 'n0', frag: 'w242x000' },
+      { op: 'sync', mode: 'hinted' },
+      { op: 'move', note: 'N0', folder: 'f1' },
+      { op: 'sync', mode: 'full' },
+      { op: 'move', note: 'N0', folder: 'f2' },
+      { op: 'sync', mode: 'full' },
+      { op: 'move', note: 'N0', folder: 'f1' },
+      { op: 'insert', note: 'N0', frag: 'w242x018', line: 0.5586423792410642, pos: 0.1019726493395865, newLine: false, via: 'disk' }
+    ]
+  },
+  {
+    name: 'a note created in a folder, moved out and edited, then moved back into that folder: the move out\'s obligations on the note and its folder survive the acceptance',
+    seed: 238,
+    steps: [
+      { op: 'sync', mode: 'hinted' },
+      { op: 'create', note: 'N238x004', folder: 'f1', name: 'n238x005', frag: 'w238x006' },
+      { op: 'sync', mode: 'hinted' },
+      { op: 'move', note: 'N238x004', folder: 'f3' },
+      { op: 'sync', mode: 'hinted' },
+      { op: 'insert', note: 'N238x004', frag: 'w238x011', line: 0.41870236746035516, pos: 0.9445506420452148, newLine: true, via: 'editor' },
+      { op: 'move', note: 'N238x004', folder: 'f1' }
+    ]
+  },
+  {
+    name: 'a note moved into a folder and edited, moved out to the top folder, then text deleted and moved back: the move out\'s obligations survive the acceptance',
+    seed: 321,
+    steps: [
+      { op: 'create', note: 'N0', folder: '', name: 'n0', frag: 'w321x000' },
+      { op: 'sync', mode: 'hinted' },
+      { op: 'move', note: 'N0', folder: 'f1' },
+      { op: 'insert', note: 'N0', frag: 'w321x012', line: 0.4895657792221755, pos: 0.2059372898656875, newLine: false, via: 'disk' },
+      { op: 'sync', mode: 'full' },
+      { op: 'move', note: 'N0', folder: '' },
+      { op: 'sync', mode: 'full' },
+      { op: 'delete', note: 'N0', frag: 'w321x012', via: 'disk' },
+      { op: 'move', note: 'N0', folder: 'f1' }
+    ]
+  },
+  {
+    name: 'a move injected before an upload, a second note created in the folder the first one left, then edits and a tag: the move out\'s obligations survive the acceptance',
+    seed: 241,
+    steps: [
+      { op: 'create', note: 'N241x006', folder: 'f1', name: 'n241x007', frag: 'w241x008' },
+      { op: 'sync', mode: 'full' },
+      { op: 'tagAdd', note: 'N241x006', tag: 't241x013' },
+      { op: 'sync', mode: 'hinted', inject: { point: 'pre-upload', steps: [{ op: 'move', note: 'N241x006', folder: 'f2' }] } },
+      { op: 'create', note: 'N241x019', folder: 'f1', name: 'n241x020', frag: 'w241x021' },
+      { op: 'sync', mode: 'full' },
+      { op: 'insert', note: 'N241x019', frag: 'w241x027', line: 0.4825207442045212, pos: 0.05666507314890623, newLine: false, via: 'disk' },
+      { op: 'sync', mode: 'full' },
+      { op: 'tagAdd', note: 'N241x030', tag: 't241x034' }
     ]
   }
 ];

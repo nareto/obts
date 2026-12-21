@@ -3061,6 +3061,20 @@
             "tests/plugin-stale-proposal.test.ts:2613-2701"
           ]
         },
+        "AcknowledgeFolderCohort": {
+          "contracts": [
+            "OBTS-SAF-002",
+            "OBTS-SYNC-STALE-001",
+            "OBTS-SYNC-BASE-001"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:7254-7310",
+            "obsidian-plugin/src/main.cjs:7389-7416"
+          ],
+          "tests": [
+            "tests/plugin-stale-proposal.test.ts:1463-1587"
+          ]
+        },
         "HoldPDerived": {
           "contracts": [
             "OBTS-SYNC-STALE-001",

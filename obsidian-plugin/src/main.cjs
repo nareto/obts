@@ -7260,27 +7260,45 @@ class ObtsObsidianClient {
       const prior = await this.listTreeBlobOids(parent);
       const tree = await this.listTreeBlobOids(p);
       const targetTree = await this.listTreeBlobOids(targetMain);
-      cohort.push(...[...new Set([...prior.keys(), ...tree.keys()])].filter((q) => prior.get(q) !== tree.get(q)));
+      const changed = [...new Set([...prior.keys(), ...tree.keys()])].filter((q) => prior.get(q) !== tree.get(q));
+      // A path P's intent captured without a blob change of its own, such as
+      // the folder a move left empty, is a path of P's cohort too.
+      const capturedOnly = saved.intent?.commit === p
+        ? Object.keys(saved.intent.captures).filter((q) => !changed.includes(q)) : [];
+      cohort.push(...changed, ...capturedOnly);
+      // The target carries P's state on q when every entry at or under q is P's.
+      const entries = [...new Set([...tree.keys(), ...targetTree.keys()])];
+      const carried = (q) => entries.every((entry) => !changedPathsConflict(entry, q) || tree.get(entry) === targetTree.get(entry));
       const acceptedPairs = queue.pending_commit === p ? queue.pending_rename_pairs || [] :
         saved.intent?.commit === p ? saved.intent.rename_pairs || [] : [];
       const installedPairs = acceptedPairs.filter((pair) =>
         !tree.has(pair.source_path) && tree.has(pair.destination_path) &&
         !targetTree.has(pair.source_path) && targetTree.has(pair.destination_path));
       await this.mutateStaleProvenance(async (current) => {
+        // OBTS-SYNC-STALE-001: a settled acceptance that carries P's bytes
+        // here unchanged ends P's doubt on q, unless older evidence overlaps
+        // or q was re-based after P's capture. Continued edits are ordinary
+        // work on the target, whose entry is P's, and this apply does not
+        // write q, so no retirement horizon is needed. A still-pending
+        // proposal proves nothing. The settling paths are the largest set in
+        // which only P's own unchanged captures of other settling paths
+        // overlap, so a note and the folder it left settle together.
+        let settling = acknowledged
+          ? cohort.filter((q) => carried(q) && !this.staleCohortPathRebasedAfterCapture(current, q, p)) : [];
+        for (let size = -1; size !== settling.length;) {
+          size = settling.length;
+          const kept = [];
+          for (const q of settling)
+            if (!await this.staleCohortPathHasOlderEvidence(current, q, p, accepted.base, settling)) kept.push(q);
+          settling = kept;
+        }
         for (const q of cohort) {
-          // OBTS-SYNC-STALE-001: a settled acceptance that carries P's bytes
-          // here unchanged ends P's doubt on q, unless older evidence overlaps
-          // or q was re-based after P's capture. Continued edits are ordinary
-          // work on the target, whose entry is P's, and this apply does not
-          // write q, so no retirement horizon is needed. A still-pending
-          // proposal proves nothing.
-          if (acknowledged && tree.get(q) === targetTree.get(q) &&
-              !await this.staleCohortPathHasOlderEvidence(current, q, p, accepted.base) &&
-              !this.staleCohortPathRebasedAfterCapture(current, q, p)) {
+          if (settling.includes(q)) {
             delete current.obligations[q];
             settledCohort.add(q);
             continue;
           }
+          if (capturedOnly.includes(q)) continue;
           if (installedPairs.some((pair) => pair.destination_path === q)) {
             current.obligations[q] = { base: p, generation: current.obligations[q]?.generation || 0,
               signature: current.obligations[q]?.signature || "uncaptured" };
@@ -7369,12 +7387,13 @@ class ObtsObsidianClient {
   }
 
   // Evidence older than P's own cohort keeps the recorded base. P's own
-  // obligation or horizon on exactly this path, between its base and P, does not.
-  async staleCohortPathHasOlderEvidence(saved, filePath, p, recordedBase) {
+  // obligation or horizon on exactly this path, between its base and P, does
+  // not, nor does P's obligation there on another path settling with it.
+  async staleCohortPathHasOlderEvidence(saved, filePath, p, recordedBase, settling = []) {
     const overlaps = (path) => changedPathsConflict(path, filePath);
     const between = async (base) => await this.isAncestor(recordedBase, base) && await this.isAncestor(base, p);
     for (const [path, obligation] of Object.entries(saved.obligations))
-      if (overlaps(path) && (path !== filePath || !await between(obligation.base))) return true;
+      if (overlaps(path) && (path !== filePath && !settling.includes(path) || !await between(obligation.base))) return true;
     for (const horizon of saved.horizons) for (const path of horizon.touched)
       if (overlaps(path) && (path !== filePath || !await between(this.staleHorizonBase(horizon, filePath)))) return true;
     // A pending pair whose base lies between P's recorded base and P was

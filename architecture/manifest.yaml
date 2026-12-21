@@ -1,7 +1,7 @@
 schema_version: 1
-revision: 98
+revision: 99
 status: current
-updated: 2026-12-20
+updated: 2026-12-21
 authoritative_artifacts:
   - architecture/manifest.yaml
   - architecture/README.md
@@ -21,7 +21,7 @@ formal_models:
     companion_path: architecture/models/formal/OBTSApplyInPlace.tla
     companion_architecture_revision: 36
     provenance_path: architecture/models/formal/OBTSStaleProposal.tla
-    provenance_architecture_revision: 93
+    provenance_architecture_revision: 99
     heal_path: architecture/models/formal/OBTSApplyJournalHeal.tla
     heal_architecture_revision: 72
     checks: architecture/models/formal/checks.json

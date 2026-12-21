@@ -3119,6 +3119,108 @@
       }
     },
     {
+      "id": "fm001-stale-cohort-folder",
+      "model": "OBTSStaleProposal",
+      "config": "configs/stale-cohort-folder.cfg",
+      "kind": "positive-safety",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "baseline": {
+        "generated": 17,
+        "distinct": 6,
+        "depth": 2,
+        "minGenerated": 14,
+        "minDistinct": 4,
+        "minDepth": 1
+      }
+    },
+    {
+      "id": "fm001-stale-reach-cohort-folder-own",
+      "model": "OBTSStaleProposal",
+      "config": "configs/stale-reach-cohort-folder-own.cfg",
+      "kind": "reachability",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "NoOwnFolderCohortSettlement",
+      "requiredWitness": "AcknowledgeFolderCohort",
+      "minimumTraceDepth": 2,
+      "baseline": {
+        "generated": 3,
+        "distinct": 2,
+        "depth": 2,
+        "minGenerated": 2,
+        "minDistinct": 2,
+        "minDepth": 1
+      }
+    },
+    {
+      "id": "fm001-stale-negative-cohort-folder-old-rule",
+      "model": "OBTSStaleProposal",
+      "config": "configs/stale-negative-cohort-folder-old-rule.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "CohortFolderOwnMoveBackNoConflict",
+      "requiredWitness": "AcknowledgeFolderCohort",
+      "minimumTraceDepth": 2,
+      "baseline": {
+        "generated": 3,
+        "distinct": 2,
+        "depth": 2,
+        "minGenerated": 2,
+        "minDistinct": 2,
+        "minDepth": 1
+      }
+    },
+    {
+      "id": "fm001-stale-negative-cohort-folder-ignore-evidence",
+      "model": "OBTSStaleProposal",
+      "config": "configs/stale-negative-cohort-folder-ignore-evidence.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "CohortFolderDoubtNotLost",
+      "requiredWitness": "AcknowledgeFolderCohort",
+      "minimumTraceDepth": 2,
+      "baseline": {
+        "generated": 4,
+        "distinct": 3,
+        "depth": 2,
+        "minGenerated": 2,
+        "minDistinct": 2,
+        "minDepth": 1
+      }
+    },
+    {
+      "id": "fm001-stale-negative-cohort-folder-ignore-carried",
+      "model": "OBTSStaleProposal",
+      "config": "configs/stale-negative-cohort-folder-ignore-carried.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "CohortFolderForeignNoteNotLost",
+      "requiredWitness": "AcknowledgeFolderCohort",
+      "minimumTraceDepth": 2,
+      "baseline": {
+        "generated": 7,
+        "distinct": 6,
+        "depth": 2,
+        "minGenerated": 4,
+        "minDistinct": 4,
+        "minDepth": 1
+      }
+    },
+    {
       "id": "fm001-stale-negative-noop-retire-first",
       "model": "OBTSStaleProposal",
       "config": "configs/stale-negative-noop-retire-first.cfg",

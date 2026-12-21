@@ -1460,6 +1460,132 @@ describe('rename or move into a folder the accepted own commit does not contain'
   });
 });
 
+describe('moving a note back into the folder its accepted move left', () => {
+  const edited = BASE.replace('last', 'typed after moving back');
+
+  async function move(f: Awaited<ReturnType<typeof fixture>>, from: string, to: string) {
+    const folder = to.slice(0, to.lastIndexOf('/'));
+    if (folder && (await f.core.adapter.stat(folder))?.type !== 'folder') await f.core.adapter.mkdir(folder);
+    await f.core.adapter.rename(from, to);
+    await f.core.recordLocalRenameHint(from, to);
+  }
+
+  // The single-writer torture sequence: move into f1, sync, move into f2,
+  // sync. P is the second move; its capture holds the note's path in f1 and
+  // the folder f1, which the move left empty, both at the first move's commit.
+  async function remoteWrite(f: Awaited<ReturnType<typeof fixture>>, path: string, text: string) {
+    const prior = (await f.server.git.getRef(f.vaultId, 'refs/heads/main'))!;
+    const tree = await f.server.git.createTreeFromCommitWithChanges({ vaultId: f.vaultId, sourceCommit: prior,
+      writes: new Map([[path, Buffer.from(text)]]), deletes: [] });
+    const c = await f.server.git.createMainCommitFromTree({ vaultId: f.vaultId, tree, parentMain: prior, subject: 'remote fixture', body: '', actor: 'fixture' });
+    await f.server.git.updateRef(f.vaultId, 'refs/heads/main', c, prior);
+    await f.server.store.mutate((db) => { db.vaults.find((v) => v.vault_id === f.vaultId)!.current_main = c; });
+  }
+
+  async function movedOutOfFolder(beforeSettlement?: (f: Awaited<ReturnType<typeof fixture>>, saved: any, b: string) => void,
+    duringUpload?: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>) {
+    const f = await fixture();
+    await move(f, 'note.md', 'f1/note.md');
+    await f.core.syncOnce({ fullAudit: true });
+    const b = (await f.plugin.readState()).local_main!;
+    expect(await f.canonical('f1/note.md')).toBe(BASE);
+    await move(f, 'f1/note.md', 'f2/note.md');
+    if (duringUpload) {
+      const real = (f.server.sync as any).mergeDeviceCommit.bind(f.server.sync);
+      let injected = false;
+      vi.spyOn(f.server.sync as any, 'mergeDeviceCommit').mockImplementation(async (...args: any[]) => {
+        if (!injected) {
+          injected = true;
+          await duringUpload(f);
+        }
+        return real(...args);
+      });
+    }
+    if (beforeSettlement) {
+      const original = f.core.preApplyAuthoringBase.bind(f.core);
+      let done = false;
+      f.core.preApplyAuthoringBase = async (...args: any[]) => {
+        if (!done && (await f.core.readStaleProvenance()).accepted_proposal) {
+          done = true;
+          await f.core.mutateStaleProvenance(async (saved: any) => {
+            expect(saved.intent.captures).toEqual(expect.objectContaining({ 'f1/note.md': expect.any(Number), f1: expect.any(Number) }));
+            beforeSettlement(f, saved, b);
+          });
+        }
+        return original(...args);
+      };
+    }
+    if (duringUpload) await f.core.syncOnce({ fullAudit: true }).catch(() => undefined);
+    else await f.core.syncOnce({ fullAudit: true });
+    if (!duringUpload) expect(await f.canonical('f2/note.md')).toBe(BASE);
+    return { ...f, b };
+  }
+
+  async function moveBackAndEdit(f: Awaited<ReturnType<typeof fixture>>) {
+    await move(f, 'f2/note.md', 'f1/note.md');
+    await f.core.adapter.write('f1/note.md', edited);
+    await f.plugin.recordLocalChangeHint(['f1/note.md']);
+    // A protected conflict blocks the sync; the assertions read the outcome.
+    await f.core.syncOnce({ fullAudit: true }).catch(() => undefined);
+    // A merge may also bring another device's change into the file.
+    expect(await readFile(join(f.dir, 'f1/note.md'), 'utf8')).toContain('typed after moving back');
+  }
+
+  it('settles the note path and the folder the accepted move left, so moving back and editing merges', async () => {
+    const f = await movedOutOfFolder();
+    expect((await f.provenance()).obligations).toEqual({});
+    await moveBackAndEdit(f);
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+    expect(await f.canonical('f1/note.md')).toBe(edited);
+    await expect(f.canonical('f2/note.md')).rejects.toThrow();
+  });
+
+  // Rule 2 controls: evidence the accepted capture does not own keeps the base.
+  it('keeps the note and its folder at their bases when the note has an obligation at an older base', async () => {
+    const f = await movedOutOfFolder((fx, saved) => { saved.obligations['f1/note.md'].base = fx.m0; });
+    const saved = await f.provenance();
+    expect(saved.obligations['f1/note.md']?.base).toBe(f.m0);
+    expect(saved.obligations.f1?.base).toBe(f.b);
+  });
+
+  it('keeps the note at the recorded base when another cohort has an obligation on its folder', async () => {
+    const f = await movedOutOfFolder((fx, saved) => { saved.obligations.f1 = { base: fx.m0, generation: 0, signature: 'uncaptured' }; });
+    const saved = await f.provenance();
+    expect(saved.obligations['f1/note.md']?.base).toBe(f.b);
+    expect(saved.obligations.f1?.base).toBe(f.m0);
+  });
+
+  it.each(['a live horizon on the folder', 'a reclassified folder obligation'] as const)('keeps the note and its folder at the recorded base when %s re-based them after the capture', async (kind) => {
+    const f = await movedOutOfFolder((_fx, saved, b) => {
+      if (kind === 'a live horizon on the folder') saved.horizons.push({ apply_id: 'apply_after_capture', base: b, touched: ['f1'], expiry: Date.now() + HORIZON_LIVE_MS });
+      else saved.obligations.f1.generation += 1;
+    });
+    const saved = await f.provenance();
+    expect(saved.obligations['f1/note.md']?.base).toBe(f.b);
+    expect(saved.obligations.f1?.base).toBe(f.b);
+  });
+
+  // Another device changes the note after the first move: while the move out
+  // of f1 uploads (the target then differs from P on the note, which keeps
+  // its base) or after it was applied. Moving back ends in a merge or a
+  // protected conflict that keeps the other device's change.
+  it.each(['while the move out uploads', 'after the move out was applied'] as const)('keeps another device\'s change to the moved note made %s', async (when) => {
+    const remoteText = BASE.replace('first', 'remote first');
+    const f = when === 'while the move out uploads'
+      ? await movedOutOfFolder(undefined, (fx) => remoteWrite(fx, 'f1/note.md', remoteText))
+      : await movedOutOfFolder();
+    if (when === 'after the move out was applied') await remoteWrite(f, 'f2/note.md', remoteText);
+    await moveBackAndEdit(f);
+    const conflicts = (await f.server.store.snapshot()).conflicts;
+    const main = (await f.server.git.getRef(f.vaultId, 'refs/heads/main'))!;
+    const canonicalTexts = await Promise.all(['f1/note.md', 'f2/note.md'].map((path) =>
+      f.server.git.readBlobAtPath(f.vaultId, main, path).then((bytes) => bytes.toString(), () => '')));
+    expect(canonicalTexts.some((text) => text.includes('remote first'))).toBe(true);
+    if (conflicts.length) expect(conflicts.every((conflict) => conflict.status === 'open')).toBe(true);
+    else expect(canonicalTexts[0]).toBe(remoteText.replace('last', 'typed after moving back'));
+  });
+});
+
 describe('provenance publication and rebuild seams', () => {
   it('R2 rebuild now preserves remote content', async () => {
     const f = await fixture();

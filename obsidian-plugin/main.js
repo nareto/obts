@@ -30744,16 +30744,29 @@ var ObtsObsidianClient = class {
       const prior = await this.listTreeBlobOids(parent);
       const tree = await this.listTreeBlobOids(p);
       const targetTree = await this.listTreeBlobOids(targetMain);
-      cohort.push(...[.../* @__PURE__ */ new Set([...prior.keys(), ...tree.keys()])].filter((q) => prior.get(q) !== tree.get(q)));
+      const changed = [.../* @__PURE__ */ new Set([...prior.keys(), ...tree.keys()])].filter((q) => prior.get(q) !== tree.get(q));
+      const capturedOnly = saved.intent?.commit === p ? Object.keys(saved.intent.captures).filter((q) => !changed.includes(q)) : [];
+      cohort.push(...changed, ...capturedOnly);
+      const entries = [.../* @__PURE__ */ new Set([...tree.keys(), ...targetTree.keys()])];
+      const carried = (q) => entries.every((entry) => !changedPathsConflict(entry, q) || tree.get(entry) === targetTree.get(entry));
       const acceptedPairs = queue.pending_commit === p ? queue.pending_rename_pairs || [] : saved.intent?.commit === p ? saved.intent.rename_pairs || [] : [];
       const installedPairs = acceptedPairs.filter((pair) => !tree.has(pair.source_path) && tree.has(pair.destination_path) && !targetTree.has(pair.source_path) && targetTree.has(pair.destination_path));
       await this.mutateStaleProvenance(async (current) => {
+        let settling = acknowledged ? cohort.filter((q) => carried(q) && !this.staleCohortPathRebasedAfterCapture(current, q, p)) : [];
+        for (let size = -1; size !== settling.length; ) {
+          size = settling.length;
+          const kept = [];
+          for (const q of settling)
+            if (!await this.staleCohortPathHasOlderEvidence(current, q, p, accepted.base, settling)) kept.push(q);
+          settling = kept;
+        }
         for (const q of cohort) {
-          if (acknowledged && tree.get(q) === targetTree.get(q) && !await this.staleCohortPathHasOlderEvidence(current, q, p, accepted.base) && !this.staleCohortPathRebasedAfterCapture(current, q, p)) {
+          if (settling.includes(q)) {
             delete current.obligations[q];
             settledCohort.add(q);
             continue;
           }
+          if (capturedOnly.includes(q)) continue;
           if (installedPairs.some((pair) => pair.destination_path === q)) {
             current.obligations[q] = {
               base: p,
@@ -30806,12 +30819,13 @@ var ObtsObsidianClient = class {
     return Boolean(accepted) && (targetMain === p || accepted === await shape(targetMain));
   }
   // Evidence older than P's own cohort keeps the recorded base. P's own
-  // obligation or horizon on exactly this path, between its base and P, does not.
-  async staleCohortPathHasOlderEvidence(saved, filePath, p, recordedBase) {
+  // obligation or horizon on exactly this path, between its base and P, does
+  // not, nor does P's obligation there on another path settling with it.
+  async staleCohortPathHasOlderEvidence(saved, filePath, p, recordedBase, settling = []) {
     const overlaps = (path2) => changedPathsConflict(path2, filePath);
     const between = async (base) => await this.isAncestor(recordedBase, base) && await this.isAncestor(base, p);
     for (const [path2, obligation] of Object.entries(saved.obligations))
-      if (overlaps(path2) && (path2 !== filePath || !await between(obligation.base))) return true;
+      if (overlaps(path2) && (path2 !== filePath && !settling.includes(path2) || !await between(obligation.base))) return true;
     for (const horizon of saved.horizons) for (const path2 of horizon.touched)
       if (overlaps(path2) && (path2 !== filePath || !await between(this.staleHorizonBase(horizon, filePath)))) return true;
     for (const pair of saved.rename_pairs)
