@@ -29,6 +29,20 @@ async function isDirectory(path: string): Promise<boolean> {
   }
 }
 
+/** The user removes the empty folder `folder` once, as the apply starts writing the target. */
+function deleteFolderWhenApplyWrites(core: Core, dir: string, folder: string) {
+  const write = core.writeTargetFilesFromJournal.bind(core);
+  const deletions: string[] = [];
+  core.writeTargetFilesFromJournal = async (...args: any[]) => {
+    if (deletions.length === 0 && await isDirectory(join(dir, folder))) {
+      await rmdir(join(dir, folder));
+      deletions.push(folder);
+    }
+    return write(...args);
+  };
+  return { deletions, restore: () => { core.writeTargetFilesFromJournal = write; } };
+}
+
 /**
  * Two paired devices on one vault. The device under test owns the empty
  * folder `F`, which canonical main lists as an explicit directory; the other
@@ -86,7 +100,7 @@ async function folderFixture() {
     expect(await settle(other)).toBe('Synced');
   };
   expect(await serverDirectories()).toContain('F');
-  return { server, vaultId, plugin, core, dir, other, otherDir, serverDirectories, canonical, otherWrites };
+  return { server, url, vaultId, plugin, core, dir, other, otherDir, serverDirectories, canonical, otherWrites };
 }
 
 describe('an apply never undoes a local folder deletion (OBTS-SYNC-DIR-002)', () => {
@@ -178,5 +192,125 @@ describe('an apply never undoes a local folder deletion (OBTS-SYNC-DIR-002)', ()
     await settle(f.plugin);
     expect(await readFile(join(f.dir, 'F', 'inside.md'), 'utf8')).toBe('inside\n');
     expect(await f.canonical('F/inside.md')).toBe('inside\n');
+  });
+});
+
+describe('a folder the user deletes while the apply writes stays deleted (OBTS-SYNC-DIR-002)', () => {
+  // Seed 268 of the seeded single-writer test: the folder is present when the
+  // apply plans and removed before the apply reaches its directory step.
+  it('keeps a new folder deleted when the user removes it while the apply of its own accepted creation writes', async () => {
+    const f = await folderFixture();
+    await mkdir(join(f.dir, 'G'));
+    await f.plugin.recordLocalChangeHint(['G']);
+    const explicit: string[][] = [];
+    const apply = f.core.applyTargetMain.bind(f.core);
+    f.core.applyTargetMain = async (...args: any[]) => { explicit.push(args[6]); return apply(...args); };
+    const hook = deleteFolderWhenApplyWrites(f.core, f.dir, 'G');
+    await f.plugin.syncOnce({ hintedCapture: true });
+    hook.restore();
+    f.core.applyTargetMain = apply;
+    expect(hook.deletions).toEqual(['G']);
+    expect(explicit.some((directories) => directories.includes('G'))).toBe(true);
+    expect(await isDirectory(join(f.dir, 'G'))).toBe(false);
+    expect((await f.core.readDirectoryState()).pending_intents.map((intent: any) => [intent.op, intent.path])).toContainEqual(['delete', 'G']);
+    expect(await settle(f.plugin)).toBe('Synced');
+    expect(await isDirectory(join(f.dir, 'G'))).toBe(false);
+    expect(await f.serverDirectories()).not.toContain('G');
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+  });
+
+  // Controls (rule 2): the same apply still brings another device's folder
+  // changes and notes.
+  it('keeps the folder deleted and still creates and removes the folders another device changed in the same apply', async () => {
+    const f = await folderFixture();
+    await mkdir(join(f.otherDir, 'G'));
+    expect(await settle(f.other)).toBe('Synced');
+    expect(await settle(f.plugin)).toBe('Synced');
+    expect(await isDirectory(join(f.dir, 'G'))).toBe(true);
+    await mkdir(join(f.otherDir, 'H'));
+    await rmdir(join(f.otherDir, 'G'));
+    await f.otherWrites();
+    expect(await f.serverDirectories()).toEqual(expect.arrayContaining(['F', 'H']));
+    expect(await f.serverDirectories()).not.toContain('G');
+    const hook = deleteFolderWhenApplyWrites(f.core, f.dir, 'F');
+    await f.core.pullAndApply(true);
+    hook.restore();
+    expect(hook.deletions).toEqual(['F']);
+    expect(await readFile(join(f.dir, 'o', 'o.md'), 'utf8')).toBe('other 1\n');
+    expect(await isDirectory(join(f.dir, 'H'))).toBe(true);
+    expect(await isDirectory(join(f.dir, 'G'))).toBe(false);
+    expect(await isDirectory(join(f.dir, 'F'))).toBe(false);
+    expect(await settle(f.plugin)).toBe('Synced');
+    expect(await isDirectory(join(f.dir, 'F'))).toBe(false);
+    expect(await isDirectory(join(f.dir, 'H'))).toBe(true);
+    expect(await f.serverDirectories()).not.toContain('F');
+    expect(await f.serverDirectories()).toContain('H');
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+  });
+
+  it('writes another device\'s note with its parent folder when the user removes that folder while the apply writes', async () => {
+    const f = await folderFixture();
+    expect(await settle(f.other)).toBe('Synced');
+    await writeFile(join(f.otherDir, 'F', 'inside.md'), 'inside\n');
+    expect(await settle(f.other)).toBe('Synced');
+    const hook = deleteFolderWhenApplyWrites(f.core, f.dir, 'F');
+    await f.core.pullAndApply(true);
+    hook.restore();
+    expect(hook.deletions).toEqual(['F']);
+    expect(await readFile(join(f.dir, 'F', 'inside.md'), 'utf8')).toBe('inside\n');
+    await settle(f.plugin);
+    expect(await readFile(join(f.dir, 'F', 'inside.md'), 'utf8')).toBe('inside\n');
+    expect(await f.canonical('F/inside.md')).toBe('inside\n');
+  });
+
+  it('makes the same choice when the apply restarts from its journal after a crash before its directory step', async () => {
+    const f = await folderFixture();
+    await f.otherWrites();
+    const hook = deleteFolderWhenApplyWrites(f.core, f.dir, 'F');
+    const applyDirectories = f.core.applyDirectoryChanges.bind(f.core);
+    f.core.applyDirectoryChanges = async () => { throw new Error('simulated crash before the directory step'); };
+    await expect(f.core.pullAndApply(true)).rejects.toThrow('simulated crash before the directory step');
+    hook.restore();
+    f.core.applyDirectoryChanges = applyDirectories;
+    expect(hook.deletions).toEqual(['F']);
+    expect(JSON.parse(await readFile(join(f.dir, '.obts', 'apply-journal.json'), 'utf8'))).toMatchObject({
+      phase: 'writing_files',
+      preserve_local_changes: true,
+      pre_apply_directories: expect.arrayContaining(['F']),
+      explicit_directories: expect.arrayContaining(['F'])
+    });
+    const restarted = new ObtsPluginClient(f.dir, { serverUrl: f.url, deviceName: 'folder-device' });
+    await restarted.initialize();
+    expect(await isDirectory(join(f.dir, 'F'))).toBe(false);
+    expect(await readFile(join(f.dir, 'o', 'o.md'), 'utf8')).toBe('other 1\n');
+    expect(await settle(restarted)).toBe('Synced');
+    expect(await isDirectory(join(f.dir, 'F'))).toBe(false);
+    expect(await f.serverDirectories()).not.toContain('F');
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+  });
+
+  it('makes the same choice when the apply restarts from its journal after a crash after its directory step', async () => {
+    const f = await folderFixture();
+    await f.otherWrites();
+    const hook = deleteFolderWhenApplyWrites(f.core, f.dir, 'F');
+    const verify = f.core.affectedApplyPathsNotMatchingTarget.bind(f.core);
+    f.core.affectedApplyPathsNotMatchingTarget = async () => { throw new Error('simulated crash after the directory step'); };
+    await expect(f.core.pullAndApply(true)).rejects.toThrow('simulated crash after the directory step');
+    hook.restore();
+    f.core.affectedApplyPathsNotMatchingTarget = verify;
+    expect(hook.deletions).toEqual(['F']);
+    expect(await isDirectory(join(f.dir, 'F'))).toBe(false);
+    expect(JSON.parse(await readFile(join(f.dir, '.obts', 'apply-journal.json'), 'utf8'))).toMatchObject({
+      last_completed_step: 'files_written',
+      locally_deleted_directories: ['F']
+    });
+    const restarted = new ObtsPluginClient(f.dir, { serverUrl: f.url, deviceName: 'folder-device' });
+    await restarted.initialize();
+    expect(await isDirectory(join(f.dir, 'F'))).toBe(false);
+    expect(await readFile(join(f.dir, 'o', 'o.md'), 'utf8')).toBe('other 1\n');
+    expect(await settle(restarted)).toBe('Synced');
+    expect(await isDirectory(join(f.dir, 'F'))).toBe(false);
+    expect(await f.serverDirectories()).not.toContain('F');
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
   });
 });

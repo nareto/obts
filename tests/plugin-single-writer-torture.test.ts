@@ -1026,7 +1026,8 @@ const suiteCoverage: Record<string, number> = {};
  * 6 steps) move a note into a new folder after an edit during the writer's own upload; in seed 35
  * the other device writes only its own note. Seeds 116, 73 and 107 (2, 5 and 3 steps) delete a
  * folder whose deletion is not yet on the server when an apply of the writer's own accepted commit
- * still lists it; that apply used to create the folder again (OBTS-SYNC-DIR-002).
+ * still lists it; that apply used to create the folder again (OBTS-SYNC-DIR-002). Seed 268 (2 steps)
+ * deletes the folder while that apply writes, after it planned with the folder present.
  * Seed 193 (8 steps) renames a note while a catch-up applies the other device's earlier commit before
  * the one carrying the writer's queued rename; seed 80 (5 steps) edits a note across the same kind
  * of catch-up, whose last step used to keep the base from before the writer's own upload.
@@ -1111,6 +1112,14 @@ const MINIMAL_SEQUENCES: Array<{ name: string; seed: number; steps: Step[] }> = 
       { op: 'create', note: 'N0', folder: '', name: 'n0', frag: 'w107x000' },
       { op: 'sync', mode: 'full', inject: { point: 'snapshot', steps: [{ op: 'mkdir', folder: 'f2' }] } },
       { op: 'rmdir', folder: 'f2' }
+    ]
+  },
+  {
+    name: 'a folder deleted while the apply of the accepted commit that creates it writes: the apply leaves it deleted',
+    seed: 268,
+    steps: [
+      { op: 'mkdir', folder: 'f2' },
+      { op: 'sync', mode: 'hinted', inject: { point: 'apply-write', steps: [{ op: 'rmdir', folder: 'f2' }] } }
     ]
   },
   {

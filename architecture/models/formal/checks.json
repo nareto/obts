@@ -200,14 +200,14 @@
       "model": "OBTSFolderApply",
       "config": "configs/folder-apply-safety.cfg",
       "kind": "positive-safety",
-      "maximumDepth": 30,
+      "maximumDepth": 40,
       "baseline": {
-        "generated": 3303,
-        "distinct": 648,
-        "depth": 13,
-        "minGenerated": 1651,
-        "minDistinct": 324,
-        "minDepth": 6
+        "generated": 225655,
+        "distinct": 58869,
+        "depth": 25,
+        "minGenerated": 112827,
+        "minDistinct": 29434,
+        "minDepth": 12
       }
     },
     {
@@ -215,20 +215,50 @@
       "model": "OBTSFolderApply",
       "config": "configs/folder-apply-reach-kept-deletion.cfg",
       "kind": "reachability",
-      "maximumDepth": 30,
+      "maximumDepth": 40,
       "expectedInvariant": "NoKeptDeletion",
-      "requiredWitness": "Apply",
+      "requiredWitness": "ApplyWrite",
       "minimumTraceDepth": 3
+    },
+    {
+      "id": "fm002-folder-apply-reach-kept-during-apply",
+      "model": "OBTSFolderApply",
+      "config": "configs/folder-apply-reach-kept-during-apply.cfg",
+      "kind": "reachability",
+      "maximumDepth": 40,
+      "expectedInvariant": "NoDeletionKeptDuringApply",
+      "requiredWitness": "ApplyWrite",
+      "minimumTraceDepth": 4
     },
     {
       "id": "fm002-folder-apply-negative-materialize-all",
       "model": "OBTSFolderApply",
       "config": "configs/folder-apply-negative-materialize-all.cfg",
       "kind": "negative-control",
-      "maximumDepth": 30,
+      "maximumDepth": 40,
       "expectedInvariant": "UserFolderDeletionKept",
-      "requiredWitness": "Apply",
+      "requiredWitness": "ApplyWrite",
       "minimumTraceDepth": 3
+    },
+    {
+      "id": "fm002-folder-apply-negative-plan-only",
+      "model": "OBTSFolderApply",
+      "config": "configs/folder-apply-negative-plan-only.cfg",
+      "kind": "negative-control",
+      "maximumDepth": 40,
+      "expectedInvariant": "UserFolderDeletionKept",
+      "requiredWitness": "ApplyWrite",
+      "minimumTraceDepth": 4
+    },
+    {
+      "id": "fm002-folder-apply-negative-ignore-own-removal",
+      "model": "OBTSFolderApply",
+      "config": "configs/folder-apply-negative-ignore-own-removal.cfg",
+      "kind": "negative-control",
+      "maximumDepth": 40,
+      "expectedInvariant": "TargetFolderPresent",
+      "requiredWitness": "ApplyRemoveOwn",
+      "minimumTraceDepth": 5
     },
     {
       "id": "fm001-safety",

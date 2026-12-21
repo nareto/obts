@@ -7828,6 +7828,7 @@ class ObtsObsidianClient {
       const removableDirectories = confirmedDirectoryRecovery
         ? new Set(confirmedDirectoryRecovery.inventory.directories.map((entry) => entry.path))
         : preApplyDirectories;
+      if (!scope) await this.recordDirectoriesDeletedDuringApply(journal);
       const residualTombstoneDirectories = scope ? new Set() : await this.applyDirectoryChanges(
         compactedDirectoryIntents,
         directoriesToMaterialize(journal),
@@ -8131,6 +8132,7 @@ class ObtsObsidianClient {
         await this.createRecoveryBundle("rebuild_from_server", journal.target_main, preservedLocalChangePaths, journal);
       }
       this.plugin.setInitializationStage("Restoring interrupted directory changes", "recovery_file_apply");
+      await this.recordDirectoriesDeletedDuringApply(journal);
       const residualTombstoneDirectories = await this.applyDirectoryChanges(
         journal.directory_intents || [],
         directoriesToMaterialize(journal),
@@ -8323,6 +8325,7 @@ class ObtsObsidianClient {
         new Set([...validation.targetMatchedPaths, ...preservedDeferredPaths]),
         targetFileSizes
       );
+      await this.recordDirectoriesDeletedDuringApply(journal);
       const residualTombstoneDirectories = await this.applyDirectoryChanges(
         journal.directory_intents || [],
         directoriesToMaterialize(journal),
@@ -14057,6 +14060,28 @@ class ObtsObsidianClient {
     const pendingDeletes = directoryState.pending_intents.filter((intent) => intent.op === "delete").map((intent) => intent.path);
     return explicitDirectories.filter((dirPath) => !preApplyDirectories.has(dirPath) && (observed.has(dirPath) ||
       pendingDeletes.some((deleted) => dirPath === deleted || dirPath.startsWith(`${deleted}/`)))).sort();
+  }
+
+  // OBTS-SYNC-DIR-002: a target directory that was in the pre-apply inventory
+  // and is absent when the apply reaches its directory step was removed by the
+  // user while the apply ran, so the apply leaves it deleted. The apply removes
+  // a pre-apply folder that the target lists only under a directory deletion
+  // of its own (and then creates it again), so such a folder is excluded: after
+  // a crash its absence no longer shows who removed it. The choice reads only
+  // the journal and the disk, so a restarted apply makes the same one.
+  async recordDirectoriesDeletedDuringApply(journal) {
+    if (!journal.preserve_local_changes) return;
+    const preApplyDirectories = new Set(journal.pre_apply_directories || []);
+    const ownDeletes = (journal.directory_intents || []).filter((intent) => intent.op === "delete").map((intent) => intent.path);
+    const deleted = [];
+    for (const dirPath of directoriesToMaterialize(journal)) {
+      if (!preApplyDirectories.has(dirPath) ||
+        ownDeletes.some((ownDelete) => dirPath === ownDelete || dirPath.startsWith(`${ownDelete}/`))) continue;
+      if (!(await this.adapterExists(dirPath))) deleted.push(dirPath);
+    }
+    if (deleted.length) {
+      journal.locally_deleted_directories = [...new Set([...(journal.locally_deleted_directories || []), ...deleted])].sort();
+    }
   }
 
   async applyDirectoryChanges(

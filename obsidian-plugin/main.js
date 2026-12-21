@@ -24238,7 +24238,7 @@ var {
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.9";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.10";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -31190,6 +31190,7 @@ var ObtsObsidianClient = class {
       await this.writeTargetFilesFromJournal(journal, targetEntries, alreadyMaterialized, journal.target_file_sizes, scope);
       const confirmedDirectoryCtimes = confirmedDirectoryRecovery ? Object.fromEntries(confirmedDirectoryRecovery.inventory.directories.map((entry) => [entry.path, entry.creation_time])) : journal.pre_apply_directory_ctimes;
       const removableDirectories = confirmedDirectoryRecovery ? new Set(confirmedDirectoryRecovery.inventory.directories.map((entry) => entry.path)) : preApplyDirectories;
+      if (!scope) await this.recordDirectoriesDeletedDuringApply(journal);
       const residualTombstoneDirectories = scope ? /* @__PURE__ */ new Set() : await this.applyDirectoryChanges(
         compactedDirectoryIntents,
         directoriesToMaterialize(journal),
@@ -31456,6 +31457,7 @@ var ObtsObsidianClient = class {
         await this.createRecoveryBundle("rebuild_from_server", journal.target_main, preservedLocalChangePaths, journal);
       }
       this.plugin.setInitializationStage("Restoring interrupted directory changes", "recovery_file_apply");
+      await this.recordDirectoriesDeletedDuringApply(journal);
       const residualTombstoneDirectories = await this.applyDirectoryChanges(
         journal.directory_intents || [],
         directoriesToMaterialize(journal),
@@ -31635,6 +31637,7 @@ var ObtsObsidianClient = class {
         /* @__PURE__ */ new Set([...validation.targetMatchedPaths, ...preservedDeferredPaths]),
         targetFileSizes
       );
+      await this.recordDirectoriesDeletedDuringApply(journal);
       const residualTombstoneDirectories = await this.applyDirectoryChanges(
         journal.directory_intents || [],
         directoriesToMaterialize(journal),
@@ -36676,6 +36679,26 @@ var ObtsObsidianClient = class {
     const observed = new Set(directoryState.observed_dirs);
     const pendingDeletes = directoryState.pending_intents.filter((intent) => intent.op === "delete").map((intent) => intent.path);
     return explicitDirectories.filter((dirPath) => !preApplyDirectories.has(dirPath) && (observed.has(dirPath) || pendingDeletes.some((deleted) => dirPath === deleted || dirPath.startsWith(`${deleted}/`)))).sort();
+  }
+  // OBTS-SYNC-DIR-002: a target directory that was in the pre-apply inventory
+  // and is absent when the apply reaches its directory step was removed by the
+  // user while the apply ran, so the apply leaves it deleted. The apply removes
+  // a pre-apply folder that the target lists only under a directory deletion
+  // of its own (and then creates it again), so such a folder is excluded: after
+  // a crash its absence no longer shows who removed it. The choice reads only
+  // the journal and the disk, so a restarted apply makes the same one.
+  async recordDirectoriesDeletedDuringApply(journal) {
+    if (!journal.preserve_local_changes) return;
+    const preApplyDirectories = new Set(journal.pre_apply_directories || []);
+    const ownDeletes = (journal.directory_intents || []).filter((intent) => intent.op === "delete").map((intent) => intent.path);
+    const deleted = [];
+    for (const dirPath of directoriesToMaterialize(journal)) {
+      if (!preApplyDirectories.has(dirPath) || ownDeletes.some((ownDelete) => dirPath === ownDelete || dirPath.startsWith(`${ownDelete}/`))) continue;
+      if (!await this.adapterExists(dirPath)) deleted.push(dirPath);
+    }
+    if (deleted.length) {
+      journal.locally_deleted_directories = [.../* @__PURE__ */ new Set([...journal.locally_deleted_directories || [], ...deleted])].sort();
+    }
   }
   async applyDirectoryChanges(directoryIntents, explicitDirectories, preApplyDirectories = /* @__PURE__ */ new Set(), preApplyDirectoryCtimes = {}, removableDirectories = preApplyDirectories, localOnlyPaths = [], targetMain = null) {
     const policy = targetMain ? (await this.targetApplyPolicy(targetMain)).policy : (await this.readRootIgnorePolicy()).policy;
