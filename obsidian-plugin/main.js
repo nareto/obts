@@ -24244,6 +24244,7 @@ var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
 var STALE_SETTLE_MARGIN_MS = 250;
 var OWN_CAPTURE_LIMIT = 64;
+var LAST_WRITES_PRUNE_AT = 256;
 var OWN_LINEAGE_WALK_LIMIT = 256;
 var PERIODIC_INVENTORY_INTERVAL_MS = 6 * 60 * 60 * 1e3;
 var PERIODIC_FULL_AUDIT_INTERVAL_MS = 7 * 24 * 60 * 60 * 1e3;
@@ -32172,23 +32173,32 @@ var ObtsObsidianClient = class {
     saved.rename_pairs ?? (saved.rename_pairs = []);
     return saved;
   }
-  async mutateStaleProvenance(fn) {
+  // options.pinsUnchanged: a mutation that adds no protected base (the
+  // OBTS-PER-OWN-001 capture record) skips re-pinning when the base set is
+  // still the one it read.
+  async mutateStaleProvenance(fn, options = {}) {
+    const protectedBases = (saved) => new Set([
+      ...saved.horizons.map((h) => h.base),
+      ...saved.horizons.flatMap((h) => Object.values(h.held_bases || {})),
+      ...saved.held_proposals.flatMap((h) => [h.commit, ...Object.values(h.fallbacks)]),
+      ...Object.values(saved.obligations).map((o) => o.base),
+      ...saved.rename_pairs.map((pair) => pair.base),
+      saved.queued_replacement?.old_commit,
+      saved.queued_replacement?.new_commit,
+      saved.queued_replacement?.base,
+      saved.intent?.base,
+      saved.accepted_proposal?.base
+    ].filter(Boolean));
     const run = this.staleMutation.then(async () => {
       const saved = await this.readStaleProvenance();
+      const before = options.pinsUnchanged ? [...protectedBases(saved)].sort().join() : null;
       if (!saved.last_write_epoch) saved.last_write_epoch = (await this.readState()).local_main || null;
       const result = await fn(saved);
-      const bases = new Set([
-        ...saved.horizons.map((h) => h.base),
-        ...saved.horizons.flatMap((h) => Object.values(h.held_bases || {})),
-        ...saved.held_proposals.flatMap((h) => [h.commit, ...Object.values(h.fallbacks)]),
-        ...Object.values(saved.obligations).map((o) => o.base),
-        ...saved.rename_pairs.map((pair) => pair.base),
-        saved.queued_replacement?.old_commit,
-        saved.queued_replacement?.new_commit,
-        saved.queued_replacement?.base,
-        saved.intent?.base,
-        saved.accepted_proposal?.base
-      ].filter(Boolean));
+      const bases = protectedBases(saved);
+      if (before !== null && before === [...bases].sort().join()) {
+        await writeJson(this.fsp, this.staleProvenancePath, saved);
+        return result;
+      }
       for (const base of bases) {
         if (!await this.commitExists(base)) throw new ObtsBlockedError("stale_base_missing", "The protected authoring base is unavailable.");
         await git.writeRef({
@@ -32341,7 +32351,7 @@ var ObtsObsidianClient = class {
         if (!saved.obligations[p]) saved.obligations[p] = { base: pathBase, generation: 0, signature: "uncaptured" };
         else if (await this.isAncestor(pathBase, saved.obligations[p].base)) saved.obligations[p].base = pathBase;
       }
-      if (await this.commitExists(journal.target_main)) await this.recordLastPluginWrites(saved, journal.target_main, touched);
+      if (touched.length && await this.commitExists(journal.target_main)) await this.recordLastPluginWrites(saved, journal.target_main, touched);
     });
   }
   // OBTS-PER-OWN-001: a horizon of a plugin write (an apply, catch-up step or
@@ -32369,7 +32379,7 @@ var ObtsObsidianClient = class {
       }
       saved.last_writes[p] = commit2;
     }
-    await this.pruneLastPluginWrites(saved);
+    if (Object.keys(saved.last_writes).length > LAST_WRITES_PRUNE_AT) await this.pruneLastPluginWrites(saved);
   }
   // OBTS-PER-OWN-001 bound: F is the oldest held base (or capture parent of a
   // recorded own commit) that every other one and local_main descend from, or
@@ -32408,7 +32418,7 @@ var ObtsObsidianClient = class {
   async recordOwnCapture(commit2, captureParent) {
     if (!captureParent) return;
     await this.mutateStaleProvenance(async (saved) => {
-      const writeHorizons = saved.horizons.filter((h) => this.isPluginWriteHorizon(h));
+      const writeHorizons = saved.horizons.filter((h) => this.isPluginWriteHorizon(h) && h.touched.length);
       let horizonPaths = [];
       if (writeHorizons.length) {
         const tree = await this.listTreeBlobOids(commit2);
@@ -32420,7 +32430,7 @@ var ObtsObsidianClient = class {
         ...saved.own_captures.filter((c) => c.commit !== commit2),
         { commit: commit2, capture_parent: captureParent, horizon_paths: horizonPaths }
       ].slice(-OWN_CAPTURE_LIMIT);
-    });
+    }, { pinsUnchanged: true });
   }
   // OBTS-SYNC-OWN-001: T (local_main) when every path of S proves that only this
   // device's own accepted uploads changed it since B and that no plugin write

@@ -21,6 +21,8 @@ const nativeWrite = NodeDataAdapter.prototype.writeBinary;
 const pluginMain = createRequire(import.meta.url)('../obsidian-plugin/src/main.cjs') as any;
 /** A horizon that stays live however long the case's Git and server work takes on a loaded host. */
 const HORIZON_LIVE_MS = 24 * 60 * 60 * 1000;
+/** Adapter calls the own-lineage decision may add to queueing one explicit-base proposal. */
+const DECISION_COST_BOUND = 100;
 const stableJson = (value: any): string => JSON.stringify(value, (_key, item) =>
   item && typeof item === 'object' && !Array.isArray(item)
     ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)))
@@ -4842,6 +4844,25 @@ describe('last plugin write and own capture records', () => {
     expect(next.core.lastPluginWrites(await next.core.readStaleProvenance(), 'note.md')).toEqual([c]);
   });
 
+  // OBTS-PER-OWN-001 bound: a fold that leaves more than 256 entries prunes
+  // the entries the oldest held base contains, and they read as the epoch.
+  it.each([[300, true], [200, false]] as const)('prunes the last-write record when a fold leaves more than 256 entries (%i old entries: prunes=%s)', async (entries, prunes) => {
+    const f = await fixture();
+    const c = await f.remote();
+    await f.core.mutateStaleProvenance(async (saved: any) => {
+      saved.last_writes = Object.fromEntries(Array.from({ length: entries }, (_unused, i) => [`old/n${i}.md`, f.m0]));
+      saved.last_write_epoch = f.m0;
+      saved.own_captures = [];
+    });
+    await f.core.pullAndApply(true);
+    const saved = await f.provenance();
+    expect(saved.last_writes['note.md']).toBe(c);
+    expect(saved.last_write_epoch).toBe(f.m0);
+    expect(Object.keys(saved.last_writes).length).toBe(prunes ? 1 : entries + 1);
+    // A dropped entry reads as the epoch, which contains its commit.
+    expect(f.core.lastPluginWrites(saved, 'old/n5.md')).toEqual([f.m0]);
+  });
+
   it('carries the last write to both endpoints of a rename', async () => {
     const f = await fixture();
     const c = await f.remote();
@@ -5029,6 +5050,32 @@ describe('own-lineage base claim', () => {
       saved.horizons.push({ apply_id: `apply_${Date.now()}_0123456789abcdef`, base: u, touched: ['note.md'], expiry: Date.now() + HORIZON_LIVE_MS });
     });
     expect((await queueCohort(f)).pending_proposal_base).toBe(f.m0);
+  });
+
+  // The decision runs only for a proposal with an explicit base older than
+  // local_main; this measures what it adds to queueing one such proposal.
+  it('reports the file-system calls the decision adds to one explicit-base proposal', async () => {
+    const methods = ['readBinary', 'readBinaryRange', 'writeBinary', 'writeBinaryExclusive', 'stat', 'list', 'mkdir',
+      'remove', 'rmdir', 'rename', 'syncFile', 'syncDirectory', 'exists', 'read', 'write'];
+    const count = async (decide: boolean) => {
+      const { f, u } = await ownUploadUnderOldBookkeeping();
+      await markHorizonsExpired(f.core);
+      if (!decide) f.core.ownLineageClaim = async () => null;
+      const proto = NodeDataAdapter.prototype as any;
+      const originals: Array<[string, any]> = methods.filter((m) => typeof proto[m] === 'function').map((m) => [m, proto[m]]);
+      let calls = 0;
+      for (const [m, original] of originals) proto[m] = async function (this: unknown, ...args: unknown[]) { calls += 1; return await original.apply(this, args); };
+      try {
+        expect((await queueCohort(f)).pending_proposal_base).toBe(decide ? u : f.m0);
+      } finally {
+        for (const [m, original] of originals) proto[m] = original;
+      }
+      return calls;
+    };
+    const withDecision = await count(true);
+    const without = await count(false);
+    console.log(`own-lineage decision: one explicit-base proposal queues with ${withDecision} adapter calls (claim), ${without} without the decision`);
+    expect(withDecision - without).toBeLessThanOrEqual(DECISION_COST_BOUND);
   });
 
   // A live plugin-write horizon that appears on the path after the first read
