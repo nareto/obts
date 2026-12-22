@@ -294,6 +294,39 @@ describe('transfer durable state publication', () => {
     await transfers.close();
   });
 
+  // Git creates and removes object and ref directories while another command
+  // checks the layout. One that is listed and then gone cannot be a symlink.
+  it('accepts a repository whose nested directory disappears while the layout is checked, and still rejects a symlink put in its place', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'obts-git-vanishing-directory-'));
+    roots.push(root);
+    const config = createServerConfig({ dataDir: join(root, 'data'), transferChunkBytes: 1_048_576 });
+    await ensureServerDirectories(config);
+    const git = new GitService(config);
+    await git.initializeVault('vlt_vanishing');
+    const repo = git.repoPath('vlt_vanishing');
+    const transient = join(repo, 'objects', 'tmp_objdir-incoming');
+    const outside = join(root, 'outside');
+    await mkdir(outside);
+    const walk = (git as any).containsSymbolicLink.bind(git);
+    let onTransient: () => Promise<void> = async () => undefined;
+    (git as any).containsSymbolicLink = async (path: string) => {
+      if (path === transient) await onTransient();
+      return await walk(path);
+    };
+    await mkdir(transient);
+    onTransient = async () => { await rm(transient, { recursive: true, force: true }); };
+    expect(await git.isBareRepositoryShape(repo)).toBe(true);
+    await mkdir(transient);
+    onTransient = async () => {
+      await rm(transient, { recursive: true, force: true });
+      await symlink(outside, transient);
+    };
+    expect(await git.isBareRepositoryShape(repo)).toBe(false);
+    // The repository itself has no such allowance.
+    await rm(repo, { recursive: true, force: true });
+    expect(await git.isBareRepositoryShape(repo)).toBe(false);
+  });
+
   it('rejects extra and nested canonical Git symlinks before command use while preserving regular layout entries', async () => {
     const cases = [
       ['hooks', ['hooks', 'custom']],

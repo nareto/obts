@@ -1927,7 +1927,14 @@ export class GitService {
     if (!info.isDirectory()) return false;
     for (const entry of await readdir(path, { withFileTypes: true })) {
       if (entry.isSymbolicLink()) return true;
-      if (entry.isDirectory() && await this.containsSymbolicLink(join(path, entry.name))) return true;
+      if (!entry.isDirectory()) continue;
+      try {
+        if (await this.containsSymbolicLink(join(path, entry.name))) return true;
+      } catch (error) {
+        // A concurrent Git command removes object and ref directories. One that
+        // was listed and is gone now is not a symlink.
+        if (!isMissing(error)) throw error;
+      }
     }
     return false;
   }
