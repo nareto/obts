@@ -2870,6 +2870,8 @@ class ObtsObsidianClient {
     });
     this.lastPackMaintenance = null;
     this.staleMutation = Promise.resolve();
+    // OBTS-PER-OWN-001: capture records not yet written by a provenance mutation.
+    this.pendingOwnCaptures = [];
     this.applyLockPath = path.join(this.obtsDir, "apply.lock");
     this.managedHeadlessOwner = plugin.managedHeadlessOwner ?? null;
     this.applyLockOwner = null;
@@ -4669,6 +4671,8 @@ class ObtsObsidianClient {
           ref: `refs/obts/stale-bases/${base}`, value: base, force: true });
       }
       await writeJson(this.fsp, this.staleProvenancePath, provenance);
+      // OBTS-PER-OWN-001: a repair starts the records empty, the waiting ones too.
+      this.pendingOwnCaptures = [];
       await this.restartStaleProvenance();
     }
     // Recovery And Rebuild: with nothing queued, the visible files derive from
@@ -8928,33 +8932,28 @@ class ObtsObsidianClient {
     return saved;
   }
 
-  // options.pinsUnchanged: a mutation that adds no protected base (the
-  // OBTS-PER-OWN-001 capture record) skips re-pinning when the base set is
-  // still the one it read.
-  async mutateStaleProvenance(fn, options = {}) {
-    const protectedBases = (saved) => new Set([...saved.horizons.map((h) => h.base),
-      ...saved.horizons.flatMap((h) => Object.values(h.held_bases || {})),
-      ...saved.held_proposals.flatMap((h) => [h.commit, ...Object.values(h.fallbacks)]),
-      ...Object.values(saved.obligations).map((o) => o.base), ...saved.rename_pairs.map((pair) => pair.base), saved.queued_replacement?.old_commit, saved.queued_replacement?.new_commit, saved.queued_replacement?.base, saved.intent?.base, saved.accepted_proposal?.base].filter(Boolean));
+  async mutateStaleProvenance(fn) {
     const run = this.staleMutation.then(async () => {
       const saved = await this.readStaleProvenance();
-      const before = options.pinsUnchanged ? [...protectedBases(saved)].sort().join() : null;
       // OBTS-PER-OWN-001: every earlier plugin write wrote a commit that the
       // local_main of the record's creation contains.
       if (!saved.last_write_epoch) saved.last_write_epoch = (await this.readState()).local_main || null;
+      // OBTS-PER-OWN-001: capture records wait in memory for the next mutation.
+      const pending = this.pendingOwnCaptures;
+      if (pending.length) saved.own_captures = this.ownCaptureRecords(saved);
       const result = await fn(saved);
       // A protected ref, not just a JSON hash, retains every base's Git closure.
-      const bases = protectedBases(saved);
-      if (before !== null && before === [...bases].sort().join()) {
-        await writeJson(this.fsp, this.staleProvenancePath, saved);
-        return result;
-      }
+      const bases = new Set([...saved.horizons.map((h) => h.base),
+        ...saved.horizons.flatMap((h) => Object.values(h.held_bases || {})),
+        ...saved.held_proposals.flatMap((h) => [h.commit, ...Object.values(h.fallbacks)]),
+        ...Object.values(saved.obligations).map((o) => o.base), ...saved.rename_pairs.map((pair) => pair.base), saved.queued_replacement?.old_commit, saved.queued_replacement?.new_commit, saved.queued_replacement?.base, saved.intent?.base, saved.accepted_proposal?.base].filter(Boolean));
       for (const base of bases) {
         if (!(await this.commitExists(base))) throw new ObtsBlockedError("stale_base_missing", "The protected authoring base is unavailable.");
         await git.writeRef({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir,
           ref: `refs/obts/stale-bases/${base}`, value: base, force: true });
       }
       await writeJson(this.fsp, this.staleProvenancePath, saved);
+      if (pending.length) this.pendingOwnCaptures = this.pendingOwnCaptures.filter((capture) => !pending.includes(capture));
       const refs = await git.listRefs({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, filepath: "refs/obts/stale-bases" });
       for (const base of refs) if (!bases.has(base)) await git.deleteRef({
         fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, ref: `refs/obts/stale-bases/${base}`
@@ -9172,18 +9171,27 @@ class ObtsObsidianClient {
   // commit is created and before it is queued.
   async recordOwnCapture(commit, captureParent) {
     if (!captureParent) return;
-    await this.mutateStaleProvenance(async (saved) => {
-      const writeHorizons = saved.horizons.filter((h) => this.isPluginWriteHorizon(h) && h.touched.length);
-      let horizonPaths = [];
-      if (writeHorizons.length) {
-        const tree = await this.listTreeBlobOids(commit);
-        const parent = await this.listTreeBlobOids(captureParent);
-        const footprint = [...new Set([...tree.keys(), ...parent.keys()])].filter((p) => tree.get(p) !== parent.get(p));
-        horizonPaths = footprint.filter((p) => writeHorizons.some((h) => h.touched.some((q) => changedPathsConflict(p, q)))).sort();
-      }
-      saved.own_captures = [...saved.own_captures.filter((c) => c.commit !== commit),
-        { commit, capture_parent: captureParent, horizon_paths: horizonPaths }].slice(-OWN_CAPTURE_LIMIT);
-    }, { pinsUnchanged: true });
+    // Read after the mutations already queued: a write that could have reached
+    // the captured bytes published its horizon before it wrote.
+    await this.staleMutation;
+    const saved = await this.readStaleProvenance();
+    const writeHorizons = saved.horizons.filter((h) => this.isPluginWriteHorizon(h) && h.touched.length);
+    let horizonPaths = [];
+    if (writeHorizons.length) {
+      const tree = await this.listTreeBlobOids(commit);
+      const parent = await this.listTreeBlobOids(captureParent);
+      const footprint = [...new Set([...tree.keys(), ...parent.keys()])].filter((p) => tree.get(p) !== parent.get(p));
+      horizonPaths = footprint.filter((p) => writeHorizons.some((h) => h.touched.some((q) => changedPathsConflict(p, q)))).sort();
+    }
+    this.pendingOwnCaptures = [...this.pendingOwnCaptures.filter((c) => c.commit !== commit),
+      { commit, capture_parent: captureParent, horizon_paths: horizonPaths }].slice(-OWN_CAPTURE_LIMIT);
+  }
+
+  // OBTS-PER-OWN-001: the stored capture records and those still waiting in
+  // memory, the waiting ones replacing stored entries for the same commit.
+  ownCaptureRecords(saved) {
+    const pending = this.pendingOwnCaptures;
+    return [...saved.own_captures.filter((c) => !pending.some((p) => p.commit === c.commit)), ...pending].slice(-OWN_CAPTURE_LIMIT);
   }
 
   // OBTS-SYNC-OWN-001: T (local_main) when every path of S proves that only this
@@ -9217,7 +9225,7 @@ class ObtsObsidianClient {
     }
     // (a) own lineage on T's first-parent walk down to B.
     const state = await this.readState();
-    const captures = new Map(saved.own_captures.map((capture) => [capture.commit, capture]));
+    const captures = new Map(this.ownCaptureRecords(saved).map((capture) => [capture.commit, capture]));
     const uploads = [];
     let commit = localMain;
     for (let steps = 0; ; steps += 1) {

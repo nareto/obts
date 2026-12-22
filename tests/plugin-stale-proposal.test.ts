@@ -5044,6 +5044,53 @@ describe('own-lineage base claim', () => {
   });
 
   // Control (rule 2): a live horizon of a plugin write on the path.
+  // OBTS-PER-OWN-001: a capture record waits in memory until the next
+  // provenance mutation writes it.
+  async function holdCaptureInMemory(f: Awaited<ReturnType<typeof fixture>>, commit: string) {
+    let capture: any;
+    await f.core.mutateStaleProvenance(async (saved: any) => {
+      capture = saved.own_captures.find((entry: any) => entry.commit === commit);
+      saved.own_captures = saved.own_captures.filter((entry: any) => entry.commit !== commit);
+    });
+    expect(capture).toBeTruthy();
+    f.core.pendingOwnCaptures = [capture];
+    return capture;
+  }
+
+  it('stores a capture record with the next provenance mutation, not when the commit is made', async () => {
+    const f = await fixture();
+    await f.core.adapter.write('note.md', FIRST);
+    const commit = await f.core.createLocalCommit('own edit');
+    expect((await f.provenance()).own_captures.some((entry: any) => entry.commit === commit)).toBe(false);
+    expect(f.core.pendingOwnCaptures.map((entry: any) => entry.commit)).toEqual([commit]);
+    await f.core.mutateStaleProvenance(async () => undefined);
+    expect((await f.provenance()).own_captures.find((entry: any) => entry.commit === commit))
+      .toEqual({ commit, capture_parent: f.m0, horizon_paths: [] });
+    expect(f.core.pendingOwnCaptures).toEqual([]);
+  });
+
+  it('claims on a capture record still waiting in memory', async () => {
+    const { f, u } = await ownUploadUnderOldBookkeeping();
+    await holdCaptureInMemory(f, u!);
+    const saved = await f.provenance();
+    expect(saved.own_captures.some((entry: any) => entry.commit === u)).toBe(false);
+    expect(await f.core.ownLineageClaim(saved, u, f.m0, ['note.md'])).toBe(u);
+    const q = await queueCohort(f);
+    expect(q.pending_proposal_base).toBe(u);
+    expect((await f.provenance()).own_captures.some((entry: any) => entry.commit === u)).toBe(true);
+  });
+
+  it('keeps the base when a restart lost a capture record that was still waiting in memory', async () => {
+    const { f, u } = await ownUploadUnderOldBookkeeping();
+    await holdCaptureInMemory(f, u!);
+    // A crash or restart drops the client's memory.
+    const next = await f.restart();
+    expect(next.core.pendingOwnCaptures).toEqual([]);
+    const state = await next.plugin.readState();
+    await next.core.queueStaleCohort(state.local_main, state.server_device_ref);
+    expect((await next.plugin.readQueue()).pending_proposal_base).toBe(f.m0);
+  });
+
   it('keeps the base while a horizon of a plugin write touches the path', async () => {
     const { f, u } = await ownUploadUnderOldBookkeeping();
     await f.core.mutateStaleProvenance(async (saved: any) => {
