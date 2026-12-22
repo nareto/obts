@@ -4260,6 +4260,15 @@ class ObtsObsidianClient {
     return this.lastPackMaintenance;
   }
 
+  // A file the user saves or moves while an attempt reads the vault ends that
+  // attempt. Captures that know how to continue handle the race themselves; one
+  // that escapes them is still only a retry, never an error the user must see.
+  retryAfterSnapshotRace(error) {
+    if (!(error instanceof LocalSnapshotChangedError)) return error;
+    this.plugin.syncQueued = true;
+    return new ObtsBlockedError("local_snapshot_changed", "Local files changed while obts was checking them. Sync will retry.");
+  }
+
   // The headless host calls syncOnce directly, without the plugin's beginSync
   // lease; that path still owns one timing attempt when nothing else does.
   async syncOnce(options = {}) {
@@ -4269,7 +4278,8 @@ class ObtsObsidianClient {
       const result = await this.performSyncOnce(options);
       completed = true;
       return result;
-    } catch (error) {
+    } catch (caught) {
+      const error = this.retryAfterSnapshotRace(caught);
       this.noteSyncTimingError(error && typeof error === "object" ? error.code : "unknown");
       throw error;
     } finally {
@@ -6565,7 +6575,8 @@ class ObtsObsidianClient {
       const result = await this.performPollRemoteEventsAndApply(options);
       completed = true;
       return result;
-    } catch (error) {
+    } catch (caught) {
+      const error = this.retryAfterSnapshotRace(caught);
       this.noteSyncTimingError(error && typeof error === "object" ? error.code : "unknown");
       throw error;
     } finally {

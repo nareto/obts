@@ -785,14 +785,6 @@ class World {
     if (state.last_error_code === 'conflict_review_required' || queue.status === 'conflicted') {
       return { kind: 'review', step, message: 'the writer is waiting for review', details: { last_error_code: state.last_error_code, queue_status: queue.status } };
     }
-    if (error && !error.code && error.message === 'Local vault contents changed during a consistency checkpoint.') {
-      // Escapes syncOnce uncaught; the Obsidian plugin then records `sync_error` and retries with
-      // backoff. A user-visible error, not a conflict: counted and traced, not failed.
-      this.count('uncaught-local-snapshot-changed');
-      const frames = String(error.stack ?? '').split('\n').slice(1, 6).map((frame) => frame.trim().replace(/\(.*\/(main\.cjs:\d+):\d+\)/u, '($1)')).join(' < ');
-      this.trace.push(`      sync threw LocalSnapshotChangedError (plugin shows sync_error and retries): ${frames}`);
-      error = null;
-    }
     if (error && !pluginMain.isTerminalSyncError(error?.code) && error?.code) {
       // A retryable outcome (the plugin schedules another attempt); not a failure by itself.
       this.count(`retry:${error.code}`);

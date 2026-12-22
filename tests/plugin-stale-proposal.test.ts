@@ -5418,3 +5418,63 @@ describe('own-lineage base claim and another device\'s explicit folder change', 
     if (withDecision.outcome.status === 'Synced') expect(withDecision.outcome.note).toBe(BASE.replace('last', 'own first edit, typed on'));
   });
 });
+
+// A pending rename, obligation or horizon makes the capture stage read the
+// whole vault before an ordinary commit is tried. A file the user saves during
+// that read ends the attempt like it does in an ordinary capture: a retry, not
+// an error the user sees.
+describe('a file that changes while a sync reads the vault for a pending rename', () => {
+  const TYPED = BASE.replace('last', 'last and typed while the sync was reading');
+
+  /** Saves `text` into `path` right after the sync has read it, once. */
+  function saveDuringRead(core: any, path: string, text: string) {
+    const readBinary = core.adapter.readBinary.bind(core.adapter);
+    let fired = false;
+    core.adapter.readBinary = async (filePath: string) => {
+      const bytes = await readBinary(filePath);
+      if (!fired && filePath === path) {
+        fired = true;
+        await core.adapter.write(path, text);
+      }
+      return bytes;
+    };
+    return () => fired;
+  }
+
+  it('ends the attempt as a retry, and the next syncs carry the rename with the typed text', async () => {
+    const f = await fixture();
+    await f.core.adapter.rename('note.md', 'renamed.md');
+    await f.core.recordLocalRenameHint('note.md', 'renamed.md');
+    const fired = saveDuringRead(f.core, 'renamed.md', TYPED);
+    f.core.plugin.syncQueued = false;
+    const error = await f.plugin.syncOnce().then(() => null, (reason: any) => reason);
+    expect(fired()).toBe(true);
+    expect(error).toMatchObject({ code: 'local_snapshot_changed' });
+    expect(f.core.plugin.syncQueued).toBe(true);
+    // What the plugin records and shows for that code.
+    await f.core.markBlocked(error.code);
+    expect((await f.plugin.readState()).status_label).toBe('Checking');
+    f.core.plugin.syncQueued = false;
+    await f.core.recordLocalChangeHint(['renamed.md']);
+    // The first sync after a rename settles it and reports Checking, with or
+    // without the race; the next one is Synced.
+    expect((await f.plugin.syncOnce()).status).toBe('Checking');
+    expect((await f.plugin.readState()).last_error_code).toBeNull();
+    expect((await f.plugin.syncOnce()).status).toBe('Synced');
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+    expect(await f.canonical('renamed.md')).toBe(TYPED);
+    await expect(f.canonical('note.md')).rejects.toThrow();
+    expect(await readFile(join(f.dir, 'renamed.md'), 'utf8')).toBe(TYPED);
+  });
+
+  it('ends a background poll as the same retry', async () => {
+    const f = await fixture();
+    const raced = await f.core.captureLocalFileSnapshot(['missing.md']).then(() => null, (reason: any) => reason);
+    expect(raced).toBeInstanceOf(Error);
+    expect(raced.code).toBeUndefined();
+    f.core.performPollRemoteEventsAndApply = async () => { throw raced; };
+    f.core.plugin.syncQueued = false;
+    await expect(f.core.pollRemoteEventsAndApply()).rejects.toMatchObject({ code: 'local_snapshot_changed' });
+    expect(f.core.plugin.syncQueued).toBe(true);
+  });
+});
