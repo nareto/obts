@@ -1343,7 +1343,7 @@ describe('rename or move into a folder the accepted own commit does not contain'
   // The single-writer torture seeds: the move is recorded while the device's
   // own ordinary commit P uploads, and the server merges P with another
   // device's unrelated change, so the target is a merge that carries P's source.
-  async function moveWhileOwnCommitUploads(destination: string, alsoInP: Record<string, string> = {}) {
+  async function moveWhileOwnCommitUploads(destination: string, alsoInP: Record<string, string> = {}, remoteSource = BASE, typed = continued) {
     const f = await fixture();
     await f.core.adapter.write('note.md', LOCAL);
     for (const [path, text] of Object.entries(alsoInP)) await f.core.adapter.write(path, text);
@@ -1351,13 +1351,176 @@ describe('rename or move into a folder the accepted own commit does not contain'
     await f.core.writeQueue({ pending_commit: p, pending_proposal_base: null, expected_device_ref: f.m0, status: 'queued_local', attempts: 0 });
     await f.core.writeState({ ...await f.plugin.readState(), local_head: p });
     await f.core.adapter.rename('note.md', destination);
-    await f.core.adapter.write(destination, continued);
+    await f.core.adapter.write(destination, typed);
     await f.core.recordLocalRenameHint('note.md', destination);
     expect((await f.provenance()).rename_pairs[0]).toMatchObject({ source_path: 'note.md', destination_path: destination, base: f.m0 });
-    await f.remote(BASE, { 'untouched.md': 'remote unrelated edit\n' });
+    await f.remote(remoteSource, { 'untouched.md': 'remote unrelated edit\n' });
     expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('merged');
     return { ...f, p };
   }
+
+  // Rule 2 control: another device's change to the source after the pair base
+  // differs from P in the target, so the pair keeps its base and the change
+  // ends in a merge or a protected conflict, never in silent loss.
+  it('keeps another device\'s change to the source that the target carries', async () => {
+    const remoteText = BASE.replace('first', 'remote first');
+    const f = await moveWhileOwnCommitUploads('folder/note.md', {}, remoteText);
+    const target = await f.server.git.getRef(f.vaultId, 'refs/heads/main');
+    await f.core.pullAndApply(true);
+    expect((await f.plugin.readState()).local_main).toBe(target);
+    const q = await f.plugin.readQueue();
+    expect(q.pending_proposal_base).toBe(f.m0);
+    const result = await f.core.uploadQueuedCommit(q);
+    expect(await readFile(join(f.dir, 'folder/note.md'), 'utf8')).toBe(continued);
+    if (result.status === 'merged') {
+      expect(await f.canonical('folder/note.md')).toBe(LOCAL.replace('first', 'remote first').replace('local', 'local continued'));
+      await expect(f.canonical('note.md')).rejects.toThrow();
+    } else {
+      expect(result.status).toBe('conflicted');
+      expect(await f.server.git.getRef(f.vaultId, 'refs/heads/main')).toBe(target);
+      expect(await f.canonical()).toBe(LOCAL.replace('first', 'remote first'));
+    }
+  });
+
+  // OBTS-SYNC-RENAME-001: the pair that preApply kept at K, because the target
+  // carries another device's change to the source, is captured at K. The apply
+  // of the target left an obligation on the source at its newer pre-apply base
+  // P; the proposal does not take it, and the frozen pair carries the
+  // proposal's base, so the device reads back the intent it wrote.
+  const REMOTE_FIRST = BASE.replace('first', 'remote first');
+  const TARGET_NOTE = LOCAL.replace('first', 'remote first');
+  const destinations = [['a rename in the same folder', 'renamed.md'], ['a move into a new folder', 'folder/note.md']] as const;
+  const openConflicts = async (f: Awaited<ReturnType<typeof fixture>>) =>
+    (await f.server.store.snapshot()).conflicts.filter((r) => r.status === 'open');
+
+  async function captureKeptPair(destination: string, typed: string) {
+    const f = await moveWhileOwnCommitUploads(destination, {}, REMOTE_FIRST, typed);
+    const target = await f.server.git.getRef(f.vaultId, 'refs/heads/main');
+    await f.core.pullAndApply(true);
+    expect((await f.plugin.readState()).local_main).toBe(target);
+    expect((await f.provenance()).intent).toMatchObject({ base: f.m0, outcome: null,
+      rename_pairs: [{ source_path: 'note.md', destination_path: destination, base: f.m0 }] });
+    expect(await f.plugin.readQueue()).toMatchObject({ pending_proposal_base: f.m0,
+      pending_rename_pairs: [{ source_path: 'note.md', destination_path: destination }] });
+    return { ...f, target };
+  }
+
+  async function syncUntilSettled(f: Awaited<ReturnType<typeof fixture>>) {
+    let status = '';
+    for (let attempt = 0; attempt < 6 && !['Synced', 'Conflict resolution needed'].includes(status); attempt += 1) {
+      await markHorizonsExpired(f.core);
+      status = (await f.plugin.syncOnce()).status;
+    }
+    return status;
+  }
+
+  // Once the outcome settled, an edit is ordinary work on main: no stale
+  // evidence on the note, no stale cohort, Synced without a conflict.
+  async function expectNextEditOrdinary(f: Awaited<ReturnType<typeof captureKeptPair>>, path: string) {
+    expect(await syncUntilSettled(f)).toBe('Synced');
+    expect((await f.provenance()).obligations).toEqual({});
+    expect((await f.provenance()).rename_pairs).toEqual([]);
+    const edited = `${await readFile(join(f.dir, path), 'utf8')}next edit\n`;
+    await f.core.adapter.write(path, edited);
+    await f.plugin.recordLocalChangeHint([path]);
+    const state = await f.plugin.readState();
+    await f.core.queueStaleCohort(state.local_main, state.server_device_ref);
+    expect((await f.plugin.readQueue()).pending_commit).toBeNull();
+    expect(await syncUntilSettled(f)).toBe('Synced');
+    expect(await f.canonical(path)).toBe(edited);
+    expect(await openConflicts(f)).toEqual([]);
+    expect((await f.plugin.readState()).last_error_code).toBeNull();
+  }
+
+  it.each(destinations)('merges another device\'s change on another line with %s and the text typed after it', async (_kind, destination) => {
+    const typed = LOCAL.replace('unchanged middle', 'unchanged middle typed');
+    const f = await captureKeptPair(destination, typed);
+    expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('merged');
+    const merged = TARGET_NOTE.replace('unchanged middle', 'unchanged middle typed');
+    expect(await f.canonical(destination)).toBe(merged);
+    await expect(f.canonical('note.md')).rejects.toThrow();
+    expect(await f.canonical('untouched.md')).toBe('remote unrelated edit\n');
+    expect(await openConflicts(f)).toEqual([]);
+    await f.core.pullAndApply(true);
+    expect(await readFile(join(f.dir, destination), 'utf8')).toBe(merged);
+    await expectNextEditOrdinary(f, destination);
+  });
+
+  it.each(destinations.flatMap(([kind, destination]) =>
+    (['keep_server', 'use_device'] as const).map((choice) => [kind, choice, destination] as const)))(
+    'keeps another device\'s change on the same line in one protected conflict with %s, resolved %s', async (_kind, choice, destination) => {
+      const typed = LOCAL.replace('first', 'typed first');
+      const f = await captureKeptPair(destination, typed);
+      expect((await f.core.uploadQueuedCommit(await f.plugin.readQueue())).status).toBe('conflicted');
+      expect(await f.server.git.getRef(f.vaultId, 'refs/heads/main')).toBe(f.target);
+      expect(await f.canonical()).toBe(TARGET_NOTE);
+      expect(await readFile(join(f.dir, destination), 'utf8')).toBe(typed);
+      const [conflict, ...others] = await openConflicts(f);
+      expect(others).toEqual([]);
+      expect(conflict!.base_commit).toBe(f.m0);
+      const review = await f.server.app.inject({ method: 'GET', headers: f.headers,
+        url: `/api/v1/vaults/${f.vaultId}/conflicts/${conflict!.conflict_id}` });
+      expect((await f.server.app.inject({ method: 'POST', headers: f.headers,
+        url: `/api/v1/vaults/${f.vaultId}/conflicts/${conflict!.conflict_id}/resolve`,
+        payload: { expected_main: review.json().conflict.expected_main, resolution_kind: choice } })).statusCode).toBe(200);
+      await f.plugin.pollRemoteEventsAndApply();
+      expect(await syncUntilSettled(f)).toBe('Synced');
+      expect(await openConflicts(f)).toEqual([]);
+      if (choice === 'keep_server') {
+        // OBTS-SYNC-ACK-001: the device's files still equal the conflicted
+        // proposal's entries, so they take the kept server state; the
+        // device's text stays in the conflict record.
+        expect(await f.canonical()).toBe(TARGET_NOTE);
+        await expect(f.canonical(destination)).rejects.toThrow();
+        expect(await readFile(join(f.dir, 'note.md'), 'utf8')).toBe(TARGET_NOTE);
+        await expect(readFile(join(f.dir, destination))).rejects.toMatchObject({ code: 'ENOENT' });
+        expect((await f.server.git.readBlobAtPath(f.vaultId, conflict!.device_commit, destination)).toString()).toBe(typed);
+        await expectNextEditOrdinary(f, 'note.md');
+      } else {
+        expect(await f.canonical(destination)).toBe(typed);
+        await expect(f.canonical('note.md')).rejects.toThrow();
+        expect(await readFile(join(f.dir, destination), 'utf8')).toBe(typed);
+        await expectNextEditOrdinary(f, destination);
+      }
+    });
+
+  it('captures the kept pair at its base across a restart before the upload', async () => {
+    const typed = LOCAL.replace('unchanged middle', 'unchanged middle typed');
+    const f = await captureKeptPair('folder/note.md', typed);
+    const next = await f.restart();
+    expect((await next.plugin.readState()).last_error_code).toBeNull();
+    const q = await next.plugin.readQueue();
+    expect(q.pending_proposal_base).toBe(f.m0);
+    expect((await next.core.uploadQueuedCommit(q)).status).toBe('merged');
+    expect(await f.canonical('folder/note.md')).toBe(TARGET_NOTE.replace('unchanged middle', 'unchanged middle typed'));
+    await next.core.pullAndApply(true);
+    expect((await next.plugin.syncOnce()).status).toBe('Synced');
+    expect(await openConflicts(f)).toEqual([]);
+  });
+
+  // OBTS-SYNC-RENAME-001: a frozen proposal has one base. A pending pair whose
+  // base is newer than its endpoints' obligations is frozen at the proposal's
+  // older base, never with its own.
+  it('freezes a pair recorded at a newer base than its endpoints\' obligations at the proposal\'s base', async () => {
+    const f = await fixture();
+    // Another device's change to the note keeps OBTS-SYNC-OWN-001 from claiming main.
+    const c = await f.remote(REMOTE_FIRST);
+    await f.core.pullAndApply(true);
+    await f.core.adapter.rename('note.md', 'renamed.md');
+    await f.core.recordLocalRenameHint('note.md', 'renamed.md');
+    await f.core.mutateStaleProvenance(async (saved: any) => {
+      saved.rename_pairs[0].base = c;
+      for (const p of ['note.md', 'renamed.md']) saved.obligations[p] = { base: f.m0, generation: 0, signature: 'uncaptured' };
+    });
+    expect(await f.core.queueStaleCohort(c, (await f.plugin.readState()).server_device_ref)).toBe(true);
+    expect((await f.provenance()).intent).toMatchObject({ base: f.m0,
+      rename_pairs: [{ source_path: 'note.md', destination_path: 'renamed.md', base: f.m0 }] });
+    const q = await f.plugin.readQueue();
+    expect(q.pending_proposal_base).toBe(f.m0);
+    expect((await f.core.uploadQueuedCommit(q)).status).toBe('merged');
+    expect(await f.canonical('renamed.md')).toBe(REMOTE_FIRST);
+    await expect(f.canonical('note.md')).rejects.toThrow();
+  });
 
   it.each([
     ['a move', 'folder/note.md'],

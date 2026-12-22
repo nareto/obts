@@ -9357,7 +9357,10 @@ class ObtsObsidianClient {
           obligation?.base || sticky[0] || pairBase || (relevantHorizons[0] && this.staleHorizonBase(relevantHorizons[0], p));
         if (!base && current.rename_pairs.some((pair) => relatedPaths.some((path) =>
           changedPathsConflict(path, pair.source_path) || changedPathsConflict(path, pair.destination_path)))) base = targetMain;
-        if (!relatedPair?.lineage_confirmed) for (const candidate of [...sticky, ...relevantHorizons.map((h) => this.staleHorizonBase(h, p))])
+        // OBTS-SYNC-RENAME-001: the pair's own base is an applicable base of
+        // both endpoints, so an endpoint obligation never stands above it.
+        if (!relatedPair?.lineage_confirmed) for (const candidate of [...sticky, ...relevantHorizons.map((h) => this.staleHorizonBase(h, p)),
+          ...(pairBase ? [pairBase] : [])])
           if (base && await older(candidate, base)) base = candidate;
         if (!base) continue;
         const descendants = inventory.descendants(p).map(([q, v]) => [q, v.entry.oid]);
@@ -9482,7 +9485,11 @@ class ObtsObsidianClient {
       renamePairs = current.rename_pairs.filter((pair) => cohort.includes(pair.source_path) || cohort.includes(pair.destination_path));
       target = await this.listTreeBlobOids(targetMain);
       const baseTree = await this.listTreeBlobOids(base);
-      const unprovable = renamePairs.filter((pair) =>
+      // OBTS-SYNC-RENAME-001: a frozen pair takes the proposal's base, which
+      // must be the pair's base or an ancestor of it.
+      const pairsOlderOrUnrelated = [];
+      for (const pair of renamePairs) if (!await this.isAncestor(base, pair.base)) pairsOlderOrUnrelated.push(pair);
+      const unprovable = renamePairs.filter((pair) => pairsOlderOrUnrelated.includes(pair) ||
         !cohort.includes(pair.source_path) || !cohort.includes(pair.destination_path) ||
         current.obligations[pair.source_path]?.base !== base || current.obligations[pair.destination_path]?.base !== base ||
         !baseTree.has(pair.source_path) || baseTree.has(pair.destination_path) ||
@@ -9548,7 +9555,9 @@ class ObtsObsidianClient {
       // publication writes, and the records that held B move to the claimed
       // base in it; when the claim no longer holds, B stands and nothing moves.
       let intentBase = base;
-      let intentPairs = renamePairs;
+      // OBTS-SYNC-RENAME-001: one base per frozen proposal; the reader rejects
+      // an intent whose pair base differs from its own.
+      let intentPairs = renamePairs.map((pair) => Object.assign({}, pair, { base }));
       if (claim) {
         claim.confirmed = (await this.readState()).local_main === claim.to &&
           await this.ownLineageClaim(saved, claim.to, base, claim.paths) === claim.to;

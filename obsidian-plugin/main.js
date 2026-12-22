@@ -32572,7 +32572,11 @@ var ObtsObsidianClient = class {
         let base = relatedPair?.lineage_confirmed ? pairBase : obligation?.base || sticky[0] || pairBase || relevantHorizons[0] && this.staleHorizonBase(relevantHorizons[0], p);
         if (!base && current.rename_pairs.some((pair) => relatedPaths.some((path2) => changedPathsConflict(path2, pair.source_path) || changedPathsConflict(path2, pair.destination_path)))) base = targetMain;
         if (!relatedPair?.lineage_confirmed) {
-          for (const candidate of [...sticky, ...relevantHorizons.map((h) => this.staleHorizonBase(h, p))])
+          for (const candidate of [
+            ...sticky,
+            ...relevantHorizons.map((h) => this.staleHorizonBase(h, p)),
+            ...pairBase ? [pairBase] : []
+          ])
             if (base && await older(candidate, base)) base = candidate;
         }
         if (!base) continue;
@@ -32674,7 +32678,9 @@ var ObtsObsidianClient = class {
       renamePairs = current.rename_pairs.filter((pair) => cohort.includes(pair.source_path) || cohort.includes(pair.destination_path));
       target = await this.listTreeBlobOids(targetMain);
       const baseTree = await this.listTreeBlobOids(base);
-      const unprovable = renamePairs.filter((pair) => !cohort.includes(pair.source_path) || !cohort.includes(pair.destination_path) || current.obligations[pair.source_path]?.base !== base || current.obligations[pair.destination_path]?.base !== base || !baseTree.has(pair.source_path) || baseTree.has(pair.destination_path) || snapshot.entries.has(pair.source_path) || !snapshot.entries.has(pair.destination_path));
+      const pairsOlderOrUnrelated = [];
+      for (const pair of renamePairs) if (!await this.isAncestor(base, pair.base)) pairsOlderOrUnrelated.push(pair);
+      const unprovable = renamePairs.filter((pair) => pairsOlderOrUnrelated.includes(pair) || !cohort.includes(pair.source_path) || !cohort.includes(pair.destination_path) || current.obligations[pair.source_path]?.base !== base || current.obligations[pair.destination_path]?.base !== base || !baseTree.has(pair.source_path) || baseTree.has(pair.destination_path) || snapshot.entries.has(pair.source_path) || !snapshot.entries.has(pair.destination_path));
       if (!unprovable.length) break;
       passLimit ?? (passLimit = current.rename_pairs.length);
       if (pass >= passLimit) {
@@ -32728,7 +32734,7 @@ var ObtsObsidianClient = class {
     await this.mutateStaleProvenance(async (saved) => {
       if (saved.intent && !saved.intent.outcome) throw new ObtsBlockedError("stale_intent_mismatch", "A frozen proposal still owns stale authoring evidence.");
       let intentBase = base;
-      let intentPairs = renamePairs;
+      let intentPairs = renamePairs.map((pair) => Object.assign({}, pair, { base }));
       if (claim) {
         claim.confirmed = (await this.readState()).local_main === claim.to && await this.ownLineageClaim(saved, claim.to, base, claim.paths) === claim.to;
         if (claim.confirmed) {
