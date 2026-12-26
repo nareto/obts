@@ -226,30 +226,32 @@ pub(crate) fn openapi_spec() -> Value {
                 },
                 "RecentNoteSummary": {
                     "type": "object",
-                    "required": ["id", "title", "summary", "tags", "updated_at", "link_count", "backlink_count"],
+                    "required": ["id", "file_type", "title", "summary", "tags", "updated_at", "link_count", "backlink_count"],
+                    "description": "One Markdown note, canvas or Base.",
                     "properties": {
                         "id": {
                             "type": "string",
-                            "description": "Canonical vault-relative note ID. Pass this unchanged to `get_vault_file(id=...)` when exact file content is needed."
+                            "description": "Canonical vault-relative file ID. Pass this unchanged to `get_vault_file(id=...)` when exact file content is needed."
                         },
-                        "uid": {"type": "string", "description": "Stable note reference from `uid` frontmatter, usable as an id on the next read. Absent when the note has no uid."},
+                        "file_type": {"type": "string", "enum": ["md", "base", "canvas"], "description": "The note endpoints read `md` only; open a canvas or Base through the vault-file endpoints."},
+                        "uid": {"type": "string", "description": "Stable file reference: Markdown frontmatter `uid` or canvas `metadata.frontmatter.uid`, usable as an id on the next read. Absent for Bases and files without a uid."},
                         "title": {
                             "type": "string",
-                            "description": "Exact filename-derived title. Use `query_notes(title_exact=...)` for title lookup; this may differ from the first markdown H1."
+                            "description": "Exact filename-derived title, without the extension. Use `query_notes(title_exact=...)` for title lookup; this may differ from the first markdown H1."
                         },
                         "heading_title": {
                             "type": ["string", "null"],
                             "description": "First markdown H1 when present. Display-only metadata; do not use this as an exact title lookup key."
                         },
-                        "summary": {"type": "string"},
-                        "tags": {"type": "array", "items": {"type": "string"}},
+                        "summary": {"type": "string", "description": "Heading outline of a note. Empty for a canvas or Base."},
+                        "tags": {"type": "array", "items": {"type": "string"}, "description": "A canvas carries its tags in `metadata.frontmatter.tags`; a Base has none."},
                         "updated_at": {
                             "type": "string",
                             "format": "date-time",
                             "description": "Stored note update time: frontmatter `updated` (RFC3339) if present, otherwise Livesync file mtime, otherwise ingest time"
                         },
-                        "link_count": {"type": "integer", "minimum": 0},
-                        "backlink_count": {"type": "integer", "minimum": 0},
+                        "link_count": {"type": "integer", "minimum": 0, "description": "Links between notes. Always 0 for a canvas or Base, which the link graph does not cover."},
+                        "backlink_count": {"type": "integer", "minimum": 0, "description": "Links between notes. Always 0 for a canvas or Base, which the link graph does not cover."},
                         "search_score": {"type": ["number", "null"], "format": "float"},
                         "search_match_type": {
                             "anyOf": [
@@ -257,7 +259,7 @@ pub(crate) fn openapi_spec() -> Value {
                                 {"type": "null"}
                             ]
                         },
-                        "search_snippet": {"type": ["string", "null"]},
+                        "search_snippet": {"type": ["string", "null"], "description": "Matching passage of a note. Absent for a canvas or Base, which matches by name only."},
                         "matched_chunk_id": {"type": ["string", "null"]},
                         "matched_heading_path": {"type": ["string", "null"]},
                         "matched_snippet": {"type": ["string", "null"]}
@@ -312,11 +314,19 @@ pub(crate) fn openapi_spec() -> Value {
                         "created_before": {"type": ["string", "null"], "format": "date-time"},
                         "updated_after": {"type": ["string", "null"], "format": "date-time"},
                         "updated_before": {"type": ["string", "null"], "format": "date-time"},
-                        "has_frontmatter": {"type": "array", "items": {"type": "string"}, "default": []},
+                        "has_frontmatter": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "default": [],
+                            "description": "Require every listed frontmatter key. A canvas keeps them in `metadata.frontmatter`; a Base has none."
+                        },
                         "missing_frontmatter": {"type": "array", "items": {"type": "string"}, "default": []},
                         "path_prefix": {"type": ["string", "null"]},
-                        "title_exact": {"type": ["string", "null"]},
-                        "text_query": {"type": ["string", "null"]},
+                        "title_exact": {"type": ["string", "null"], "description": "File name without folder and extension, compared case-insensitively."},
+                        "text_query": {
+                            "type": ["string", "null"],
+                            "description": "Ranks Markdown notes by content and title. Except in `semantic` mode, a canvas or Base also matches when its name contains the whole query; its content is not searched."
+                        },
                         "search_mode": {
                             "anyOf": [
                                 {"$ref": "#/components/schemas/SearchMode"},
@@ -1220,7 +1230,7 @@ pub(crate) fn openapi_spec() -> Value {
             "/api/v1/search": {
                 "get": {
                     "tags": ["obts_bridge"],
-                    "summary": "Search notes",
+                    "summary": "Search the content of Markdown notes",
                     "security": [{"api_key": []}],
                     "parameters": [
                         query_param("q", true, json!({"type": "string"}), "Search query text"),
@@ -1259,7 +1269,7 @@ pub(crate) fn openapi_spec() -> Value {
             "/api/v1/notes/recent": {
                 "get": {
                     "tags": ["obts_bridge"],
-                    "summary": "List recent notes",
+                    "summary": "List recently updated notes, canvases and Bases",
                     "security": [{"api_key": []}],
                     "parameters": [
                         query_param("since", false, json!({"type": "string", "format": "date-time"}), "RFC3339 lower bound for stored note update time (frontmatter `updated`, then Livesync mtime, then ingest time)"),
@@ -1276,7 +1286,7 @@ pub(crate) fn openapi_spec() -> Value {
             "/api/v1/notes/query": {
                 "post": {
                     "tags": ["obts_bridge"],
-                    "summary": "Query notes by metadata, path, time, and optional ranked text search",
+                    "summary": "Query notes, canvases and Bases by metadata, path, time, and optional ranked text search",
                     "security": [{"api_key": []}],
                     "requestBody": {
                         "required": true,
@@ -1397,13 +1407,13 @@ pub(crate) fn openapi_spec() -> Value {
             "/api/v1/tags": {
                 "get": {
                     "tags": ["obts_bridge"],
-                    "summary": "List tags",
+                    "summary": "List the tags of notes and canvases",
                     "security": [{"api_key": []}],
                     "parameters": [
-                        query_param("created_after", false, json!({"type": "string", "format": "date-time"}), "Only include tags from notes created on or after this RFC3339 timestamp"),
-                        query_param("created_before", false, json!({"type": "string", "format": "date-time"}), "Only include tags from notes created on or before this RFC3339 timestamp"),
-                        query_param("updated_after", false, json!({"type": "string", "format": "date-time"}), "Only include tags from notes updated on or after this RFC3339 timestamp"),
-                        query_param("updated_before", false, json!({"type": "string", "format": "date-time"}), "Only include tags from notes updated on or before this RFC3339 timestamp")
+                        query_param("created_after", false, json!({"type": "string", "format": "date-time"}), "Only include tags from files created on or after this RFC3339 timestamp"),
+                        query_param("created_before", false, json!({"type": "string", "format": "date-time"}), "Only include tags from files created on or before this RFC3339 timestamp"),
+                        query_param("updated_after", false, json!({"type": "string", "format": "date-time"}), "Only include tags from files updated on or after this RFC3339 timestamp"),
+                        query_param("updated_before", false, json!({"type": "string", "format": "date-time"}), "Only include tags from files updated on or before this RFC3339 timestamp")
                     ],
                     "responses": {
                         "200": read_json_response("#/components/schemas/TagsResponse", "Tag counts"),
@@ -1954,6 +1964,21 @@ mod tests {
             spec["paths"]["/api/v1/vault-files/export"]["get"]["responses"]
                 .get("304")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn openapi_reports_the_file_type_of_every_search_row() {
+        let spec = openapi_spec();
+        let row = &spec["components"]["schemas"]["RecentNoteSummary"];
+        assert!(
+            row["required"]
+                .as_array()
+                .is_some_and(|required| required.contains(&json!("file_type")))
+        );
+        assert_eq!(
+            row["properties"]["file_type"]["enum"],
+            json!(["md", "base", "canvas"])
         );
     }
 

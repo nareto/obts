@@ -39,7 +39,7 @@ tools:
 
   - id: query_notes
     name: query_notes
-    description: "Filter and rank visible indexed Markdown notes. Example: `{ \"tags_all\": [\"project\"], \"sort_by\": \"updated_at\", \"sort_order\": \"desc\" }` lists notes carrying the exact case-sensitive tag; add `text_query` and `search_mode: \"hybrid\"` for ranked search. Use `semantic`, `fulltext`, or `hybrid`, and combine tag/time/frontmatter/path/title filters. Empty `notes` means no visible matches after filters; limit defaults to 20 and caps at 500. Use a result `id` or `uid` with `get_vault_file`; `heading_title` is display-only."
+    description: "Find visible Markdown notes, canvases and Bases; `file_type` tells them apart. Example: `{ \"tags_all\": [\"project\"], \"sort_by\": \"updated_at\", \"sort_order\": \"desc\" }` lists files with that exact case-sensitive tag. Combine tag/time/frontmatter/path/title filters. `text_query` ranks Markdown content (`hybrid`, `semantic` or `fulltext`) and, except in `semantic` mode, matches canvases and Bases by name only. Empty `notes` means no visible matches after filters; limit defaults to 20 and caps at 500. Use a result `id` or `uid` with `get_vault_file`; `heading_title` is display-only."
     inputSchema:
       type: object
       properties:
@@ -57,28 +57,28 @@ tools:
           type: array
           items:
             type: string
-          description: Exclude notes containing any listed tag
+          description: Exclude files carrying any listed tag
         created_after:
           type: string
           format: date-time
-          description: Keep notes created on or after this RFC3339 timestamp
+          description: Keep files created on or after this RFC3339 timestamp
         created_before:
           type: string
           format: date-time
-          description: Keep notes created on or before this RFC3339 timestamp
+          description: Keep files created on or before this RFC3339 timestamp
         updated_after:
           type: string
           format: date-time
-          description: Keep notes updated on or after this RFC3339 timestamp
+          description: Keep files updated on or after this RFC3339 timestamp
         updated_before:
           type: string
           format: date-time
-          description: Keep notes updated on or before this RFC3339 timestamp
+          description: Keep files updated on or before this RFC3339 timestamp
         has_frontmatter:
           type: array
           items:
             type: string
-          description: Require all listed frontmatter keys to exist
+          description: Require all listed frontmatter keys to exist; a canvas keeps them in `metadata.frontmatter` and a Base has none
         missing_frontmatter:
           type: array
           items:
@@ -86,13 +86,13 @@ tools:
           description: Require all listed frontmatter keys to be absent
         path_prefix:
           type: string
-          description: Restrict matches to note paths under this prefix
+          description: Restrict matches to paths under this prefix
         title_exact:
           type: string
-          description: Require an exact note title match using the filename stem
+          description: "Require an exact title: the file name without folder and extension"
         text_query:
           type: string
-          description: Optional text query for ranked search across the filtered candidates
+          description: Optional text query for ranked search across the filtered candidates. A canvas or Base matches when its name contains the whole query
         search_mode:
           type: string
           enum: [semantic, fulltext, hybrid]
@@ -110,7 +110,7 @@ tools:
           default: 20
           minimum: 0
           maximum: 500
-          description: Return at most this many notes; maximum 500.
+          description: Return at most this many files; maximum 500.
 
   - id: query_base
     name: query_base
@@ -155,26 +155,26 @@ tools:
 
   - id: list_tags
     name: list_tags
-    description: "List visible tag counts, optionally constrained by created/updated RFC3339 filters. Example: `{ \"updated_after\": \"2026-01-01T00:00:00Z\" }`; tags on non-visible notes are not counted, and an empty `tags` array means no visible notes matched the time filters."
+    description: "List visible tag counts across notes and canvases, optionally constrained by created/updated RFC3339 filters. Example: `{ \"updated_after\": \"2026-01-01T00:00:00Z\" }`; tags on non-visible files are not counted, and an empty `tags` array means no visible tagged file matched the time filters."
     inputSchema:
       type: object
       properties:
         created_after:
           type: string
           format: date-time
-          description: Only count tags from notes created on or after this RFC3339 timestamp
+          description: Only count tags from files created on or after this RFC3339 timestamp
         created_before:
           type: string
           format: date-time
-          description: Only count tags from notes created on or before this RFC3339 timestamp
+          description: Only count tags from files created on or before this RFC3339 timestamp
         updated_after:
           type: string
           format: date-time
-          description: Only count tags from notes updated on or after this RFC3339 timestamp
+          description: Only count tags from files updated on or after this RFC3339 timestamp
         updated_before:
           type: string
           format: date-time
-          description: Only count tags from notes updated on or before this RFC3339 timestamp
+          description: Only count tags from files updated on or before this RFC3339 timestamp
 
   - id: create_vault_file
     name: create_vault_file

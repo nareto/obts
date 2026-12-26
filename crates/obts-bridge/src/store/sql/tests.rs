@@ -3641,6 +3641,7 @@ async fn postgres_worker_projection_invalidates_block_source_generation() {
 }
 
 mod embedding;
+mod file_search;
 
 use serde_json::json;
 

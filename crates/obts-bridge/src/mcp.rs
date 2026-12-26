@@ -2758,6 +2758,8 @@ mod tests {
         assert!(query_notes.description.contains("case-sensitive tag"));
         assert!(query_notes.description.contains("Empty `notes`"));
         assert!(query_notes.description.contains("caps at 500"));
+        assert!(query_notes.description.contains("canvases and Bases"));
+        assert!(query_notes.description.contains("`file_type`"));
 
         let query_base = tool_named("query_base");
         assert!(query_base.description.contains("Base-compatible"));

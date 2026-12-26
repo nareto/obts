@@ -214,9 +214,12 @@ impl VaultStore {
             // Non-Markdown files keep their uid in this column because their body is not
             // retained; Markdown uid stays in the notes frontmatter.
             let uid = (write.note.is_none()).then(|| uid_from_content(&write.path, &write.content)).flatten();
+            // Search metadata of a file without a `notes` row, under the names `notes` uses.
+            let title = (write.note.is_none()).then(|| raw_file_title(&write.path));
+            let frontmatter = (write.note.is_none()).then(|| raw_file_frontmatter(&write.path, &write.content));
             let attachment_targets = crate::assets::attachment_index_targets(&write.path, &write.content);
-            writer.row("INSERT INTO vault_files(path,content,couchdb_rev,created_at,updated_at,indexed_at,projection_complete,projected_row_count,policy_tags,policy_owner,uid) VALUES($1,'',$2,$3,$4,$4,FALSE,0,$5,$6,$7) ON CONFLICT(path) DO UPDATE SET content='',couchdb_rev=$2,created_at=$3,updated_at=$4,indexed_at=$4,projection_complete=FALSE,projected_row_count=0,policy_tags=$5,policy_owner=$6,uid=$7",
-                Parameters::default().bind(&write.path)?.bind(&revision)?.bind(write.created_at)?.bind(write.updated_at)?.bind(policy_tags)?.bind(policy_owner)?.bind(uid)?).await?;
+            writer.row("INSERT INTO vault_files(path,content,couchdb_rev,created_at,updated_at,indexed_at,projection_complete,projected_row_count,policy_tags,policy_owner,uid,title,policy_title_ascii,lexical_title,frontmatter) VALUES($1,'',$2,$3,$4,$4,FALSE,0,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(path) DO UPDATE SET content='',couchdb_rev=$2,created_at=$3,updated_at=$4,indexed_at=$4,projection_complete=FALSE,projected_row_count=0,policy_tags=$5,policy_owner=$6,uid=$7,title=$8,policy_title_ascii=$9,lexical_title=$10,frontmatter=$11",
+                Parameters::default().bind(&write.path)?.bind(&revision)?.bind(write.created_at)?.bind(write.updated_at)?.bind(policy_tags)?.bind(policy_owner)?.bind(uid)?.bind(&title)?.bind(title.as_deref().map(str::to_ascii_lowercase))?.bind(title.as_deref().map(str::to_lowercase))?.bind(frontmatter)?).await?;
             writer.flush().await?;
             // Invalidating the file commits before any independently committed derived rows.
             let mut expected = 1i64;

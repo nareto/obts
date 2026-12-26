@@ -234,6 +234,8 @@ pub struct UnscopedRecentNoteSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct RecentNoteSummary {
     pub id: NoteId,
+    /// Which kind of document the row is: a note, a canvas or a Base.
+    pub file_type: NewNoteFileType,
     /// Stable reference from `uid` frontmatter, so a listed note can be named
     /// by uid on the next read.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -436,6 +438,7 @@ pub struct TagsResponse {
 impl UnscopedRecentNoteSummary {
     pub fn into_summary(self) -> RecentNoteSummary {
         RecentNoteSummary {
+            file_type: file_type_from_path(self.id.as_str()),
             id: self.id,
             uid: self.uid,
             title: self.title,
@@ -6096,6 +6099,16 @@ pub(crate) fn raw_file_policy_note(
     }
 }
 
+/// The frontmatter search filters read on a file without a `notes` row: a
+/// canvas's `metadata.frontmatter`, and an empty object for a Base.
+fn raw_file_frontmatter(path: &str, content: &str) -> Value {
+    if file_type_from_path(path) == NewNoteFileType::Canvas {
+        crate::canvas::canvas_frontmatter(content)
+    } else {
+        Value::Object(serde_json::Map::new())
+    }
+}
+
 /// File type of any vault file path. A path the bridge does not parse is
 /// `NewNoteFileType::Other`, never a mislabelled managed kind.
 pub(crate) fn file_type_from_path(path: &str) -> NewNoteFileType {
@@ -7690,6 +7703,15 @@ fn title_from_note_id(note_id: &str) -> String {
     } else {
         stem.to_string()
     }
+}
+
+/// The name Obsidian shows for a canvas or Base: the file name without folder
+/// and extension. The policy title of these files, `title_from_note_id`, keeps
+/// the extension.
+fn raw_file_title(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    stem.trim().to_string()
 }
 
 fn note_title_matches_exact(note: &StoredNote, title: &str) -> bool {

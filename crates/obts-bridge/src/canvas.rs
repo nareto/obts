@@ -155,11 +155,22 @@ pub fn canvas_uid(content: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The `metadata.frontmatter` object of canvas content, which search filters
+/// read as they read a note's frontmatter. Content that is not a valid canvas
+/// carries none, so this always agrees with [`canvas_policy_metadata`].
+pub fn canvas_frontmatter(content: &str) -> Value {
+    parse_valid_canvas(content)
+        .ok()
+        .and_then(|document| frontmatter_of(&document).cloned())
+        .unwrap_or_else(|| Value::Object(Map::new()))
+}
+
+fn frontmatter_of(document: &Value) -> Option<&Value> {
+    document.get(METADATA_KEY)?.get(FRONTMATTER_KEY)
+}
+
 fn policy_metadata_of(document: &Value) -> CanvasPolicyMetadata {
-    let Some(frontmatter) = document
-        .get(METADATA_KEY)
-        .and_then(|metadata| metadata.get(FRONTMATTER_KEY))
-    else {
+    let Some(frontmatter) = frontmatter_of(document) else {
         return CanvasPolicyMetadata::default();
     };
     let mut tags = extract_frontmatter_tags(frontmatter);
@@ -781,6 +792,21 @@ mod tests {
             canvas_uid(&canvas(json!({"metadata": {"frontmatter": {"uid": "  "}}}))),
             None
         );
+    }
+
+    #[test]
+    fn frontmatter_is_the_metadata_object_of_a_valid_canvas_only() {
+        let frontmatter = json!({"tags": ["map"], "status": "draft"});
+        let annotated = json!({"nodes": [], "edges": [], "metadata": {"frontmatter": frontmatter}});
+        assert_eq!(canvas_frontmatter(&annotated.to_string()), frontmatter);
+        let without_edges = json!({"nodes": [], "metadata": {"frontmatter": frontmatter}});
+        for content in [
+            canvas(json!({})),
+            "not json".to_string(),
+            without_edges.to_string(),
+        ] {
+            assert_eq!(canvas_frontmatter(&content), json!({}), "{content}");
+        }
     }
 
     #[test]

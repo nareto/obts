@@ -228,6 +228,7 @@ fn recent_summary(
     (link_count, backlink_count): (usize, usize),
 ) -> RecentNoteSummary {
     RecentNoteSummary {
+        file_type: file_type_from_path(note.id.as_str()),
         id: note.id,
         uid,
         title: note.title,
@@ -249,6 +250,12 @@ fn recent_summary(
 const METADATA: &str = "SELECT n.id, n.path, n.title, n.heading_title, n.summary, n.frontmatter,
  n.couchdb_rev, n.created_at, n.updated_at, n.indexed_at, n.embedding,
  ARRAY(SELECT tag FROM tags WHERE note_id=n.id ORDER BY tag) AS tags FROM notes n";
+
+/// The `compact_metadata` columns of a canvas or Base, which has no `notes` row.
+const FILE_METADATA: &str = "SELECT n.path AS id, n.path, n.title, NULL::text AS heading_title,
+ ''::text AS summary, jsonb_build_object('created_by',n.policy_owner) AS frontmatter,
+ n.couchdb_rev, n.created_at, n.updated_at, n.indexed_at, NULL::vector AS embedding,
+ n.policy_tags AS tags FROM vault_files n WHERE n.title IS NOT NULL";
 
 fn compact_metadata() -> String {
     METADATA.replace(
@@ -441,19 +448,23 @@ impl VaultStore {
         auth: &AuthContext,
         title: &str,
     ) -> Result<Note, ServiceError> {
-        let response = self
-            .sql_query_notes(
-                auth,
-                QueryNotesRequest {
-                    title_exact: Some(title.trim().to_string()),
-                    sort_by: Some(NoteSortField::UpdatedAt),
-                    limit: Some(1),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        let note = response.notes.first().ok_or(ServiceError::NotFound)?;
-        self.sql_get_note(auth, &note.id).await
+        // Only a note can be returned here, so a newer canvas or Base with the
+        // same name must not be the match.
+        let filter = QueryNotesRequest {
+            title_exact: Some(title.trim().to_string()),
+            ..Default::default()
+        };
+        let mut tx = self.db().pool.begin().await.map_err(unavailable)?;
+        self.sql_scope(auth, &mut tx, Some(&filter)).await?;
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT n.id FROM notes n WHERE n.id IN(SELECT id FROM bridge_scope) ORDER BY n.updated_at DESC,n.id COLLATE \"C\" LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        let id = id.ok_or(ServiceError::NotFound)?;
+        self.sql_get_note(auth, &NoteId::new(id)).await
     }
 
     pub(crate) async fn sql_get_file(
@@ -634,8 +645,8 @@ impl VaultStore {
         false
     }
 
-    /// Uids of the given notes, keyed by id. Compact metadata replaces the real
-    /// frontmatter, so a listed note's uid needs one extra bounded lookup.
+    /// Uids of the given files, keyed by id. Compact metadata replaces the real
+    /// frontmatter, so a listed file's uid needs one extra bounded lookup.
     async fn sql_uids_for(&self, ids: &[NoteId]) -> HashMap<NoteId, String> {
         if ids.is_empty() {
             return HashMap::new();
@@ -644,7 +655,7 @@ impl VaultStore {
             .iter()
             .map(|id| id.as_str().to_string())
             .collect::<Vec<_>>();
-        let rows = match sqlx::query("SELECT id, trim(frontmatter->>'uid') AS uid FROM notes WHERE id=ANY($1) AND trim(frontmatter->>'uid')<>''")
+        let rows = match sqlx::query("SELECT id, trim(frontmatter->>'uid') AS uid FROM notes WHERE id=ANY($1) AND trim(frontmatter->>'uid')<>'' UNION ALL SELECT path, uid FROM vault_files WHERE path=ANY($1) AND uid IS NOT NULL")
             .bind(values)
             .fetch_all(&self.db().pool)
             .await
@@ -815,6 +826,26 @@ impl VaultStore {
             let mut notes = Vec::new();
             let mut body_lease = None;
             for (id, score, kind) in ranked {
+                if !is_markdown_note_path(id.as_str()) {
+                    // A canvas or Base matches by its name alone, so there is no
+                    // body to read and no snippet to show.
+                    let row = sqlx::query(&format!("{FILE_METADATA} AND n.path=$1"))
+                        .bind(id.as_str())
+                        .fetch_one(&self.db().pool)
+                        .await
+                        .map_err(unavailable)?;
+                    let uid = self
+                        .sql_uids_for(std::slice::from_ref(&id))
+                        .await
+                        .remove(&id);
+                    let counts = counts.get(&id).copied().unwrap_or_default();
+                    let mut summary =
+                        recent_summary(metadata(&row).map_err(unavailable)?, uid, counts);
+                    summary.search_score = Some(score);
+                    summary.search_match_type = Some(kind);
+                    notes.push(summary);
+                    continue;
+                }
                 self.sql_authorized(auth, &id).await?;
                 let row = sqlx::query(&format!("{} WHERE n.id=$1", compact_metadata()))
                     .bind(id.as_str())
@@ -853,7 +884,7 @@ impl VaultStore {
             return Ok(response);
         }
         let mut tx = self.db().pool.begin().await.map_err(unavailable)?;
-        self.sql_scope(auth, &mut tx, Some(&request)).await?;
+        self.sql_search_scope(auth, &mut tx, &request).await?;
         let total: i64 = sqlx::query_scalar("SELECT count(*) FROM bridge_scope")
             .fetch_one(&mut *tx)
             .await
@@ -870,7 +901,7 @@ impl VaultStore {
         } else {
             "ASC"
         };
-        let rows = sqlx::query(&format!("{} WHERE n.id IN(SELECT id FROM bridge_scope) ORDER BY {column} {direction} NULLS LAST,n.id COLLATE \"C\" LIMIT $1",compact_metadata()))
+        let rows = sqlx::query(&format!("SELECT * FROM ({} WHERE n.id IN(SELECT id FROM bridge_scope) UNION ALL {FILE_METADATA} AND n.path IN(SELECT id FROM bridge_scope)) n ORDER BY {column} {direction} NULLS LAST,n.id COLLATE \"C\" LIMIT $1",compact_metadata()))
             .bind(limit as i64).fetch_all(&mut *tx).await.map_err(unavailable)?;
         let selected = rows
             .iter()
@@ -917,7 +948,10 @@ impl VaultStore {
             };
         let mut tx = self.db().pool.begin().await.map_err(unavailable)?;
         sqlx::query("CREATE TEMP TABLE bridge_candidates (id TEXT PRIMARY KEY, lexical REAL, semantic REAL) ON COMMIT DROP").execute(&mut *tx).await.map_err(unavailable)?;
-        self.sql_scope(auth, &mut tx, filter).await?;
+        match filter {
+            Some(filter) => self.sql_search_scope(auth, &mut tx, filter).await?,
+            None => self.sql_scope(auth, &mut tx, None).await?,
+        }
         let lexical = if filter.is_some() {
             "(2*((length(n.lexical_title)-length(replace(n.lexical_title,$2,'')))/length($2))::real + ((length(n.lexical_plaintext)-length(replace(n.lexical_plaintext,$2,'')))/length($2))::real)"
         } else {
@@ -935,8 +969,16 @@ impl VaultStore {
         };
         sqlx::query(&format!("INSERT INTO bridge_candidates SELECT n.id, CASE WHEN $3 AND {lexical_match} THEN {lexical} ELSE NULL END, CASE WHEN $4 THEN GREATEST((1-(n.embedding <=> $1))::real,(SELECT max((1-(b.embedding <=> $1))::real) FROM blocks b WHERE b.note_id=n.id AND b.embedding IS NOT NULL)) ELSE NULL END FROM notes n JOIN bridge_scope a ON a.id=n.id WHERE ($3 AND {lexical_match}) OR ($4 AND (n.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM blocks b WHERE b.note_id=n.id AND b.embedding IS NOT NULL)))"))
             .bind((!embedding.is_empty()).then(|| pgvector::Vector::from(embedding.clone())))
-            .bind(query_text).bind(!matches!(mode,SearchMode::Semantic)).bind(!matches!(mode,SearchMode::Fulltext) && !embedding.is_empty())
+            .bind(&query_text).bind(!matches!(mode,SearchMode::Semantic)).bind(!matches!(mode,SearchMode::Fulltext) && !embedding.is_empty())
             .execute(&mut *tx).await.map_err(unavailable)?;
+        if filter.is_some() && !matches!(mode, SearchMode::Semantic) {
+            // Canvases and Bases match by name, with the weight a note's title has.
+            sqlx::query("INSERT INTO bridge_candidates(id,lexical) SELECT n.path,(2*((length(n.lexical_title)-length(replace(n.lexical_title,$1,'')))/length($1)))::real FROM vault_files n JOIN bridge_scope a ON a.id=n.path WHERE strpos(n.lexical_title,$1)>0")
+                .bind(&query_text)
+                .execute(&mut *tx)
+                .await
+                .map_err(unavailable)?;
+        }
         let total: i64 = sqlx::query_scalar("SELECT count(*) FROM bridge_candidates")
             .fetch_one(&mut *tx)
             .await
@@ -968,7 +1010,8 @@ impl VaultStore {
         let rows=sqlx::query(&format!("WITH l AS (SELECT id,row_number() OVER (ORDER BY lexical DESC,id COLLATE \"C\") AS rank FROM bridge_candidates WHERE lexical IS NOT NULL),
             s AS (SELECT id,row_number() OVER (ORDER BY semantic DESC,id COLLATE \"C\") AS rank FROM bridge_candidates WHERE semantic IS NOT NULL)
             SELECT c.id,{score} AS score,c.lexical IS NOT NULL AS lexical,c.semantic IS NOT NULL AS semantic FROM bridge_candidates c
-            LEFT JOIN l ON l.id=c.id LEFT JOIN s ON s.id=c.id JOIN notes n ON n.id=c.id ORDER BY {column} {direction} NULLS LAST,c.id COLLATE \"C\" {id_direction} LIMIT $1"))
+            LEFT JOIN l ON l.id=c.id LEFT JOIN s ON s.id=c.id
+            JOIN (SELECT id,title,created_at,updated_at FROM notes UNION ALL SELECT path,title,created_at,updated_at FROM vault_files WHERE title IS NOT NULL) n ON n.id=c.id ORDER BY {column} {direction} NULLS LAST,c.id COLLATE \"C\" {id_direction} LIMIT $1"))
             .bind(MAX_NOTE_LIST_LIMIT as i64).fetch_all(&mut *tx).await.map_err(unavailable)?;
         let mut hits = Vec::new();
         for row in rows {
@@ -1085,16 +1128,16 @@ impl VaultStore {
         filter: NoteTimeFilter,
     ) -> Result<TagsResponse, ServiceError> {
         let mut tx = self.db().pool.begin().await.map_err(unavailable)?;
-        self.sql_scope(
+        self.sql_search_scope(
             auth,
             &mut tx,
-            Some(&QueryNotesRequest {
+            &QueryNotesRequest {
                 time_filter: filter,
                 ..Default::default()
-            }),
+            },
         )
         .await?;
-        let rows=sqlx::query("SELECT t.tag,count(*) AS count FROM tags t JOIN bridge_scope s ON s.id=t.note_id GROUP BY t.tag ORDER BY count DESC,t.tag COLLATE \"C\"")
+        let rows=sqlx::query("SELECT t.tag,count(*) AS count FROM (SELECT t.tag FROM tags t JOIN bridge_scope s ON s.id=t.note_id UNION ALL SELECT unnest(f.policy_tags) FROM vault_files f JOIN bridge_scope s ON s.id=f.path) t GROUP BY t.tag ORDER BY count DESC,t.tag COLLATE \"C\"")
             .fetch_all(&mut *tx).await.map_err(unavailable)?;
         let tags = rows
             .iter()

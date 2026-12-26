@@ -137,7 +137,15 @@ fn needs_fallback(m: &AccessMatcher) -> bool {
     m.title_regex.is_some() || !m.extensions.is_empty()
 }
 
-pub(super) fn filters(q: &mut QueryBuilder<'_, Postgres>, r: &QueryNotesRequest) {
+/// The table a search candidate `n` comes from. Both carry the filtered columns
+/// under the same names, except that a note's tags are rows of `tags` and a
+/// canvas's are the `policy_tags` array.
+enum CandidateTable {
+    Notes,
+    VaultFiles,
+}
+
+fn filters(q: &mut QueryBuilder<'_, Postgres>, r: &QueryNotesRequest, table: CandidateTable) {
     if let Some(since) = r.time_filter.updated_strictly_after {
         q.push(" AND n.updated_at>").push_bind(since);
     }
@@ -151,22 +159,18 @@ pub(super) fn filters(q: &mut QueryBuilder<'_, Postgres>, r: &QueryNotesRequest)
             q.push(format!(" AND n.{column}{op}")).push_bind(value);
         }
     }
-    for tag in &r.tags_all {
-        q.push(" AND EXISTS(SELECT 1 FROM tags t WHERE t.note_id=n.id AND t.tag=")
-            .push_bind(tag.clone())
-            .push(")");
-    }
-    for (tags, negate) in [(&r.tags_any, false), (&r.tags_none, true)] {
-        if !tags.is_empty() {
-            q.push(if negate {
-                " AND NOT EXISTS("
-            } else {
-                " AND EXISTS("
-            })
-            .push("SELECT 1 FROM tags t WHERE t.note_id=n.id AND t.tag=ANY(")
-            .push_bind(tags.clone())
+    let carries_one_of = match table {
+        CandidateTable::Notes => "EXISTS(SELECT 1 FROM tags t WHERE t.note_id=n.id AND t.tag=ANY(",
+        CandidateTable::VaultFiles => "(n.policy_tags && (",
+    };
+    let all = r.tags_all.iter().map(|tag| (" AND ", vec![tag.clone()]));
+    let any = (!r.tags_any.is_empty()).then(|| (" AND ", r.tags_any.clone()));
+    let none = (!r.tags_none.is_empty()).then(|| (" AND NOT ", r.tags_none.clone()));
+    for (condition, tags) in all.chain(any).chain(none) {
+        q.push(condition)
+            .push(carries_one_of)
+            .push_bind(tags)
             .push("))");
-        }
     }
     for (keys, negate) in [(&r.has_frontmatter, false), (&r.missing_frontmatter, true)] {
         for key in keys {
@@ -194,6 +198,54 @@ pub(super) fn filters(q: &mut QueryBuilder<'_, Postgres>, r: &QueryNotesRequest)
 }
 
 impl VaultStore {
+    /// `sql_scope` for search: the readable notes, plus the readable canvases and
+    /// Bases, that match `filter`. The policy of a canvas or Base is decided per
+    /// row by the check an exact read of that file makes, so search never lists
+    /// a file the caller cannot open.
+    pub(super) async fn sql_search_scope(
+        &self,
+        auth: &AuthContext,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        filter: &QueryNotesRequest,
+    ) -> Result<(), ServiceError> {
+        self.sql_scope(auth, tx, Some(filter)).await?;
+        let config = self.authorization_config().await;
+        let now = Utc::now();
+        let mut after = String::new();
+        loop {
+            let mut q = QueryBuilder::new(
+                "SELECT n.path,n.created_at,n.updated_at,n.policy_tags,n.policy_owner FROM vault_files n WHERE n.title IS NOT NULL AND n.path COLLATE \"C\">",
+            );
+            q.push_bind(after.clone());
+            filters(&mut q, filter, CandidateTable::VaultFiles);
+            q.push(" ORDER BY n.path COLLATE \"C\" LIMIT ")
+                .push_bind(PAGE);
+            let rows = q.build().fetch_all(&mut **tx).await.map_err(unavailable)?;
+            let last_page = rows.len() < PAGE as usize;
+            let mut readable = Vec::new();
+            for row in rows {
+                let path: String = row.try_get("path").map_err(unavailable)?;
+                let created_at = row.try_get("created_at").map_err(unavailable)?;
+                let updated_at = row.try_get("updated_at").map_err(unavailable)?;
+                let policy = raw_file_policy_from_row(&path, &row, created_at, updated_at)?;
+                after = path.clone();
+                if policy_allows(&config, auth, "read", &policy, now) {
+                    readable.push(path);
+                }
+            }
+            sqlx::query("INSERT INTO bridge_scope(id) SELECT unnest($1::text[])")
+                .bind(readable)
+                .execute(&mut **tx)
+                .await
+                .map_err(unavailable)?;
+            if last_page {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Fills `bridge_scope` with the ids of the readable notes that match
+    /// `filter`. Canvases and Bases are never in it: see `sql_search_scope`.
     pub(super) async fn sql_scope(
         &self,
         auth: &AuthContext,
@@ -207,7 +259,7 @@ impl VaultStore {
         );
         let fallback = policy(&mut q, &config, auth, now);
         if let Some(filter) = filter {
-            filters(&mut q, filter);
+            filters(&mut q, filter, CandidateTable::Notes);
         }
         q.build().execute(&mut **tx).await.map_err(unavailable)?;
         sqlx::query("CREATE UNIQUE INDEX ON bridge_scope(id)")
