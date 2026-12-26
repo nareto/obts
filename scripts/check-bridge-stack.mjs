@@ -8,6 +8,7 @@ import { once } from 'node:events';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { crc32, deflateSync } from 'node:zlib';
 import { StackFailure, RunControl, OwnedProcessGroup, postgresEnvironment, sandboxEnvironment, proxyRuntimeEnabled, parseMemory, summarizeMemory, safeFailure } from './bridge-stack-runtime.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
@@ -47,6 +48,22 @@ const checks = [];
 const report = { passed: false, checks, corpus: {}, memory: {}, embeddingMode, stack: 'Rust Bridge + supervised Node + TypeScript server + synthetic PostgreSQL; HTTP cookie/CSRF approval, not visual browser UI' };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const hash = text => createHash('sha256').update(text).digest('hex');
+// Random pixels do not compress, so this is a real PNG of about 300 KB.
+function png() {
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const edge = Buffer.alloc(8);
+    edge.writeUInt32BE(data.length, 0);
+    edge.writeUInt32BE(crc32(body), 4);
+    return Buffer.concat([edge.subarray(0, 4), body, edge.subarray(4)]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(640, 0);
+  header.writeUInt32BE(480, 4);
+  header[8] = 8;
+  const rows = Array.from({ length: 480 }, () => Buffer.concat([Buffer.alloc(1), randomBytes(640)]));
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header), chunk('IDAT', deflateSync(Buffer.concat(rows))), chunk('IEND', Buffer.alloc(0))]);
+}
 const shellWord = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const check = (condition, label) => { run.checkpoint('assertion'); if (!condition) throw new StackFailure('assertion', label); checks.push(label); };
 function sql(query, url = databaseUrl.href) {
@@ -188,7 +205,7 @@ function cleanup() {
     }
     if (creationUnconfirmed) failures.push({ category: 'database-creation-unconfirmed', operation: 'database-create' });
     if (!failures.length && root) {
-      try { await rm(root, { recursive: true, force: true }); } catch (error) { failures.push(safeFailure(error, 'temporary-directory-remove')); }
+      try { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch (error) { failures.push(safeFailure(error, 'temporary-directory-remove')); }
     }
     return failures;
   })();
@@ -258,7 +275,7 @@ try {
     embedding: { mode: embeddingMode, dimensions: 64, poll_interval_seconds: 1, block_chunk_bytes: 4096 },
     api_tokens: { admin: { context: 'admin' }, reader: { context: 'reader' } },
     mcp_tokens: { admin: { context: 'admin' } },
-    contexts: { admin: { read: [{ allow: { default: true } }], create: [{ allow: { default: true } }], edit: [{ allow: { default: true } }] }, reader: { read: [{ deny: { tags_any: ['private'] } }, { allow: { default: true } }] } },
+    contexts: { admin: { read: [{ allow: { default: true } }], create: [{ allow: { default: true } }], edit: [{ allow: { default: true } }], move: [{ allow: { default: true } }], delete: [{ allow: { default: true } }], folders: { create: [{ allow: { default: true } }] } }, reader: { read: [{ deny: { tags_any: ['private'] } }, { allow: { default: true } }] } },
     audit: { enabled: true, retention_days: 90 }
   }), { mode: 0o600 });
   stage = 'spawn-and-pair';
@@ -330,6 +347,39 @@ try {
   const mcp = await request(bridgeUrl, '/mcp', { method: 'POST', bearer: mcpToken, body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_vault_file', arguments: { id, raw: true } } } });
   const structured = mcp.body?.result?.structuredContent;
   check(mcp.status === 200 && mcp.body?.result?.isError === false && hash(structured.content) === hash(after.body.content), 'MCP raw file matches REST exactly');
+  stage = 'image-upload';
+  const callTool = async (name, arguments_) => {
+    const response = await request(bridgeUrl, '/mcp', { method: 'POST', bearer: mcpToken, body: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name, arguments: arguments_ } } });
+    assert.equal(response.body?.result?.isError, false, `${name} succeeds`);
+    return response.body.result.structuredContent;
+  };
+  const putImage = (url, body) => fetch(url, { method: 'PUT', headers: { 'content-type': 'image/png' }, body });
+  const syncBoth = async () => { await command('sync-once'); await ready(); assert.equal((await peer.syncOnce()).status, 'Synced'); };
+  const picture = png();
+  await callTool('create_vault_folder', { path: 'Attachments' });
+  const upload = await callTool('create_image_upload_url', { path: 'Attachments/Diagram.png' });
+  const stored = await putImage(upload.upload_url, picture);
+  const receipt = await stored.json();
+  check(stored.status === 200 && receipt.status === 'created', 'raw image bytes stored through the upload URL without a credential');
+  check((await putImage(upload.upload_url, picture)).status === 404, 'upload URL works once');
+  const board = await callTool('create_vault_file', { title: 'Board', path: 'Board.canvas', content: JSON.stringify({ nodes: [{ id: 'n1', type: 'file', file: 'Attachments/Diagram.png', x: 0, y: 0, width: 256, height: 256 }], edges: [] }) });
+  check((await callTool('get_vault_file', { id: board.id, include_images: true })).images[0]?.path === 'Attachments/Diagram.png', 'canvas file node resolves to the uploaded image');
+  await syncBoth();
+  check(picture.equals(await readFile(join(sourceDir, 'Attachments/Diagram.png'))), 'uploaded image reaches the peer byte for byte');
+  const second = png();
+  const replacement = await callTool('create_image_upload_url', { path: 'Attachments/Diagram.png', expected_revision: receipt.revision });
+  check((await (await putImage(replacement.upload_url, second)).json()).status === 'updated', 'image replaced at its revision');
+  await syncBoth();
+  check(second.equals(await readFile(join(sourceDir, 'Attachments/Diagram.png'))), 'replaced image reaches the peer byte for byte');
+  await callTool('create_vault_folder', { path: 'Pictures' });
+  const moved = await callTool('move_vault_file', { id: 'Attachments/Diagram.png', to_folder: 'Pictures' });
+  // A move reaches the peer as a rename and then its link rewrites, so the canvas may be one sync behind.
+  await until(async () => { await syncBoth(); return (await readFile(join(sourceDir, 'Board.canvas'), 'utf8')).includes('"Pictures/Diagram.png"'); }, 'moved image link');
+  check(second.equals(await readFile(join(sourceDir, 'Pictures/Diagram.png'))), 'moved image and the canvas node that shows it reach the peer');
+  await callTool('delete_vault_file', { id: moved.id, expected_revision: moved.revision });
+  await syncBoth();
+  check(await readFile(join(sourceDir, 'Pictures/Diagram.png')).then(() => false, error => error.code === 'ENOENT'), 'deleted image leaves the peer');
+  stage = 'writes-mcp-recovery';
   const auditBefore = Number(sql('SELECT count(*) FROM access_log'));
   await command('reset-index-projection');
   await ready();

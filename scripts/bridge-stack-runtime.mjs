@@ -56,7 +56,7 @@ function processInfo(text) {
   const boundary = text.lastIndexOf(')');
   const fields = text.slice(boundary + 2).trim().split(/\s+/);
   if (boundary < 0 || fields.length < 20) throw new StackFailure('invalid-process-observation', 'process-identity');
-  return { pid: Number(text.slice(0, text.indexOf(' '))), state: fields[0], group: Number(fields[2]), session: Number(fields[3]), start: fields[19] };
+  return { pid: Number(text.slice(0, text.indexOf(' '))), state: fields[0], parent: Number(fields[1]), group: Number(fields[2]), session: Number(fields[3]), start: fields[19] };
 }
 
 export class OwnedProcessGroup {
@@ -90,9 +90,21 @@ export class OwnedProcessGroup {
     for (const info of found) this.known.set(info.pid, info.start);
     return includeStopped ? found : found.filter(info => !['Z', 'X'].includes(info.state));
   }
+  // Rust starts its Node client in a process group of its own, so the children are found by parentage.
   async observeChildren() {
-    const members = await this.members();
-    return members.filter(info => info.pid !== this.id).map(info => info.pid);
+    await this.members();
+    const parents = new Map();
+    for (const name of await readdir('/proc')) {
+      if (!/^\d+$/.test(name)) continue;
+      try {
+        const info = processInfo(await readFile(`/proc/${name}/stat`, 'utf8'));
+        if (!['Z', 'X'].includes(info.state)) parents.set(info.pid, info.parent);
+      } catch (error) {
+        if (!['ENOENT', 'ESRCH', 'EACCES', 'EPERM'].includes(error?.code)) throw error;
+      }
+    }
+    const descends = pid => { for (let at = parents.get(pid); at; at = parents.get(at)) if (at === this.id) return true; return false; };
+    return [...parents.keys()].filter(descends);
   }
   async stop(force = false) {
     const deadline = Date.now() + 8000;
