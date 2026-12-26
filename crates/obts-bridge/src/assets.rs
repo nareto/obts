@@ -2,8 +2,8 @@
 //!
 //! Embed targets are written the way Obsidian writes them, so they are resolved
 //! the way Obsidian resolves them: relative to the embedding file's folder,
-//! then as a vault-relative path, then by file name (shortest path, then
-//! lexicographic order). Resolution only ever returns a path that the asset
+//! then as a vault-relative path, then as the end of a longer path (shortest
+//! path, then lexicographic order). Resolution only ever returns a path that the asset
 //! inventory actually contains, and the caller still applies policy.
 
 use crate::images::is_image_path;
@@ -14,9 +14,15 @@ use crate::reference::MAX_REFERENCE_NODES;
 const MAX_TARGET_CHARS: usize = 512;
 
 /// Normalizes an embed target the way Obsidian does before resolution: no
-/// angle brackets, no leading `./`, `/` or `../` climbing, no surrounding
-/// whitespace, `\` as the separator.
+/// angle brackets, no leading `./` or `/`, no surrounding whitespace, `\` as
+/// the separator. A target that climbs out of its folder (`../a/b.png`) keeps
+/// the part below the climb: that is always the end of the image's own path,
+/// which is what the attachment index compares.
 pub fn normalize_attachment_target(raw: &str) -> Option<String> {
+    collapse_segments(&clean_target(raw)?)
+}
+
+fn clean_target(raw: &str) -> Option<String> {
     let mut target = raw.trim();
     if let Some(stripped) = target
         .strip_prefix('<')
@@ -32,13 +38,16 @@ pub fn normalize_attachment_target(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let target = target.replace('\\', "/");
+    Some(target.replace('\\', "/"))
+}
+
+fn collapse_segments(path: &str) -> Option<String> {
     let mut segments: Vec<&str> = Vec::new();
-    for segment in target.split('/') {
+    for segment in path.split('/') {
         match segment {
             "" | "." => {}
             ".." => {
-                segments.pop()?;
+                segments.pop();
             }
             other => segments.push(other),
         }
@@ -49,63 +58,41 @@ pub fn normalize_attachment_target(raw: &str) -> Option<String> {
     Some(segments.join("/"))
 }
 
-/// Candidate vault paths an embed target may name, in Obsidian's resolution
-/// order.
+/// Vault paths an embed target names as written, in Obsidian's resolution
+/// order: relative to the embedding file's folder, then from the vault root.
 pub fn attachment_candidates(source_path: &str, target: &str) -> Vec<String> {
-    let Some(target) = normalize_attachment_target(target) else {
+    let Some(target) = clean_target(target) else {
         return Vec::new();
     };
-    let mut candidates: Vec<String> = Vec::new();
-    let mut push = |candidate: String| {
-        if !candidate.is_empty() && !candidates.iter().any(|seen| seen == &candidate) {
-            candidates.push(candidate);
-        }
-    };
-    let source_folder = source_path.rsplit_once('/').map(|(folder, _)| folder);
-    if let Some(folder) = source_folder {
-        push(format!("{folder}/{target}"));
-    }
-    push(target.clone());
-    if let Some((_, basename)) = target.rsplit_once('/') {
-        push(basename.to_string());
-    }
+    let folder = source_path
+        .rsplit_once('/')
+        .map_or("", |(folder, _)| folder);
+    let mut candidates = [format!("{folder}/{target}"), target]
+        .iter()
+        .filter_map(|path| collapse_segments(path))
+        .collect::<Vec<_>>();
+    candidates.dedup();
     candidates
 }
 
 /// Resolves an embed target against the vault's asset inventory.
 ///
-/// A relative or root path must exist as written. A bare file name matches any
-/// asset with that name; the shortest path wins and ties are broken
-/// lexicographically, which makes resolution deterministic when several
-/// attachments share a name.
+/// A path that does not exist as written names the asset it is the end of, so a
+/// bare file name matches any asset with that name. The shortest path wins and
+/// ties are broken lexicographically, which makes resolution deterministic when
+/// several attachments share a name.
 pub fn resolve_attachment(source_path: &str, target: &str, assets: &[String]) -> Option<String> {
-    let candidates = attachment_candidates(source_path, target);
-    if candidates.is_empty() {
-        return None;
-    }
-    for candidate in &candidates {
-        if assets.iter().any(|asset| asset == candidate) {
-            return Some(candidate.clone());
+    for candidate in attachment_candidates(source_path, target) {
+        if assets.contains(&candidate) {
+            return Some(candidate);
         }
     }
-    let normalized = normalize_attachment_target(target)?;
-    let basename = normalized.rsplit('/').next()?;
-    let mut matches = assets
+    let suffix = format!("/{}", normalize_attachment_target(target)?);
+    assets
         .iter()
-        .filter(|asset| {
-            asset
-                .rsplit('/')
-                .next()
-                .is_some_and(|name| name == basename)
-        })
-        .collect::<Vec<_>>();
-    matches.sort_by(|left, right| {
-        left.matches('/')
-            .count()
-            .cmp(&right.matches('/').count())
-            .then_with(|| left.cmp(right))
-    });
-    matches.first().map(|asset| (*asset).clone())
+        .filter(|asset| asset.ends_with(&suffix))
+        .min_by_key(|asset| (asset.matches('/').count(), asset.as_str()))
+        .cloned()
 }
 
 /// One image a document displays, with the canvas node that shows it when the
@@ -186,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn targets_are_normalized_without_climbing_or_schemes() {
+    fn targets_are_normalized_and_schemes_are_rejected() {
         assert_eq!(
             normalize_attachment_target(" <Attachments/Diagram.png> "),
             Some("Attachments/Diagram.png".to_string())
@@ -199,13 +186,19 @@ mod tests {
             normalize_attachment_target("/Attachments/Diagram.png"),
             Some("Attachments/Diagram.png".to_string())
         );
+        // The part below a climb is the end of the image's own path.
+        for climbing in ["../Shared/Photo.png", "a/../../../Shared/Photo.png"] {
+            assert_eq!(
+                normalize_attachment_target(climbing),
+                Some("Shared/Photo.png".to_string())
+            );
+        }
         for rejected in [
             "",
+            "..",
             "https://example.com/x.png",
             "data:image/png;base64,AAAA",
             "#heading",
-            "../escape.png",
-            "a/../../escape.png",
         ] {
             assert_eq!(normalize_attachment_target(rejected), None, "{rejected}");
         }
@@ -219,10 +212,11 @@ mod tests {
         );
         assert_eq!(
             attachment_candidates("Note.md", "Attachments/Nested/Plan.png"),
-            vec![
-                "Attachments/Nested/Plan.png".to_string(),
-                "Plan.png".to_string(),
-            ]
+            vec!["Attachments/Nested/Plan.png".to_string()]
+        );
+        assert_eq!(
+            attachment_candidates("Areas/Project/Note.md", "../Plan.png"),
+            vec!["Areas/Plan.png".to_string(), "Plan.png".to_string()]
         );
     }
 
@@ -244,6 +238,24 @@ mod tests {
         );
         assert_eq!(
             resolve_attachment("Notes/Inbox/Note.md", "Missing.png", &assets),
+            None
+        );
+    }
+
+    #[test]
+    fn a_partial_path_names_only_an_asset_it_is_the_end_of() {
+        let assets = vec![
+            "Photo.png".to_string(),
+            "Archive/Mobile/Photo.png".to_string(),
+        ];
+        assert_eq!(
+            resolve_attachment("Archive/Mobile/Note.md", "Mobile/Photo.png", &assets).as_deref(),
+            Some("Archive/Mobile/Photo.png")
+        );
+        // A folder that does not match is a broken embed in Obsidian too, not
+        // another image with the same name.
+        assert_eq!(
+            resolve_attachment("Archive/Note.md", "Gone/Photo.png", &assets),
             None
         );
     }

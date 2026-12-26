@@ -10588,6 +10588,36 @@ mod image_tests {
     }
 
     #[tokio::test]
+    async fn image_embedded_by_an_unreadable_note_is_hidden_however_the_path_is_written() {
+        for (note, embed) in [
+            ("Areas/Project/Diary.md", "![](Img/Photo.png)"),
+            ("Areas/Project/Diary.md", "![](./Img/Photo.png)"),
+            ("Areas/Other/Diary.md", "![](../Project/Img/Photo.png)"),
+            ("Logs/Diary.md", "![](../Areas/Project/Img/Photo.png)"),
+            ("Logs/Diary.md", "![[Project/Img/Photo.png]]"),
+            ("Logs/Diary.md", "![[Photo.png]]"),
+        ] {
+            let vault = vault().await;
+            vault.image("Areas/Project/Img/Photo.png", &png(8, 8));
+            let content = format!("---\ntags:\n  - personal\n---\n\n# Diary\n\n{embed}\n");
+            vault.file(note, &content).await;
+
+            let resolved = vault
+                .service
+                .resolve_file_reference(&reader(), "Areas/Project/Img/Photo.png")
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    vault.service.get_vault_asset(&reader(), &resolved).await,
+                    Err(ServiceError::NotFound)
+                ),
+                "{embed} in {note}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn image_embedded_by_an_unreadable_canvas_is_not_found() {
         let vault = vault().await;
         vault.image("Shared/Diagram.png", &png(8, 8));

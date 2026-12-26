@@ -5959,26 +5959,17 @@ fn vault_file_readable_for_policy_from_inner(
 /// answer is a denial: an unbounded fan-in cannot be reasoned about safely.
 pub(crate) const MAX_ASSET_EMBEDDER_ROWS: usize = 2_000;
 
-/// Spellings an attachment target may use for `path`, all lowercased: the full
-/// path, the path below its parent folder and the bare file name.
+/// Spellings an attachment target may use for `path`, all lowercased: every
+/// trailing part of the path, from the full path to the bare file name. An embed
+/// relative to any folder, and one Obsidian resolves as the end of a path, is
+/// one of them.
 pub(crate) fn asset_target_candidates(path: &str) -> Vec<String> {
-    let path = path.trim().trim_start_matches('/');
-    let mut candidates = Vec::new();
-    let mut push = |candidate: String| {
-        let candidate = candidate.to_lowercase();
-        if !candidate.is_empty() && !candidates.contains(&candidate) {
-            candidates.push(candidate);
-        }
-    };
-    push(path.to_string());
-    if let Some((_, below_parent)) = path.split_once('/') {
-        push(below_parent.to_string());
-    }
-    if let Some((_, basename)) = path.rsplit_once('/') {
-        push(basename.to_string());
-    } else {
-        push(path.to_string());
-    }
+    let path = path.trim().trim_start_matches('/').to_lowercase();
+    let mut candidates = vec![path.clone()];
+    candidates.extend(
+        path.match_indices('/')
+            .map(|(index, _)| path[index + 1..].to_string()),
+    );
     candidates
 }
 

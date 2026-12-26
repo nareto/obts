@@ -3777,7 +3777,7 @@ async fn postgres_attachment_index_hides_an_image_embedded_by_an_unreadable_note
     .unwrap();
     std::fs::write(
         f.root.path().join("Areas/Project/Note.md"),
-        "# Note\n\n![[Shared/Photo.png]]\n",
+        "# Note\n\n![](../../Shared/Photo.png)\n",
     )
     .unwrap();
     f.project().await;
