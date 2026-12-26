@@ -75,6 +75,9 @@ pub(crate) struct RelocationPlan {
     /// Sources of moved files, removed once their destination exists.
     pub removes: Vec<String>,
     pub deletes: Vec<PlannedDelete>,
+    /// Images move by a plain rename: their bytes are neither rewritten nor
+    /// projected.
+    pub image_moves: Vec<LocalRenamePair>,
     pub directory_creates: Vec<String>,
     pub directory_removes: Vec<String>,
     pub rename_pairs: Vec<LocalRenamePair>,
@@ -85,6 +88,13 @@ pub(crate) struct RelocationPlan {
 }
 
 impl RelocationPlan {
+    /// Destinations of every moved file.
+    pub fn moved_paths(&self) -> Vec<String> {
+        let creates = self.creates.iter().map(|create| &create.path);
+        let images = self.image_moves.iter().map(|pair| &pair.destination_path);
+        creates.chain(images).cloned().collect()
+    }
+
     /// Every path the batch touches, for the local-change hint.
     pub fn changed_paths(&self) -> Vec<String> {
         let mut paths: BTreeSet<String> = BTreeSet::new();
@@ -93,6 +103,10 @@ impl RelocationPlan {
         paths.extend(self.direct_writes.iter().map(|write| write.path.clone()));
         paths.extend(self.removes.iter().cloned());
         paths.extend(self.deletes.iter().map(|delete| delete.path.clone()));
+        for pair in &self.image_moves {
+            paths.insert(pair.source_path.clone());
+            paths.insert(pair.destination_path.clone());
+        }
         paths.into_iter().collect()
     }
 }
@@ -101,7 +115,8 @@ impl RelocationPlan {
 ///
 /// Every supported file is read once: a moved file is rewritten as its own
 /// destination, and every other file is rewritten when it mentions a moved
-/// path. A rewrite is mechanical, so it happens even in files this context
+/// path. A moved image is renamed as it is; image paths are part of the link
+/// index, so the embeds and canvas nodes that show one follow it. A rewrite is mechanical, so it happens even in files this context
 /// cannot read; those are only counted, never named. A file in `deleted` is
 /// left untouched, because the same batch removes it.
 pub(crate) async fn plan_relocation(
@@ -119,10 +134,17 @@ pub(crate) async fn plan_relocation(
             .map_err(|error| WriteError::InvalidUpdate {
                 reason: error.to_string(),
             })?;
-    ensure_no_case_collision(&paths, &renames)?;
-    let old_index = VaultLinkIndex::new(paths.iter().cloned());
+    let images = filesystem
+        .asset_paths()
+        .await
+        .map_err(|error| WriteError::InvalidUpdate {
+            reason: error.to_string(),
+        })?;
+    let linkable = paths.iter().chain(&images).cloned().collect::<Vec<_>>();
+    ensure_no_case_collision(&linkable, &renames)?;
+    let old_index = VaultLinkIndex::new(linkable.iter().cloned());
     let new_index = VaultLinkIndex::new(
-        paths
+        linkable
             .iter()
             .map(|path| renames.get(path).cloned().unwrap_or_else(|| path.clone())),
     );
@@ -138,6 +160,16 @@ pub(crate) async fn plan_relocation(
     }
 
     let mut plan = RelocationPlan::default();
+    for (source, destination) in &renames {
+        if source != destination && crate::images::is_image_path(source) {
+            let pair = LocalRenamePair {
+                source_path: source.clone(),
+                destination_path: destination.clone(),
+            };
+            plan.image_moves.push(pair.clone());
+            plan.rename_pairs.push(pair);
+        }
+    }
     for path in &paths {
         if deleted.contains(path) {
             continue;
@@ -244,6 +276,14 @@ pub(crate) async fn apply_relocation(
         result.map_err(|error| WriteError::InvalidUpdate {
             reason: error.to_string(),
         })?;
+    }
+    for pair in &plan.image_moves {
+        batch
+            .rename_file(filesystem, &pair.source_path, &pair.destination_path)
+            .await
+            .map_err(|error| WriteError::InvalidUpdate {
+                reason: error.to_string(),
+            })?;
     }
     for create in &plan.creates {
         batch

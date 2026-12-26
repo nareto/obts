@@ -83,8 +83,24 @@ pub enum ImageError {
     UnsupportedType,
     #[error("image is larger than the configured maximum source size")]
     SourceTooLarge,
+    #[error("the bytes are {actual}, not {expected}")]
+    WrongType {
+        expected: &'static str,
+        actual: &'static str,
+    },
+    #[error("image has more pixels than the bridge decodes")]
+    TooManyPixels,
     #[error("image cannot be decoded")]
     Undecodable,
+}
+
+impl From<image::ImageError> for ImageError {
+    fn from(error: image::ImageError) -> Self {
+        match error {
+            image::ImageError::Limits(_) => Self::TooManyPixels,
+            _ => Self::Undecodable,
+        }
+    }
 }
 
 fn limits(config: &ImageConfig) -> Limits {
@@ -111,13 +127,7 @@ pub fn prepare_image(
         return Err(ImageError::SourceTooLarge);
     }
     let format = format_for_path(path).ok_or(ImageError::UnsupportedType)?;
-    let (dynamic, animated_truncated) = if format == ImageFormat::Gif {
-        decode_gif_first_frame(&bytes, config)?
-    } else {
-        let mut reader = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
-        reader.limits(limits(config));
-        (reader.decode().map_err(|_| ImageError::Undecodable)?, false)
-    };
+    let (dynamic, animated_truncated) = decode(format, &bytes, config)?;
     let original_width = dynamic.width();
     let original_height = dynamic.height();
 
@@ -197,6 +207,36 @@ pub fn prepare_image(
     })
 }
 
+/// Checks that `bytes` really are the image type `path` names, by its signature
+/// and by a full decode within the read limits, so the bridge never stores an
+/// image it could not read back.
+pub fn verify_image(path: &str, bytes: &[u8], config: &ImageConfig) -> Result<(), ImageError> {
+    let expected = format_for_path(path).ok_or(ImageError::UnsupportedType)?;
+    let actual = image::guess_format(bytes).map_err(|_| ImageError::Undecodable)?;
+    if actual != expected {
+        return Err(ImageError::WrongType {
+            expected: expected.to_mime_type(),
+            actual: actual.to_mime_type(),
+        });
+    }
+    decode(expected, bytes, config).map(|_| ())
+}
+
+/// Decodes one image within the configured limits; a GIF yields its first frame
+/// and whether more frames follow.
+fn decode(
+    format: ImageFormat,
+    bytes: &[u8],
+    config: &ImageConfig,
+) -> Result<(image::DynamicImage, bool), ImageError> {
+    if format == ImageFormat::Gif {
+        return decode_gif_first_frame(bytes, config);
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits(config));
+    Ok((reader.decode()?, false))
+}
+
 fn format_for_path(path: &str) -> Option<ImageFormat> {
     let (_, extension) = path.rsplit_once('.')?;
     Some(if extension.eq_ignore_ascii_case("png") {
@@ -222,16 +262,10 @@ fn decode_gif_first_frame(
     use image::AnimationDecoder;
     use image::ImageDecoder as _;
     let mut decoder =
-        image::codecs::gif::GifDecoder::new(std::io::BufReader::new(Cursor::new(bytes)))
-            .map_err(|_| ImageError::Undecodable)?;
-    decoder
-        .set_limits(limits(config))
-        .map_err(|_| ImageError::Undecodable)?;
+        image::codecs::gif::GifDecoder::new(std::io::BufReader::new(Cursor::new(bytes)))?;
+    decoder.set_limits(limits(config))?;
     let mut frames = decoder.into_frames();
-    let first = frames
-        .next()
-        .ok_or(ImageError::Undecodable)?
-        .map_err(|_| ImageError::Undecodable)?;
+    let first = frames.next().ok_or(ImageError::Undecodable)??;
     let animated_truncated = frames.next().is_some();
     Ok((
         image::DynamicImage::ImageRgba8(first.into_buffer()),
@@ -247,6 +281,18 @@ pub async fn prepare_image_blocking(
     config: ImageConfig,
 ) -> Result<PreparedImage, ImageError> {
     tokio::task::spawn_blocking(move || prepare_image(&path, bytes, &config))
+        .await
+        .map_err(|_| ImageError::Undecodable)?
+}
+
+/// [`verify_image`] for callers on an async worker. The bytes come back for the
+/// write they were checked for.
+pub async fn verify_image_blocking(
+    path: String,
+    bytes: Vec<u8>,
+    config: ImageConfig,
+) -> Result<Vec<u8>, ImageError> {
+    tokio::task::spawn_blocking(move || verify_image(&path, &bytes, &config).map(|()| bytes))
         .await
         .map_err(|_| ImageError::Undecodable)?
 }
@@ -387,6 +433,64 @@ mod tests {
         let error =
             prepare_image("Attachments/diagram.svg", b"<svg/>".to_vec(), &config).unwrap_err();
         assert!(matches!(error, ImageError::UnsupportedType));
+    }
+
+    #[test]
+    fn verification_accepts_only_the_type_the_path_names() {
+        let config = ImageConfig::default();
+        let pixels = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            4,
+            4,
+            image::Rgb([9, 8, 7]),
+        ));
+        for (extension, format) in [
+            ("png", ImageFormat::Png),
+            ("jpg", ImageFormat::Jpeg),
+            ("jpeg", ImageFormat::Jpeg),
+            ("gif", ImageFormat::Gif),
+            ("webp", ImageFormat::WebP),
+        ] {
+            let mut bytes = Vec::new();
+            pixels
+                .write_to(&mut Cursor::new(&mut bytes), format)
+                .expect("encode");
+            verify_image(&format!("a/b.{extension}"), &bytes, &config).expect(extension);
+            let other = if extension == "png" { "gif" } else { "png" };
+            assert!(
+                matches!(
+                    verify_image(&format!("a/b.{other}"), &bytes, &config),
+                    Err(ImageError::WrongType { .. })
+                ),
+                "{extension} bytes are not {other}"
+            );
+        }
+
+        // A signature alone is not an image, and neither is markup.
+        let mut truncated = png(64, 64);
+        truncated.truncate(truncated.len() / 2);
+        for bytes in [
+            truncated.as_slice(),
+            b"\x89PNG\r\n\x1a\n<script>".as_slice(),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".as_slice(),
+            b"".as_slice(),
+        ] {
+            assert!(matches!(
+                verify_image("a/b.png", bytes, &config),
+                Err(ImageError::Undecodable)
+            ));
+        }
+        assert!(matches!(
+            verify_image("a/b.svg", b"<svg/>", &config),
+            Err(ImageError::UnsupportedType)
+        ));
+        let small = ImageConfig {
+            max_long_side: 1,
+            ..ImageConfig::default()
+        };
+        assert!(matches!(
+            verify_image("a/b.png", &png(1_600, 1), &small),
+            Err(ImageError::TooManyPixels)
+        ));
     }
 
     #[test]

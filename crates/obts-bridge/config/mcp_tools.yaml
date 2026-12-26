@@ -207,7 +207,7 @@ tools:
           type: string
           enum: [text, base64]
           default: text
-          description: "How `content` carries the bytes. Use `base64` for bytes that are not valid UTF-8."
+          description: "How `content` carries the bytes. Use `base64` for bytes that are not valid UTF-8. An image at a `png`, `jpg`, `jpeg`, `gif` or `webp` path is base64 of real bytes of that type; for anything but a tiny image use `create_image_upload_url`, which keeps the bytes out of your context."
       required: [title, content]
 
   - id: get_vault_file
@@ -254,7 +254,7 @@ tools:
           type: string
           enum: [text, base64]
           default: text
-          description: "How `content` carries the bytes. Use `base64` for bytes that are not valid UTF-8, which is what a file the bridge does not parse may hold."
+          description: "How `content` carries the bytes. Use `base64` for bytes that are not valid UTF-8, which is what a file the bridge does not parse may hold. To replace an image, prefer `create_image_upload_url`, which keeps the bytes out of your context."
         content_patch:
           type: array
           description: "Ordered body patch operations for raw text. Each exact-match operation must match exactly once after previous operations are applied; unmatched or ambiguous operations reject the whole edit."
@@ -316,9 +316,25 @@ tools:
           description: "Frontmatter metadata keys to add or update (only valid for .md files)."
       required: [id, expected_revision]
 
+  - id: create_image_upload_url
+    name: create_image_upload_url
+    description: "Get a single-use URL that stores one image at `path`, so a shell sends the bytes and they never enter your context. A new image needs `create`; a replacement needs `edit` and `expected_revision`. The folder must exist. PUT the file with exactly the returned `content_type`: `curl --fail-with-body -T diagram.png -H 'Content-Type: image/png' \"$UPLOAD_URL\"`. The URL needs no token and works for one request within `expires_in_seconds`; keep it secret. The PUT returns `id` and `revision`, and refuses bytes that are not that image type or exceed `max_bytes`. Then show it with `![[diagram.png]]` or a canvas file node. Example: `{ \"path\": \"Attachments/diagram.png\" }`."
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        path:
+          type: string
+          description: "Exact vault-relative path of the image. Its extension decides the image type; `svg` is not one."
+        expected_revision:
+          type: string
+          minLength: 1
+          description: "Revision of the image to replace, from its latest read. Leave it out for a new image."
+      required: [path]
+
   - id: move_vault_file
     name: move_vault_file
-    description: "Move one readable vault file into another existing folder or the vault root, keeping its name, if the context's `move` rules allow the source file and the destination folder. Links to the file are rewritten across the vault, including in files this context cannot read; those are reported only as a count. Moving never changes content other than those link rewrites. Optional `expected_revision` is the revision of the source bytes. Example: `{ \"id\": \"Notes/Inbox/Note.md\", \"to_folder\": \"Areas/Project\" }`."
+    description: "Move one readable note, Base, canvas or image into another existing folder or the vault root, keeping its name, if the context's `move` rules allow the source file and the destination folder. Links to the file are rewritten across the vault, including in files this context cannot read; those are reported only as a count. Moving never changes content other than those link rewrites. Optional `expected_revision` is the revision of the source bytes. Example: `{ \"id\": \"Notes/Inbox/Note.md\", \"to_folder\": \"Areas/Project\" }`."
     inputSchema:
       type: object
       additionalProperties: false
@@ -336,7 +352,7 @@ tools:
 
   - id: rename_vault_file
     name: rename_vault_file
-    description: "Rename one file in place if the context's `rename` rules allow it; `edit` does not imply `rename`. `name` is a literal file name (spaces and capitals are allowed, no slugification); the extension is preserved and cannot change, and an existing name is refused. Links to the renamed file are rewritten across the vault, including in files this context cannot read; those are reported only as a count. Example: `{ \"id\": \"Notes/Inbox/draft.md\", \"name\": \"Inbox plan.md\" }`."
+    description: "Rename one note, Base, canvas or image in place if the context's `rename` rules allow it; `edit` does not imply `rename`. `name` is a literal file name (spaces and capitals are allowed, no slugification); the extension is preserved and cannot change, and an existing name is refused. Links to the renamed file are rewritten across the vault, including in files this context cannot read; those are reported only as a count. Example: `{ \"id\": \"Notes/Inbox/draft.md\", \"name\": \"Inbox plan.md\" }`."
     inputSchema:
       type: object
       additionalProperties: false
@@ -354,7 +370,7 @@ tools:
 
   - id: delete_vault_file
     name: delete_vault_file
-    description: "Delete one readable vault file if the context's `delete` rules allow it. Read it first and return its `revision` unchanged as `expected_revision`; a missing revision is refused with 428 and a stale one with 412. The delete reaches other devices as an ordinary vault delete and the content stays recoverable from history; links to the file are left as they are. Images, excluded paths and paths the vault-root `.gitignore` ignores cannot be deleted. A 409 means local work is not settled: retry after the next capture when it is retryable, otherwise the owner must resolve a conflict or recovery first. Example: `{ \"id\": \"Notes/Inbox/Old.md\", \"expected_revision\": \"v1:sha256:...\" }`."
+    description: "Delete one readable vault file if the context's `delete` rules allow it. Read it first and return its `revision` unchanged as `expected_revision`; a missing revision is refused with 428 and a stale one with 412. The delete reaches other devices as an ordinary vault delete and the content stays recoverable from history; links to the file are left as they are. Excluded paths and paths the vault-root `.gitignore` ignores cannot be deleted. A 409 means local work is not settled: retry after the next capture when it is retryable, otherwise the owner must resolve a conflict or recovery first. Example: `{ \"id\": \"Notes/Inbox/Old.md\", \"expected_revision\": \"v1:sha256:...\" }`."
     inputSchema:
       type: object
       additionalProperties: false
@@ -461,5 +477,5 @@ tools:
           type: array
           items:
             type: object
-          description: "Items with an `op` of create_folder, write_file, move_file, rename_file, rename_folder, move_folder, update_tags, delete_file or delete_folder. A write_file item is `{op, path, content, content_encoding?, expected_revision?}`: it only writes a file the bridge does not parse, `expected_revision` is required when `path` already exists, and identical bytes are a no-op. A delete_file item is `{op, id, expected_revision}`; a file it deletes may not be moved, renamed, written or retagged by another item. A move_file, rename_file, update_tags or delete_file `id` is a file ID: a vault-relative path, a bare uid, or an `obsidian://obts` reference without a selection, resolved against the vault as it stands before this batch."
+          description: "Items with an `op` of create_folder, write_file, move_file, rename_file, rename_folder, move_folder, update_tags, delete_file or delete_folder. A write_file item is `{op, path, content, content_encoding?, expected_revision?}`: it only writes a file the bridge does not parse or an image (base64), `expected_revision` is required when `path` already exists, and identical bytes are a no-op. A delete_file item is `{op, id, expected_revision}`; a file it deletes may not be moved, renamed, written or retagged by another item. A move_file, rename_file, update_tags or delete_file `id` is a file ID: a vault-relative path, a bare uid, or an `obsidian://obts` reference without a selection, resolved against the vault as it stands before this batch."
       required: [items]

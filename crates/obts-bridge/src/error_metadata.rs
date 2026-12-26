@@ -284,6 +284,13 @@ fn write_error_metadata(error: &WriteError) -> ErrorMetadata {
             "The vault file changed after it was read; read it again before retrying",
         )
         .with_http_status(412),
+        WriteError::BodyTooLarge { .. } => ErrorMetadata::new(
+            ErrorCategory::Validation,
+            false,
+            "payload too large",
+            error.to_string(),
+        )
+        .with_http_status(413),
         WriteError::NotFound { .. } => ErrorMetadata::new(
             ErrorCategory::Business,
             false,

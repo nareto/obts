@@ -97,7 +97,7 @@ Rule conditions available on every right:
 
 - `path_prefix` and `path_prefixes`: vault-relative path or folder prefix.
 - `path_glob`: a glob on the vault-relative path. `*` stays inside one path segment and `**` crosses segments, so `"**/Archive"` selects folders named `Archive` at any depth.
-- `extensions`: the file extensions a rule applies to, lowercase and without the dot (`[md, base, canvas]`). It is valid only on the file rights `read`, `create`, `edit`, `rename` and `delete`; config validation rejects it on `move`, `tag` and `folders.*`, and it never matches a folder target, because a folder has no extension. The condition always narrows the rule, including a rule that also says `default: true`: such a rule means every path carrying one of the named extensions. This is how an automation context stays on notes while a separate deployment context writes plugin bundles.
+- `extensions`: the file extensions a rule applies to, lowercase and without the dot (`[md, base, canvas]`). It is valid only on the file rights `read`, `create`, `edit`, `rename` and `delete`; config validation rejects it on `move`, `tag` and `folders.*`, and it never matches a folder target, because a folder has no extension. The condition always narrows the rule, including a rule that also says `default: true`: such a rule means every path carrying one of the named extensions. This is how an automation context stays on notes while a separate deployment context writes plugin bundles. A rule that names no `extensions` covers every file its other conditions match, [images](#image-attachments) included, on every right, because the condition means the same thing for every file type and for reads: `create: [{allow: {default: true}}]` allows images, and a rule with `extensions: [md, base, canvas]` does not.
 - `min_depth` and `max_depth`: bounds on the number of `/`-separated path segments. The vault root is 0, a top-level folder is 1 and `Projects/2026` is 2; a file path counts its file name, so `Projects/2026/Note.md` is 3.
 - `tags_all`, `tags_any`, `tags_none`, `created_*`, `updated_*`, `owner` and `title_regex`: note state. A folder target carries only a path, so a rule with any of these conditions never matches a folder operation. The tags these conditions read are the note's frontmatter `tags` plus the inline `#tags` in its body, and an inline tag is read the way Obsidian reads it: a `#` at a line start or after whitespace, followed by Unicode letters and digits plus `_`, `-` and `/`, with at least one character that is not a number. So `#inbox`, `#v2` and `#2026-plan` are tags while `#199` is not, and a `#` inside a code span, a code block, a raw HTML block or an inline HTML tag opens no tag (`style="color: #fff"` and a fence's shell comment contribute nothing). A rule naming a purely numeric tag therefore only matches a frontmatter tag of that name.
 - `tag_patterns`: tag globs for the `tag` right only, matched case-insensitively against the tag being added or removed. Config validation rejects `tag_patterns` on other rights and rejects a tag allow rule without patterns, so a note-shaped rule can never silently grant every tag. A tag *deny* rule without `tag_patterns` denies every tag write it matches by path or note state.
@@ -185,7 +185,7 @@ Every extension the bridge does not parse — `.js`, `.json`, `.css`, binaries a
 - `encoding: text` with `content` when the bytes are valid UTF-8.
 - `encoding: base64` with `content_base64` when they are not, because a JSON string cannot hold arbitrary bytes.
 
-Writes carry the bytes the same way: `content_encoding: text` (the default) or `content_encoding: base64`. An opaque edit is a whole-content replace with `expected_revision` only — `content_patch`, `tags` and `metadata` are refused, and so is a `lines`/`nodes` selection on a read. An opaque file's `revision` is the whole-file revision of its bytes, reported by every read, so it is what a replace sends back as `expected_revision`; a path that is not there is the ordinary `404`. Image attachments are not opaque files: they are never written. `.obts/**`, `.git`, the cache and workspace files, `.obsidian/plugins/obts/**` and any root-`.gitignore` match stay excluded.
+Writes carry the bytes the same way: `content_encoding: text` (the default) or `content_encoding: base64`. An opaque edit is a whole-content replace with `expected_revision` only — `content_patch`, `tags` and `metadata` are refused, and so is a `lines`/`nodes` selection on a read. An opaque file's `revision` is the whole-file revision of its bytes, reported by every read, so it is what a replace sends back as `expected_revision`; a path that is not there is the ordinary `404`. Image attachments are not opaque files: they have their own [read and write rules](#image-attachments). `.obts/**`, `.git`, the cache and workspace files, `.obsidian/plugins/obts/**` and any root-`.gitignore` match stay excluded.
 
 An MCP read refuses a base64 body above 1 MiB so a large binary does not become model context; read it over `GET /api/v1/vault-files/{id}` instead.
 
@@ -209,9 +209,7 @@ Resolution is vault-wide: a link points where Obsidian points it even when that 
 
 ## Image attachments
 
-`png`, `jpg`, `jpeg`, `gif` and `webp` attachments are readable through the same id surfaces (`svg` is not an image type here). REST returns the bytes with their `Content-Type` and an `ETag` (`304` on a matching `If-None-Match`); MCP returns an `image` content block after the metadata text block. `include_images` on a note or canvas read also returns the images the file displays — canvas image file nodes, and `![[image.png]]`, `![](image.png)` and image wikilinks in a note — resolved the way Obsidian resolves them. `nodes=` scopes both the selection and the images to the selected nodes; a text range inside one node scopes them to that node.
-
-Images are never projected or indexed, are hashed per read in their own revision domain, and are never writable through the Bridge. Their policy is path policy (no frontmatter, no tags), so a `read` rule that names `extensions` also has to name the image extensions to keep image reads: `extensions: [md, base, canvas, png, jpg, jpeg, gif, webp]` keeps notes and attachments readable and nothing else. One derived check applies on top: an image embedded or linked by a note or canvas this context cannot read is unreadable even when its own path is allowed. That check reads a rebuildable attachment index and fails closed, and its denial is the ordinary `404`.
+`png`, `jpg`, `jpeg`, `gif` and `webp` attachments can be read, created, replaced, moved, renamed and deleted over REST and MCP. `svg` is not an image type here: an `.svg` file is an ordinary [opaque file](#opaque-files). Images are never projected or indexed. They are hashed per read in their own revision domain, distinct from a text revision, and every image read reports that revision: as the `ETag` over REST, as `revision` over MCP.
 
 ```yaml
 images:
@@ -219,11 +217,70 @@ images:
   max_long_side: 1568          # px, the side a downscaled image is fitted to
   max_bytes: 1572864           # per returned image after downscaling (1.5 MiB)
   max_source_bytes: 33554432   # refuse to decode a larger original (32 MiB)
+  max_write_bytes: 16777216    # largest image a write stores (16 MiB)
   max_per_call: 12             # images per read
   types: [png, jpg, jpeg, gif, webp]
 ```
 
+### Reading images
+
+Images are read through the same id surfaces as other files. REST returns the bytes with their `Content-Type` and an `ETag` (`304` on a matching `If-None-Match`); MCP returns an `image` content block after the metadata text block. `include_images` on a note or canvas read also returns the images the file displays — canvas image file nodes, and `![[image.png]]`, `![](image.png)` and image wikilinks in a note — resolved the way Obsidian resolves them. `nodes=` scopes both the selection and the images to the selected nodes; a text range inside one node scopes them to that node.
+
 A downscaled image reports `downscaled`; a byte budget that survives the resize attempts reports `byte_cap_exceeded`; an animated GIF serves its first frame and reports `animated_truncated`. Reaching the per-call cap sets `images_truncated` and counts `images_omitted`; images the context may not read are omitted and counted in `images_denied`.
+
+### Writing images
+
+Images use the write operations of other files: `create_vault_file` (at an exact `path`), `edit_vault_file` (a whole-content replace), `move_vault_file`, `rename_vault_file`, `delete_vault_file`, and the `write_file`, `move_file`, `rename_file` and `delete_file` [batch](#batches) items. A folder rename or move carries the images inside the folder. Path policy, `expected_revision` and commits work as for every other file, so a replace and a delete need `expected_revision` (`428` without it, `412` when it is stale).
+
+Moving or renaming an image rewrites the embeds, links and canvas file nodes that name it, as for a note. A moved note keeps its relative image links working. A rename keeps the image's extension.
+
+The bridge checks the bytes and stores them exactly as sent. The file signature must be the type the extension names, and the image must decode as it does for a read (an animated GIF by its first frame), within the read limits (at most 8 × `max_long_side` pixels on a side, kept between 1568 and 16384, and 64 MiB of decode memory), so the bridge stores only images it can read back. Anything else is refused with `400` and nothing is written. `images.max_write_bytes` (default 16 MiB) bounds one stored image. When `images.max_source_bytes` or `client.projection_max_file_text_bytes` is lower, the lowest of the three applies. A larger image is refused with `413`. `images.enabled` and `images.types` bound writes as they bound reads.
+
+A caller sends the bytes in one of two ways:
+
+- As base64 (`content_encoding: base64`) in `create_vault_file`, `edit_vault_file` or a `write_file` item. Use this only for tiny images, because the base64 passes through the model's context and an MCP request body is limited to 2 MiB. A REST request body is limited by `writes.max_request_bytes` instead.
+- Through an upload URL, which an agent uses for anything larger.
+
+### Upload URLs
+
+An upload URL lets a shell send the raw image file, so the bytes stay out of the model's context. The policy decision stays in the authenticated MCP session, and the shell never holds a credential.
+
+The MCP tool `create_image_upload_url` takes `path` and, to replace an image, `expected_revision`. It checks everything but the bytes (the path, the image type, the `create` or `edit` right, the derived read check, the folder and the revision) and returns `path`, `upload_url`, `method` (`PUT`), `content_type`, `max_bytes` and `expires_in_seconds` (300). A shell then sends the file:
+
+```sh
+curl --fail-with-body -T diagram.png -H 'Content-Type: image/png' "$UPLOAD_URL"
+```
+
+The request needs no token or API key. The answer has `id`, `revision`, `status` (`created` or `updated`), `local_projection` and `operation_id`.
+
+The URL is a capability for one write: one path, one content type, one size limit and one revision, for one request within five minutes. Whoever holds it can store an image at that path until it is used or expires, so treat it as a secret. The bridge keeps only a digest of the token, in memory, so a bridge restart invalidates the URL.
+
+When the bytes arrive, the bridge checks the policy, the revision and the image type again under the ordinary write rules, so a policy that changed in between applies. Revoking the MCP token that requested the URL does not cancel it; the five minutes do. A request refused because of its `Content-Type` (`400`) or its `Content-Length` (`413`) leaves the URL usable. Any other outcome uses it up, and the agent asks for a new one. An unknown, used or expired URL is `404`.
+
+The bridge builds the URL from the `Host` and `X-Forwarded-Proto` headers of the MCP request. A reverse proxy that terminates TLS, for example at `https://bridge.example`, must therefore pass both headers, and must accept request bodies up to `images.max_write_bytes`.
+
+### Image policy
+
+An image has no frontmatter, tags or owner: a rule with `tags_all`, `tags_any` or `owner: true` never matches it, while `tags_none` and `owner: false` hold for every image. `add_tags`, `set_owner` and `preserve_tags` do nothing for it, and a tag change on one is refused with `400`.
+
+One derived check applies on top of the path rules: an image embedded or linked by a note or canvas this context cannot read is unreadable even when its own path is allowed. That check reads a rebuildable attachment index and fails closed. A read, replace, move, rename or delete of such an image answers the ordinary `404`. A new image whose name such a hidden file already shows is refused with `403`, whether or not an image exists at the path, because the image would appear in that file and this context could not read it back. The caller picks another name. The same `403` applies to the destination of a move or rename. A deny rule with `tags_all` or `tags_any` never matches an image, so the derived check, not the tag rule, is what protects the images of a note that the tag rule denies.
+
+A rule that names [`extensions`](#authorization-contexts) has to name the image extensions to cover images. For example, `extensions: [md, base, canvas, png, jpg, jpeg, gif, webp]` in a `read` rule keeps notes and images readable and nothing else. To allow new images in one folder:
+
+```yaml
+contexts:
+  example:
+    read:
+      - allow:
+          path_prefix: "Attachments/"
+          extensions: [png, jpg, jpeg, gif, webp]
+    create:
+      - allow:
+          path_prefix: "Attachments/"
+          extensions: [png, jpg, jpeg, gif, webp]
+```
+
+`extensions` is not valid on `move`, whose destination is a folder. To keep images out of a `move` rule, add a deny rule with `path_glob: "**/*.{png,PNG}"` and likewise for the other image extensions. `path_glob` is case-sensitive, unlike `extensions`, so list both spellings. A folder rename or move is decided by the `folders.*` rules, so a `move` deny on images does not stop a folder from carrying them.
 
 ## Batches
 
@@ -246,7 +303,7 @@ A downscaled image reports `downscaled`; a byte budget that survives the resize 
 - Every item is the dedicated operation under the same right, and the batch grants no right of its own: `write_file` follows `create` (absent file) and `edit` (existing file), `move_file`, `rename_file` and `delete_file` follow `move`, `rename` and `delete`, folder items the `folders:` rules, tag items the `tag` right. The tool is advertised when the context has at least one of those rights.
 - Items apply in a fixed order regardless of the order they are sent in: folder create, file write, file move/rename, folder rename/move, tag changes, file delete, folder delete. A folder created in the batch is therefore a valid destination for a file written or moved later in the same batch, and a folder can be deleted in the batch that moves or deletes everything it holds.
 - A `delete_file` item always carries the revision of the bytes it deletes (`428` without it, `412` when stale), like a single delete. A file it deletes may not also be moved, renamed, written or retagged by another item of the batch.
-- `write_file` is a create-or-replace of one whole file at an exact path and only accepts an opaque file: Markdown, Bases and canvases keep `create_vault_file` and `edit_vault_file`, which preserve managed frontmatter, protected tags and the `updated` timestamp. A create needs no revision; a replace carries the revision of the bytes it replaces as `expected_revision`, because it is the same compare-and-swap as every other existing-file mutation — without it the item is refused with `428`, and a stale value takes the ordinary `412`, both outside the batch-failure path. Bytes identical to the current file are a no-op, so a redeploy of unchanged files commits nothing.
+- `write_file` is a create-or-replace of one whole file at an exact path and only accepts an opaque file or an [image](#image-attachments): Markdown, Bases and canvases keep `create_vault_file` and `edit_vault_file`, which preserve managed frontmatter, protected tags and the `updated` timestamp. A create needs no revision; a replace carries the revision of the bytes it replaces as `expected_revision`, because it is the same compare-and-swap as every other existing-file mutation — without it the item is refused with `428`, and a stale value takes the ordinary `412`, both outside the batch-failure path. Bytes identical to the current file are a no-op, so a redeploy of unchanged files commits nothing.
 - Everything is validated before the first byte. One failing item fails the whole batch with nothing applied, and the failure names the item's index, operation and caller-known target. A missing or stale `expected_revision` keeps its own 428/412 status instead of becoming a batch failure.
 - A successful batch is one filesystem batch, one local-change entry and one commit: the commit carries `Obts-Origin: bridge batch` and `Obts-Batch: <batch_id>`, and the response returns that `batch_id`. Several batches captured in one commit contribute one `Obts-Batch` trailer each.
 - `dry_run: true` validates every item and applies nothing. Its summary reports how many items added each tag, how many files land in each destination folder (`""` is the vault root), the readable files whose content would change, the files a `write_file` item creates or replaces, and the files a `delete_file` item deletes (`deleted_files`).
@@ -269,7 +326,7 @@ Batch items compose the way the single operations do: moves and renames rewrite 
 
 ## Moves, renames and folders
 
-The bridge performs the path changes Obsidian would otherwise perform while it is running, so an agent can reorganize a vault offline:
+The bridge performs the path changes Obsidian would otherwise perform while it is running, so an agent can reorganize a vault offline. `move_vault_file` and `rename_vault_file` take notes, Bases, canvases and [images](#image-attachments), not [opaque files](#opaque-files):
 
 | Operation | Right | Effect |
 | --- | --- | --- |
@@ -281,7 +338,7 @@ The bridge performs the path changes Obsidian would otherwise perform while it i
 | `move_vault_folder` | `folders.move` on the folder and the destination | Moves a folder under another existing folder, or to the top level with `parent` `""` or `/` |
 | `delete_vault_folder` | `folders.delete` | Removes one empty folder; files go first, through `delete_vault_file` or `delete_file` items in the same batch |
 
-A move or rename is refused when the destination exists, when the destination folder is missing, when the context may not read the file at its destination, or when the folder operation would cross into or out of a folder the context cannot read. A folder rename or move is refused, without naming the file, when the folder holds a file the context cannot read. Unsigned folder operations never create missing parents: a folder that will be a destination is created first, through `folders.create`, and is then usable in the same batch.
+A move or rename is refused when the destination exists, when the destination folder is missing, when the context may not read the file at its destination, or when the folder operation would cross into or out of a folder the context cannot read. A folder rename or move is refused, without naming the file, when the folder holds a file the context cannot read. A folder that holds an opaque file cannot be renamed or moved either. Unsigned folder operations never create missing parents: a folder that will be a destination is created first, through `folders.create`, and is then usable in the same batch.
 
 Links are rewritten exactly as the server's dashboard name repair rewrites them: wikilinks and embeds, Markdown links and embeds (relative, vault-absolute, percent-encoded, angle-bracketed), and Canvas `"file"` references, with aliases, headings and blocks preserved and code spans untouched. The rewrite is mechanical, so it also happens in files this context cannot read; those files are reported only as `rewritten_unreadable_count`, never by path. Files where content changed and that the context may read are listed in `rewritten`.
 
@@ -296,7 +353,7 @@ The move, the rename, the link rewrites and the folder intents are prepared befo
 ```
 
 - The file must be readable (otherwise `404`) and the `delete` rules must allow it (otherwise `403`). `expected_revision` is the whole-file revision of the latest read and is required: `428` without it, `412` when the file changed since. The removal itself is a compare-and-swap on the current bytes, so a change that lands after validation is never deleted.
-- Notes, Bases, canvases and opaque files can be deleted. Image attachments are never written through the bridge, hard-excluded paths are not vault files, and a path the vault-root `.gitignore` ignores is never captured, so a delete there could not be recovered from history; all three are refused with `400`.
+- Notes, Bases, canvases, opaque files and [images](#image-attachments) can be deleted. Hard-excluded paths are not vault files, and a path the vault-root `.gitignore` ignores is never captured, so a delete there could not be recovered from history; both are refused with `400`.
 - The delete is an ordinary local deletion: the headless client captures it from the local-change hint, other devices receive it as a vault delete, and the content stays in history. An edit made on another device in the meantime meets it as an ordinary delete/edit conflict in the dashboard. Links that point at the deleted file are left as they are, as Obsidian leaves them, and the file leaves the query index and graph.
 - The receipt is `{id, status: "deleted", operation_id, local_projection}`.
 

@@ -546,7 +546,7 @@ pub(crate) fn openapi_spec() -> Value {
                         },
                         "path": {
                             "type": "string",
-                            "description": "Exact vault-relative destination path. Its parent folder must exist and its extension decides the file type; md, base and canvas keep managed frontmatter, and every other extension is written as opaque bytes with no projection."
+                            "description": "Exact vault-relative destination path. Its parent folder must exist and its extension decides the file type; md, base and canvas keep managed frontmatter, and every other extension is written as opaque bytes with no projection. An image extension (png, jpg, jpeg, gif, webp) takes only bytes of that image type, as base64."
                         },
                         "content_encoding": {
                             "type": "string",
@@ -932,7 +932,7 @@ pub(crate) fn openapi_spec() -> Value {
                     "properties": {
                         "id": {"type": "string"},
                         "revision": {"type": "string", "pattern": "^v1:sha256:[0-9a-f]{64}$"},
-                        "status": {"type": "string", "enum": ["updated", "accepted"]},
+                        "status": {"type": "string", "enum": ["created", "updated", "accepted"], "description": "`created` only answers an image upload that stored a new image."},
                         "local_projection": {"type": "string", "enum": ["applied", "pending"]},
                         "operation_id": {"type": "string"}
                     }
@@ -1657,11 +1657,44 @@ pub(crate) fn openapi_spec() -> Value {
                     }
                 }
             },
+            "/api/v1/image-uploads/{token}": {
+                "put": {
+                    "tags": ["obts_bridge"],
+                    "summary": "Store the raw bytes of one image",
+                    "description": "The URL comes from the `create_image_upload_url` MCP tool, which checks the policy and binds the token to one path, one image type, one size limit and, for a replacement, one revision. The token is the only credential: it works for one request and expires after five minutes. The body is the image file itself. The policy, the revision and the image bytes are checked when they arrive, so a request the tool allowed can still be refused. A request refused on its headers (400 for the content type, 413 for the content length) leaves the URL usable; any other outcome uses it up.",
+                    "security": [],
+                    "parameters": [{
+                        "name": "token",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "image/png": {"schema": {"type": "string", "format": "binary"}},
+                            "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+                            "image/gif": {"schema": {"type": "string", "format": "binary"}},
+                            "image/webp": {"schema": {"type": "string", "format": "binary"}}
+                        }
+                    },
+                    "responses": {
+                        "200": json_response("#/components/schemas/UpdateNoteResponse", "Image stored; status is created or updated"),
+                        "400": json_response("#/components/schemas/ApiError", "The Content-Type is not the one the URL was issued for, the bytes are not that image type, or the folder does not exist"),
+                        "403": json_response("#/components/schemas/ApiError", "Write denied by context policy"),
+                        "404": json_response("#/components/schemas/ApiError", "The URL is unknown, used or expired, or the image to replace is not visible"),
+                        "409": json_response("#/components/schemas/ApiError", "A file appeared at the path after the URL was issued"),
+                        "412": json_response("#/components/schemas/ApiError", "The image to replace changed after the URL was issued"),
+                        "413": json_response("#/components/schemas/ApiError", "The image is above images.max_write_bytes"),
+                        "503": json_response("#/components/schemas/ApiError", "Dependency or source reconciliation unavailable")
+                    }
+                }
+            },
             "/api/v1/vault-files/delete": {
                 "post": {
                     "tags": ["obts_bridge"],
                     "summary": "Delete a vault file",
-                    "description": "Deletes one file under the context's `delete` right, bound to the whole-file revision the caller read. The headless client captures it as an ordinary local deletion, so it reaches other devices as a vault delete and stays recoverable from history; links to the file are left as they are. Images, excluded paths and paths the vault-root .gitignore ignores cannot be deleted. The file is named by `id` in the body because a vault path contains slashes.",
+                    "description": "Deletes one file under the context's `delete` right, bound to the whole-file revision the caller read. The headless client captures it as an ordinary local deletion, so it reaches other devices as a vault delete and stays recoverable from history; links to the file are left as they are. Excluded paths and paths the vault-root .gitignore ignores cannot be deleted. The file is named by `id` in the body because a vault path contains slashes.",
                     "security": [{"api_key": []}],
                     "requestBody": {
                         "required": true,
@@ -1674,7 +1707,7 @@ pub(crate) fn openapi_spec() -> Value {
                     "responses": {
                         "200": json_response("#/components/schemas/VaultFileDeleteResponse", "File deleted and removed from the local projection"),
                         "202": json_response("#/components/schemas/VaultFileDeleteResponse", "File deleted; local projection pending"),
-                        "400": json_response("#/components/schemas/ApiError", "The path is an image, excluded, or ignored by the vault-root .gitignore"),
+                        "400": json_response("#/components/schemas/ApiError", "The path is excluded, or ignored by the vault-root .gitignore"),
                         "401": json_response("#/components/schemas/ApiError", "Missing or invalid API key"),
                         "403": json_response("#/components/schemas/ApiError", "Delete denied by context policy"),
                         "404": json_response("#/components/schemas/ApiError", "File not found or not visible"),

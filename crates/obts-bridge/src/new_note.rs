@@ -235,6 +235,8 @@ pub enum WriteError {
     PreconditionRequired,
     #[error("the vault file changed after it was read")]
     RevisionMismatch,
+    #[error("{reason}")]
+    BodyTooLarge { reason: String },
     #[error("invalid update: {reason}")]
     InvalidUpdate { reason: String },
     #[error("{operation} denied for '{path}': {reason}")]
@@ -882,33 +884,33 @@ pub fn normalize_vault_path(path: &str) -> Option<String> {
     Some(segments.join("/"))
 }
 
-/// Validates a literal file name for a rename. Obsidian names are literal (no
-/// slugification), so spaces and capitals are kept; the file type's extension
-/// is preserved and cannot change.
-pub fn resolve_rename_name(name: &str, file_type: NewNoteFileType) -> Result<String, WriteError> {
+/// Validates a literal file name for a rename of `source_path`. Obsidian names
+/// are literal (no slugification), so spaces and capitals are kept; the
+/// extension of the source is preserved and cannot change.
+pub fn resolve_rename_name(name: &str, source_path: &str) -> Result<String, WriteError> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
         return Err(WriteError::InvalidUpdate {
             reason: "a rename takes one file name, not a path".to_string(),
         });
     }
-    let extension = format!(".{}", file_type.extension());
-    let lower = trimmed.to_ascii_lowercase();
-    let name = match NewNoteFileType::ALL.into_iter().find_map(|other| {
-        let other_extension = format!(".{}", other.extension());
-        lower
-            .ends_with(&other_extension)
-            .then_some((other, other_extension))
-    }) {
-        Some((other, other_extension)) if other != file_type => {
+    let source_extension = source_path.rsplit_once('.').map_or("", |(_, ext)| ext);
+    let name = match trimmed.rsplit_once('.') {
+        Some((_, extension)) if extension.eq_ignore_ascii_case(source_extension) => {
+            trimmed.to_string()
+        }
+        Some((_, extension))
+            if NewNoteFileType::from_path(trimmed).is_some()
+                || (crate::images::is_image_path(source_path)
+                    && crate::images::is_image_path(trimmed)) =>
+        {
             return Err(WriteError::InvalidUpdate {
                 reason: format!(
-                    "a rename preserves the file type: expected {extension}, not {other_extension}"
+                    "a rename preserves the file type: expected .{source_extension}, not .{extension}"
                 ),
             });
         }
-        Some((_, _)) => trimmed.to_string(),
-        None => format!("{trimmed}{extension}"),
+        _ => format!("{trimmed}.{source_extension}"),
     };
     if !is_safe_path_segment(&name) {
         return Err(WriteError::InvalidUpdate {

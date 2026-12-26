@@ -12,8 +12,10 @@ use tracing::{info, warn};
 use crate::authorization::AuthContext;
 use crate::base_query::{QueryBaseRequest, QueryBaseResponse};
 use crate::context::{AssembleContextRequest, AssembleContextResponse};
-use crate::filesystem::{FilesystemError, FilesystemSource};
+use crate::filesystem::{FilesystemError, FilesystemSource, RawFilesystemFile};
 use crate::headless::{HeadlessClient, HeadlessError, HeadlessFilesystemGuard};
+use crate::image_upload::{ImageUpload, PendingImageUploads, UPLOAD_TTL};
+use crate::images::{ImageError, image_mime_type, image_revision, is_image_path};
 use crate::links::RenameMap;
 use crate::model::{Note, NoteId, SelectionResult, VaultFile, VaultFileRead, VaultImageSummary};
 use crate::new_note::{
@@ -58,6 +60,7 @@ pub struct VaultBridgeService {
     vault_write_lock: Arc<Mutex<()>>,
     foreground_write_timeout: std::time::Duration,
     vault_file_repair_locks: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
+    image_uploads: PendingImageUploads,
 }
 
 fn maintenance_status(busy: bool, error_code: Option<&str>) -> serde_json::Value {
@@ -128,6 +131,28 @@ pub struct DeleteVaultFileRequest {
     pub id: String,
     #[serde(default)]
     pub expected_revision: Option<String>,
+}
+
+/// Request for `create_image_upload_url`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageUploadRequest {
+    pub path: String,
+    /// The revision the upload replaces; absent for a new image.
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+}
+
+/// An upload the policy allows, and how to send its bytes.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ImageUploadResponse {
+    pub path: String,
+    /// Where to send the bytes. It is a secret that works once, for this image.
+    pub upload_url: String,
+    pub method: &'static str,
+    pub content_type: &'static str,
+    pub max_bytes: usize,
+    pub expires_in_seconds: u64,
 }
 
 /// Result of a file delete.
@@ -243,6 +268,26 @@ fn one_message_hint(
     Ok(hint)
 }
 
+/// Whole-file revision of a file the bridge does not parse. An image keeps the
+/// revision domain its reads report.
+fn unparsed_file_revision(path: &str, bytes: &[u8]) -> String {
+    if is_image_path(path) {
+        image_revision(bytes)
+    } else {
+        whole_file_revision_bytes(bytes)
+    }
+}
+
+/// An image has no frontmatter, so there is no tag to change on one.
+fn refuse_image_tags(path: &str) -> Result<(), ServiceError> {
+    if is_image_path(path) {
+        return Err(ServiceError::Write(WriteError::InvalidUpdate {
+            reason: format!("'{path}' is an image; an image carries no tags"),
+        }));
+    }
+    Ok(())
+}
+
 /// Whether `path` lies inside `folder`.
 fn is_inside(path: &str, folder: &str) -> bool {
     path.len() > folder.len() && path.starts_with(folder) && path[folder.len()..].starts_with('/')
@@ -333,6 +378,7 @@ impl VaultBridgeService {
             vault_write_lock: Arc::new(Mutex::new(())),
             foreground_write_timeout: std::time::Duration::from_secs(120),
             vault_file_repair_locks: Arc::new(Mutex::new(HashMap::new())),
+            image_uploads: PendingImageUploads::default(),
         }
     }
 
@@ -348,6 +394,7 @@ impl VaultBridgeService {
             vault_write_lock: Arc::new(Mutex::new(())),
             foreground_write_timeout: std::time::Duration::from_secs(120),
             vault_file_repair_locks: Arc::new(Mutex::new(HashMap::new())),
+            image_uploads: PendingImageUploads::default(),
         }
     }
 
@@ -1258,46 +1305,25 @@ impl VaultBridgeService {
                             .to_string(),
                 })
             })?;
-        if crate::images::is_image_path(&path) {
-            return Err(ServiceError::Write(WriteError::InvalidCreate {
-                reason: "image attachments are never written through the bridge".to_string(),
-            }));
-        }
-        if crate::filesystem::is_hard_excluded_path(&path) {
-            return Err(ServiceError::Write(WriteError::InvalidCreate {
-                reason: format!("'{path}' is excluded from bridge reads and writes"),
-            }));
-        }
         let content = request.content_bytes().map_err(ServiceError::Write)?;
-        self.ensure_opaque_body_size(content.len()).await?;
+        self.create_unparsed_file(auth, path, content).await
+    }
+
+    /// Creates one file from exact bytes, for a file the bridge does not parse.
+    async fn create_unparsed_file(
+        &self,
+        auth: &AuthContext,
+        path: String,
+        content: Vec<u8>,
+    ) -> Result<NewNoteResponse, ServiceError> {
+        self.ensure_unparsed_target(&path).await?;
+        let content = self.check_unparsed_body(&path, content).await?;
         let now = Utc::now();
         let deadline = self.write_deadline();
         let _vault_write_guard = self.write_guard(deadline).await?;
-        self.store
-            .authorize_opaque_create(auth, &path, now)
-            .await
-            .map_err(ServiceError::Write)?;
         let filesystem = self.filesystem()?.clone();
-        // After authorization: a caller that may not write here learns that from
-        // the policy, never from whether the folder exists.
-        let parent = parent_of(&path);
-        if !parent.is_empty()
-            && !filesystem
-                .dir_exists(&parent)
-                .await
-                .map_err(ServiceError::FilesystemWrite)?
-        {
-            return Err(ServiceError::Write(WriteError::InvalidUpdate {
-                reason: format!("folder '{parent}' does not exist"),
-            }));
-        }
-        if filesystem
-            .dir_exists(&path)
-            .await
-            .map_err(ServiceError::FilesystemWrite)?
-        {
-            return Err(ServiceError::Write(WriteError::AlreadyExists { path }));
-        }
+        self.authorize_unparsed_create(auth, &filesystem, &path, now)
+            .await?;
         let mut headless_guard = self.lock_headless_write(deadline).await?;
         let _projection_guard = filesystem.projection_lock.write().await;
         filesystem
@@ -1314,12 +1340,356 @@ impl VaultBridgeService {
             title: created_file_title(&path, NewNoteFileType::Other),
             title_truncated: false,
             uid: None,
-            revision: whole_file_revision_bytes(&content),
+            revision: unparsed_file_revision(&path, &content),
             status: "created",
             file_type: NewNoteFileType::Other,
             indexed_as_note: false,
             local_projection: "applied",
-            operation_id: store_write_operation_id(&path, &request.content, now),
+            operation_id: store_write_operation_id(
+                &path,
+                &hex::encode(Sha256::digest(&content)),
+                now,
+            ),
+        })
+    }
+
+    /// Refuses a path no write of an unparsed file may name, whatever the
+    /// policy says.
+    async fn ensure_unparsed_target(&self, path: &str) -> Result<(), ServiceError> {
+        if crate::filesystem::is_hard_excluded_path(path) {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!("'{path}' is excluded from bridge reads and writes"),
+            }));
+        }
+        if is_image_path(path) && !self.store.image_settings().await.serves_path(path) {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!(
+                    "'{path}' is an image type this bridge does not serve (images.enabled, images.types)"
+                ),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Largest image a write may store: one that a read may decode and that the
+    /// filesystem's own per-file limit lets a later write replace or delete.
+    fn image_write_limit(
+        &self,
+        config: &crate::config::ImageConfig,
+    ) -> Result<usize, ServiceError> {
+        let limit = config
+            .max_write_bytes
+            .min(config.max_source_bytes)
+            .min(self.filesystem()?.max_file_bytes());
+        Ok(usize::try_from(limit).unwrap_or(usize::MAX))
+    }
+
+    /// Refuses a body above the configured per-file cap, and image bytes that
+    /// are not the image type the path names. The bytes come back for the write.
+    async fn check_unparsed_body(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let image = is_image_path(path);
+        let config = self.store.image_settings().await;
+        let (setting, limit) = if image {
+            ("images.max_write_bytes", self.image_write_limit(&config)?)
+        } else {
+            (
+                "writes.max_opaque_file_bytes",
+                self.store.max_opaque_file_bytes().await,
+            )
+        };
+        if bytes.len() > limit {
+            return Err(ServiceError::Write(WriteError::BodyTooLarge {
+                reason: format!(
+                    "the file body is {} bytes, above the configured {setting} limit of {limit}",
+                    bytes.len()
+                ),
+            }));
+        }
+        if !image {
+            return Ok(bytes);
+        }
+        // A decode costs as much memory as a read, so it takes a body slot too.
+        let _body_lease = self
+            .filesystem()?
+            .acquire_body_lease()
+            .await
+            .map_err(ServiceError::FilesystemWrite)?;
+        crate::images::verify_image_blocking(path.to_string(), bytes, config)
+            .await
+            .map_err(|error: ImageError| {
+                ServiceError::Write(WriteError::InvalidUpdate {
+                    reason: format!("'{path}' was not written: {error}"),
+                })
+            })
+    }
+
+    /// Decides whether this context may create `path`, bytes aside. The policy
+    /// answers first, so a caller that may not write here never learns whether
+    /// the folder exists.
+    async fn authorize_unparsed_create(
+        &self,
+        auth: &AuthContext,
+        filesystem: &FilesystemSource,
+        path: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        self.store
+            .authorize_opaque_create(auth, path, now)
+            .await
+            .map_err(ServiceError::Write)?;
+        self.ensure_image_name_readable(auth, path, None, now)
+            .await?;
+        let parent = parent_of(path);
+        if parent != path
+            && !filesystem
+                .dir_exists(&parent)
+                .await
+                .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!("folder '{parent}' does not exist"),
+            }));
+        }
+        if filesystem
+            .dir_exists(path)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?
+        {
+            return Err(ServiceError::Write(WriteError::AlreadyExists {
+                path: path.to_string(),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Refuses an image name that a file this context cannot read already shows.
+    /// The new image would appear in that file, and this context could never
+    /// read it back. The answer is the same whether or not an image exists at
+    /// the path, so it does not reveal a hidden one.
+    async fn ensure_image_name_readable(
+        &self,
+        auth: &AuthContext,
+        path: &str,
+        expected_revision: Option<&str>,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        if !is_image_path(path) || !self.store.asset_embedders_denied(auth, path).await {
+            return Ok(());
+        }
+        if expected_revision.is_some() {
+            return Err(ServiceError::NotFound);
+        }
+        self.store
+            .authorize_opaque_create(auth, path, now)
+            .await
+            .map_err(ServiceError::Write)?;
+        Err(ServiceError::Write(WriteError::PolicyDenied {
+            operation: "create",
+            path: path.to_string(),
+            reason: "an image with this name would not be readable in this context; choose another file name"
+                .to_string(),
+        }))
+    }
+
+    /// Whether this context may read a file the bridge does not parse. An image
+    /// passes the same checks as an image read, the derived embedder check
+    /// included, so a write never reaches an image the context cannot see.
+    async fn unparsed_file_readable(
+        &self,
+        auth: &AuthContext,
+        path: &str,
+        size_bytes: u64,
+        created_at: Option<chrono::DateTime<Utc>>,
+        updated_at: chrono::DateTime<Utc>,
+    ) -> bool {
+        if !is_image_path(path) {
+            return self
+                .store
+                .opaque_file_readable(auth, path, created_at, updated_at)
+                .await;
+        }
+        let config = self.store.image_settings().await;
+        config.serves_path(path)
+            && size_bytes <= config.max_source_bytes
+            && self
+                .asset_readable(auth, path, created_at, updated_at)
+                .await
+            && !self.store.asset_embedders_denied(auth, path).await
+    }
+
+    /// Reads the current bytes of a file the bridge does not parse, for a write.
+    /// An unreadable file is answered as missing, so a write cannot probe paths
+    /// the context may not read.
+    async fn read_unparsed_file(
+        &self,
+        auth: &AuthContext,
+        filesystem: &FilesystemSource,
+        path: &str,
+    ) -> Result<RawFilesystemFile, ServiceError> {
+        let file = filesystem
+            .read_raw(path)
+            .await
+            .map_err(|error| match error {
+                FilesystemError::NotFound | FilesystemError::UnsupportedPath(_) => {
+                    ServiceError::NotFound
+                }
+                other => ServiceError::FilesystemWrite(other),
+            })?;
+        if !self
+            .unparsed_file_readable(
+                auth,
+                &file.path,
+                file.size_bytes,
+                file.created_at,
+                file.updated_at,
+            )
+            .await
+        {
+            return Err(ServiceError::NotFound);
+        }
+        Ok(file)
+    }
+
+    /// Reads and authorizes the file a whole-content replace rewrites. The
+    /// policy is decided on the path the read returned, never on the spelling
+    /// the request used.
+    async fn authorize_unparsed_replace(
+        &self,
+        auth: &AuthContext,
+        filesystem: &FilesystemSource,
+        requested: &str,
+        expected_revision: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<RawFilesystemFile, ServiceError> {
+        let current = self.read_unparsed_file(auth, filesystem, requested).await?;
+        self.store
+            .authorize_opaque_edit(
+                auth,
+                &current.path,
+                current.created_at,
+                current.updated_at,
+                now,
+            )
+            .await
+            .map_err(ServiceError::Write)?;
+        if unparsed_file_revision(&current.path, &current.bytes) != expected_revision {
+            return Err(ServiceError::Write(WriteError::RevisionMismatch));
+        }
+        Ok(current)
+    }
+
+    /// Issues one upload URL for an image this context may write now, so its
+    /// bytes can be sent without passing through a model. Everything but the
+    /// bytes is checked here, and everything is checked again when they arrive.
+    /// `origin` is the scheme and host the caller reached the bridge through.
+    pub async fn create_image_upload(
+        &self,
+        auth: &AuthContext,
+        origin: &str,
+        request: ImageUploadRequest,
+    ) -> Result<ImageUploadResponse, ServiceError> {
+        let path =
+            crate::new_note::validate_file_path(&request.path).map_err(ServiceError::Write)?;
+        let content_type = image_mime_type(&path).ok_or_else(|| {
+            ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!(
+                    "'{path}' is not an image path ({}); svg is not an image type here",
+                    crate::images::IMAGE_EXTENSIONS.join(", ")
+                ),
+            })
+        })?;
+        self.ensure_unparsed_target(&path).await?;
+        let expected_revision = request
+            .expected_revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let now = Utc::now();
+        let filesystem = self.filesystem()?.clone();
+        match expected_revision {
+            Some(expected) => {
+                self.authorize_unparsed_replace(auth, &filesystem, &path, expected, now)
+                    .await?;
+            }
+            None => {
+                self.authorize_unparsed_create(auth, &filesystem, &path, now)
+                    .await?;
+                if filesystem
+                    .path_exists(&path)
+                    .await
+                    .map_err(ServiceError::FilesystemWrite)?
+                {
+                    return Err(ServiceError::Write(WriteError::PreconditionRequired));
+                }
+            }
+        }
+        let max_bytes = self.image_write_limit(&self.store.image_settings().await)?;
+        let token = self.image_uploads.issue(ImageUpload::new(
+            auth.clone(),
+            path.clone(),
+            content_type,
+            max_bytes,
+            expected_revision.map(str::to_string),
+        ));
+        Ok(ImageUploadResponse {
+            path,
+            upload_url: format!("{origin}/api/v1/image-uploads/{token}"),
+            method: "PUT",
+            content_type,
+            max_bytes,
+            expires_in_seconds: UPLOAD_TTL.as_secs(),
+        })
+    }
+
+    /// Redeems an upload token before its body is read. `None` is an unknown,
+    /// used or expired token.
+    pub fn claim_image_upload(
+        &self,
+        token: &str,
+        content_type: Option<&str>,
+        content_length: Option<u64>,
+    ) -> Option<Result<ImageUpload, ServiceError>> {
+        self.image_uploads.claim(token, |upload| {
+            if content_type != Some(upload.content_type) {
+                return Err(ServiceError::BadRequest(format!(
+                    "this upload takes Content-Type: {}",
+                    upload.content_type
+                )));
+            }
+            if content_length.is_some_and(|length| length > upload.max_bytes as u64) {
+                return Err(ServiceError::Write(WriteError::BodyTooLarge {
+                    reason: format!("this upload takes at most {} bytes", upload.max_bytes),
+                }));
+            }
+            Ok(())
+        })
+    }
+
+    /// Writes the bytes of a redeemed upload under the ordinary create or
+    /// replace checks.
+    pub async fn store_image_upload(
+        &self,
+        upload: ImageUpload,
+        bytes: Vec<u8>,
+    ) -> Result<UpdateNoteResponse, ServiceError> {
+        if let Some(expected) = &upload.expected_revision {
+            return self
+                .replace_unparsed_file(&upload.auth, &upload.path, bytes, expected)
+                .await;
+        }
+        let created = self
+            .create_unparsed_file(&upload.auth, upload.path, bytes)
+            .await?;
+        Ok(UpdateNoteResponse {
+            id: created.id,
+            revision: created.revision,
+            status: created.status,
+            local_projection: created.local_projection,
+            operation_id: created.operation_id,
         })
     }
 
@@ -1332,7 +1702,6 @@ impl VaultBridgeService {
         file_id: &NoteId,
         request: UpdateNoteRequest,
     ) -> Result<UpdateNoteResponse, ServiceError> {
-        let requested = file_id.as_str().to_string();
         if request.content_patch.is_some() || request.tags.is_some() || request.metadata.is_some() {
             return Err(ServiceError::Write(WriteError::InvalidUpdate {
                 reason: "a file the bridge does not parse (md, base, canvas) takes a whole-content replace only: drop content_patch, tags and metadata"
@@ -1344,8 +1713,7 @@ impl VaultBridgeService {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .ok_or(ServiceError::Write(WriteError::PreconditionRequired))?
-            .to_string();
+            .ok_or(ServiceError::Write(WriteError::PreconditionRequired))?;
         let Some(content) = request.content.as_deref() else {
             return Err(ServiceError::Write(WriteError::InvalidUpdate {
                 reason: "an edit of a file the bridge does not parse needs whole `content`"
@@ -1356,42 +1724,31 @@ impl VaultBridgeService {
             .content_encoding
             .decode_bytes(content)
             .map_err(|reason| ServiceError::Write(WriteError::InvalidUpdate { reason }))?;
-        self.ensure_opaque_body_size(bytes.len()).await?;
+        self.replace_unparsed_file(auth, file_id.as_str(), bytes, expected)
+            .await
+    }
+
+    /// Replaces one file the bridge does not parse with exact bytes, bound to
+    /// the revision the caller read.
+    async fn replace_unparsed_file(
+        &self,
+        auth: &AuthContext,
+        requested: &str,
+        bytes: Vec<u8>,
+        expected_revision: &str,
+    ) -> Result<UpdateNoteResponse, ServiceError> {
+        self.ensure_unparsed_target(requested).await?;
+        let bytes = self.check_unparsed_body(requested, bytes).await?;
         let now = Utc::now();
         let deadline = self.write_deadline();
         let _vault_write_guard = self.write_guard(deadline).await?;
         let filesystem = self.filesystem()?.clone();
         let mut headless_guard = self.lock_headless_write(deadline).await?;
         let _projection_guard = filesystem.projection_lock.write().await;
-        let current = filesystem
-            .read_raw(&requested)
-            .await
-            .map_err(|error| match error {
-                FilesystemError::NotFound | FilesystemError::UnsupportedPath(_) => {
-                    ServiceError::NotFound
-                }
-                other => ServiceError::FilesystemWrite(other),
-            })?;
-        // The path the read returned is the file that will be rewritten, so the
-        // policy is decided on that path, never on the request spelling it was
-        // asked with.
+        let current = self
+            .authorize_unparsed_replace(auth, &filesystem, requested, expected_revision, now)
+            .await?;
         let path = current.path.clone();
-        // An unreadable file is not editable, and it is answered as missing so a
-        // write cannot probe paths the context may not read.
-        if !self
-            .store
-            .opaque_file_readable(auth, &path, current.created_at, current.updated_at)
-            .await
-        {
-            return Err(ServiceError::NotFound);
-        }
-        self.store
-            .authorize_opaque_edit(auth, &path, current.created_at, current.updated_at, now)
-            .await
-            .map_err(ServiceError::Write)?;
-        if whole_file_revision_bytes(&current.bytes) != expected {
-            return Err(ServiceError::Write(WriteError::RevisionMismatch));
-        }
         filesystem
             .update_bytes(&path, &bytes, Some(&current.revision))
             .await
@@ -1402,24 +1759,15 @@ impl VaultBridgeService {
         drop(headless_guard);
         Ok(UpdateNoteResponse {
             id: NoteId::new(path.clone()),
-            revision: whole_file_revision_bytes(&bytes),
+            revision: unparsed_file_revision(&path, &bytes),
             status: "updated",
             local_projection: "applied",
-            operation_id: store_write_operation_id(&path, content, now),
+            operation_id: store_write_operation_id(
+                &path,
+                &hex::encode(Sha256::digest(&bytes)),
+                now,
+            ),
         })
-    }
-
-    /// Refuses an opaque body above the configured per-file cap.
-    async fn ensure_opaque_body_size(&self, bytes: usize) -> Result<(), ServiceError> {
-        let limit = self.store.max_opaque_file_bytes().await;
-        if bytes > limit {
-            return Err(ServiceError::Write(WriteError::InvalidUpdate {
-                reason: format!(
-                    "the file body is {bytes} bytes, above the configured writes.max_opaque_file_bytes limit of {limit}"
-                ),
-            }));
-        }
-        Ok(())
     }
 
     /// Creates one empty folder. An empty folder lives only as a directory
@@ -1588,11 +1936,6 @@ impl VaultBridgeService {
                 reason: format!("'{path}' is not a vault-relative file path"),
             })
         })?;
-        if crate::images::is_image_path(&path) {
-            return Err(ServiceError::Write(WriteError::InvalidUpdate {
-                reason: "image attachments are never written through the bridge".to_string(),
-            }));
-        }
         if crate::filesystem::is_hard_excluded_path(&path) {
             return Err(ServiceError::Write(WriteError::InvalidUpdate {
                 reason: format!("'{path}' is excluded from bridge reads and writes"),
@@ -1609,6 +1952,18 @@ impl VaultBridgeService {
             })?;
         let opaque = is_opaque_path(&path);
         let content = if opaque {
+            if !self
+                .unparsed_file_readable(
+                    auth,
+                    &path,
+                    file.size_bytes,
+                    file.created_at,
+                    file.updated_at,
+                )
+                .await
+            {
+                return Err(ServiceError::NotFound);
+            }
             String::new()
         } else {
             String::from_utf8(file.bytes.clone()).map_err(|_| {
@@ -1643,7 +1998,7 @@ impl VaultBridgeService {
                 ),
             }));
         }
-        if whole_file_revision_bytes(&file.bytes) != expected {
+        if unparsed_file_revision(&path, &file.bytes) != expected {
             return Err(ServiceError::Write(WriteError::RevisionMismatch));
         }
         Ok(PlannedDelete {
@@ -1753,46 +2108,9 @@ impl VaultBridgeService {
             }));
         }
 
-        let all_files = filesystem
-            .list_all_files_under(path, true)
-            .await
-            .map_err(ServiceError::FilesystemWrite)?;
-        let supported_files = filesystem
-            .list_under(path, true)
-            .await
-            .map_err(ServiceError::FilesystemWrite)?;
-        if all_files.len() != supported_files.len() {
-            // The bridge moves the file types it can read and validate; a folder
-            // holding anything else cannot be relocated completely.
-            return Err(ServiceError::Write(WriteError::InvalidUpdate {
-                reason: format!("folder '{path}' contains files the bridge does not support"),
-            }));
-        }
-        for file in &supported_files {
-            let entry = filesystem
-                .read(file)
-                .await
-                .map_err(ServiceError::FilesystemWrite)?;
-            if !self.store.source_file_readable(auth, &entry).await {
-                // Refused without naming the file: the caller may not learn which
-                // file it cannot read.
-                return Err(ServiceError::Write(WriteError::PolicyDenied {
-                    operation,
-                    path: path.to_string(),
-                    reason: "the folder contains a file this context cannot read".to_string(),
-                }));
-            }
-        }
-
-        let renames = supported_files
-            .iter()
-            .map(|file| {
-                (
-                    file.clone(),
-                    format!("{destination}{}", &file[path.len()..]),
-                )
-            })
-            .collect::<RenameMap>();
+        let renames = self
+            .folder_file_renames(auth, &filesystem, path, destination, operation)
+            .await?;
         let directories = filesystem
             .list_dirs_under(path)
             .await
@@ -1818,7 +2136,7 @@ impl VaultBridgeService {
         plan.directory_creates.sort();
         plan.directory_creates.dedup();
         plan.directory_removes = deepest_first(plan.directory_removes);
-        let moved = plan.creates.len();
+        let moved = plan.creates.len() + plan.image_moves.len();
         let applied = self.apply_relocation(plan, true, &[], deadline).await?;
         let files_moved_unreadable_count = moved.saturating_sub(applied.moved_readable.len());
         Ok(VaultFolderResponse {
@@ -1870,8 +2188,7 @@ impl VaultBridgeService {
     ) -> Result<VaultFileRelocationResponse, ServiceError> {
         let file_id = self.resolve_file_id(auth, &request.id).await?;
         let file_id = &file_id;
-        let file_type = crate::store::file_type_from_path(file_id.as_str());
-        let name = crate::new_note::resolve_rename_name(&request.name, file_type)
+        let name = crate::new_note::resolve_rename_name(&request.name, file_id.as_str())
             .map_err(ServiceError::Write)?;
         let parent = parent_of(file_id.as_str());
         let destination = if parent == file_id.as_str() || parent.is_empty() {
@@ -1890,6 +2207,113 @@ impl VaultBridgeService {
         .await
     }
 
+    /// Reads the file a move or rename relocates: a parsed file, or an image,
+    /// which moves as it is and whose policy is decided on its path alone.
+    async fn relocation_source(
+        &self,
+        auth: &AuthContext,
+        file_id: &NoteId,
+    ) -> Result<SourceFileSnapshot, ServiceError> {
+        let path = file_id.as_str();
+        if !is_opaque_path(path) {
+            return Ok(SourceFileSnapshot::take(
+                self.ensure_vault_file_available(auth, file_id).await?,
+            ));
+        }
+        if !is_image_path(path) {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!(
+                    "'{path}' is not a note, Base, canvas or image; the bridge moves and renames no other file"
+                ),
+            }));
+        }
+        let file = self
+            .read_unparsed_file(auth, self.filesystem()?, path)
+            .await?;
+        Ok(SourceFileSnapshot {
+            revision: unparsed_file_revision(&file.path, &file.bytes),
+            path: file.path,
+            content: String::new(),
+            file_type: NewNoteFileType::Other,
+            created_at: file.created_at,
+            updated_at: file.updated_at,
+        })
+    }
+
+    /// Refuses to relocate an image to a path it could not be read back from.
+    async fn ensure_image_destination_readable(
+        &self,
+        auth: &AuthContext,
+        source: &str,
+        destination: &str,
+        operation: &'static str,
+    ) -> Result<(), ServiceError> {
+        if is_image_path(source) && self.store.asset_embedders_denied(auth, destination).await {
+            return Err(ServiceError::Write(WriteError::PolicyDenied {
+                operation,
+                path: destination.to_string(),
+                reason: "the image would not be readable there in this context; choose another name or folder"
+                    .to_string(),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Every file a folder relocation moves with the folder, old path to new
+    /// path. One this context cannot read, before or after the move, refuses the
+    /// operation without being named, and so does a file type the bridge does
+    /// not move.
+    async fn folder_file_renames(
+        &self,
+        auth: &AuthContext,
+        filesystem: &FilesystemSource,
+        path: &str,
+        destination: &str,
+        operation: &'static str,
+    ) -> Result<RenameMap, ServiceError> {
+        let files = filesystem
+            .list_all_files_under(path, true)
+            .await
+            .map_err(ServiceError::FilesystemWrite)?;
+        if files
+            .iter()
+            .any(|file| is_opaque_path(file) && !is_image_path(file))
+        {
+            return Err(ServiceError::Write(WriteError::InvalidUpdate {
+                reason: format!("folder '{path}' contains files the bridge does not support"),
+            }));
+        }
+        let mut renames = RenameMap::new();
+        for file in files {
+            let moved = format!("{destination}{}", &file[path.len()..]);
+            let readable = if is_image_path(&file) {
+                let (size_bytes, created_at, updated_at) =
+                    filesystem
+                        .asset_metadata(&file)
+                        .await
+                        .map_err(ServiceError::FilesystemWrite)?;
+                self.unparsed_file_readable(auth, &file, size_bytes, created_at, updated_at)
+                    .await
+                    && !self.store.asset_embedders_denied(auth, &moved).await
+            } else {
+                let entry = filesystem
+                    .read(&file)
+                    .await
+                    .map_err(ServiceError::FilesystemWrite)?;
+                self.store.source_file_readable(auth, &entry).await
+            };
+            if !readable {
+                return Err(ServiceError::Write(WriteError::PolicyDenied {
+                    operation,
+                    path: path.to_string(),
+                    reason: "the folder contains a file this context cannot read".to_string(),
+                }));
+            }
+            renames.insert(file, moved);
+        }
+        Ok(renames)
+    }
+
     async fn relocate_vault_file(
         &self,
         auth: &AuthContext,
@@ -1905,15 +2329,7 @@ impl VaultBridgeService {
             .await
             .map_err(|_| ServiceError::Headless(HeadlessError::Busy))?;
         let _vault_write_guard = self.write_guard(deadline).await?;
-        if is_opaque_path(file_id.as_str()) {
-            return Err(ServiceError::Write(WriteError::InvalidUpdate {
-                reason: format!(
-                    "'{}' is not a note, Base or canvas; the bridge only moves and renames the files it parses",
-                    file_id.as_str()
-                ),
-            }));
-        }
-        let file = SourceFileSnapshot::take(self.ensure_vault_file_available(auth, file_id).await?);
+        let file = self.relocation_source(auth, file_id).await?;
         if let Some(expected) = expected_revision
             && expected != file.revision
         {
@@ -1948,6 +2364,17 @@ impl VaultBridgeService {
                 .await
                 .map_err(ServiceError::Write)?,
         }
+        self.ensure_image_destination_readable(
+            auth,
+            &file.path,
+            &destination,
+            if destination_folder.is_some() {
+                "move"
+            } else {
+                "rename"
+            },
+        )
+        .await?;
         let filesystem = self.filesystem()?.clone();
         // After authorization: a caller that may not move into a folder learns
         // that from the policy, never from whether the folder exists. The vault
@@ -2017,6 +2444,7 @@ impl VaultBridgeService {
         }
         let deadline = self.write_deadline();
         let file_id = self.resolve_file_id(auth, &request.id).await?;
+        refuse_image_tags(file_id.as_str())?;
         let write_lock = self.vault_file_repair_lock(file_id.as_str()).await;
         let _write_guard = tokio::time::timeout_at(deadline, write_lock.lock())
             .await
@@ -2193,7 +2621,6 @@ impl VaultBridgeService {
         plan.directory_removes = deepest_first(plan.directory_removes);
         summary.readable_files = plan.rewritten.clone();
         summary.rewritten_unreadable_count = plan.rewritten_unreadable;
-        let files_moved = plan.creates.len();
         let commit_trailers = trailers
             .iter()
             .map(|trailer| CommitTrailerView {
@@ -2202,6 +2629,7 @@ impl VaultBridgeService {
             })
             .collect::<Vec<_>>();
 
+        let files_moved = plan.moved_paths();
         if request.dry_run {
             // A dry run validates everything a real run would, the one-commit
             // bound included.
@@ -2214,7 +2642,7 @@ impl VaultBridgeService {
                 summary,
                 rewritten: plan.rewritten,
                 rewritten_unreadable_count: plan.rewritten_unreadable,
-                files_moved: plan.creates.iter().map(|c| c.path.clone()).collect(),
+                files_moved,
                 commit_trailers,
                 local_projection: "applied",
                 operation_id: String::new(),
@@ -2224,7 +2652,6 @@ impl VaultBridgeService {
         let applied = self
             .apply_relocation(plan, true, &trailers, deadline)
             .await?;
-        let _ = files_moved;
         Ok(ApplyVaultChangesResponse {
             batch_id,
             dry_run: false,
@@ -2305,23 +2732,15 @@ impl VaultBridgeService {
                         ),
                     }));
                 }
-                if crate::images::is_image_path(&path) {
-                    return Err(ServiceError::Write(WriteError::InvalidUpdate {
-                        reason: "image attachments are never written through the bridge"
-                            .to_string(),
-                    }));
-                }
-                if crate::filesystem::is_hard_excluded_path(&path) {
-                    return Err(ServiceError::Write(WriteError::InvalidUpdate {
-                        reason: format!("'{path}' is excluded from bridge reads and writes"),
-                    }));
-                }
+                self.ensure_unparsed_target(&path).await?;
                 let bytes = content_encoding
                     .decode_bytes(content)
                     .map_err(|reason| ServiceError::Write(WriteError::InvalidUpdate { reason }))?;
-                self.ensure_opaque_body_size(bytes.len()).await?;
+                let bytes = self.check_unparsed_body(&path, bytes).await?;
+                self.ensure_image_name_readable(auth, &path, expected_revision.as_deref(), now)
+                    .await?;
                 let parent = parent_of(&path);
-                if !parent.is_empty()
+                if parent != path
                     && !directory_creates.contains(&parent)
                     && !filesystem
                         .dir_exists(&parent)
@@ -2350,8 +2769,13 @@ impl VaultBridgeService {
                         // as missing so a write cannot probe paths the context
                         // may not read.
                         if !self
-                            .store
-                            .opaque_file_readable(auth, &path, file.created_at, file.updated_at)
+                            .unparsed_file_readable(
+                                auth,
+                                &path,
+                                file.size_bytes,
+                                file.created_at,
+                                file.updated_at,
+                            )
                             .await
                         {
                             return Err(ServiceError::NotFound);
@@ -2374,7 +2798,7 @@ impl VaultBridgeService {
                             .map(str::trim)
                             .filter(|value| !value.is_empty())
                             .ok_or(ServiceError::Write(WriteError::PreconditionRequired))?;
-                        if whole_file_revision_bytes(&file.bytes) != expected {
+                        if unparsed_file_revision(&path, &file.bytes) != expected {
                             return Err(ServiceError::Write(WriteError::RevisionMismatch));
                         }
                         if file.bytes == bytes {
@@ -2439,6 +2863,7 @@ impl VaultBridgeService {
                     auth,
                     filesystem,
                     renames,
+                    direct_writes,
                     &source,
                     destination,
                     Some(&folder),
@@ -2455,8 +2880,7 @@ impl VaultBridgeService {
                 expected_revision,
             } => {
                 let source = self.resolve_batch_item_source(auth, renames, id).await?;
-                let file_type = crate::store::file_type_from_path(&source);
-                let name = crate::new_note::resolve_rename_name(name, file_type)
+                let name = crate::new_note::resolve_rename_name(name, &source)
                     .map_err(ServiceError::Write)?;
                 let parent = parent_of(&source);
                 let destination = if parent == source || parent.is_empty() {
@@ -2468,6 +2892,7 @@ impl VaultBridgeService {
                     auth,
                     filesystem,
                     renames,
+                    direct_writes,
                     &source,
                     destination,
                     None,
@@ -2538,6 +2963,7 @@ impl VaultBridgeService {
                     }));
                 }
                 let source = self.resolve_batch_item_source(auth, renames, id).await?;
+                refuse_image_tags(&source)?;
                 let file = filesystem
                     .read(&source)
                     .await
@@ -2698,6 +3124,7 @@ impl VaultBridgeService {
         auth: &AuthContext,
         filesystem: &Arc<FilesystemSource>,
         renames: &mut crate::links::RenameMap,
+        direct_writes: &[crate::relocation::PlannedDirectWrite],
         source: &str,
         destination: String,
         destination_folder: Option<&str>,
@@ -2705,17 +3132,7 @@ impl VaultBridgeService {
         now: chrono::DateTime<Utc>,
     ) -> Result<(), ServiceError> {
         let source = resolve_request_path(source)?;
-        if is_opaque_path(&source) {
-            return Err(ServiceError::Write(WriteError::InvalidUpdate {
-                reason: format!(
-                    "'{source}' is not a note, Base or canvas; the bridge only moves and renames the files it parses"
-                ),
-            }));
-        }
-        let file = SourceFileSnapshot::take(
-            self.ensure_vault_file_available(auth, &NoteId::new(source.clone()))
-                .await?,
-        );
+        let file = self.relocation_source(auth, &NoteId::new(source)).await?;
         if let Some(expected) = expected_revision
             && expected != file.revision
         {
@@ -2749,6 +3166,17 @@ impl VaultBridgeService {
                 .await
                 .map_err(ServiceError::Write)?,
         }
+        self.ensure_image_destination_readable(
+            auth,
+            &file.path,
+            &destination,
+            if destination_folder.is_some() {
+                "move"
+            } else {
+                "rename"
+            },
+        )
+        .await?;
         if filesystem
             .path_exists(&destination)
             .await
@@ -2758,6 +3186,13 @@ impl VaultBridgeService {
                 .await
                 .map_err(ServiceError::FilesystemWrite)?
             || renames.values().any(|renamed| *renamed == destination)
+            || direct_writes.iter().any(|write| {
+                // Compared as a case-insensitive device would: the replace of
+                // this very file, now renamed, is not another file.
+                write.path != file.path
+                    && crate::links::fold_path_case(&write.path)
+                        == crate::links::fold_path_case(&destination)
+            })
         {
             return Err(ServiceError::Write(WriteError::AlreadyExists {
                 path: destination,
@@ -2806,36 +3241,10 @@ impl VaultBridgeService {
                 path: destination.to_string(),
             }));
         }
-        let all_files = filesystem
-            .list_all_files_under(path, true)
-            .await
-            .map_err(ServiceError::FilesystemWrite)?;
-        let files = filesystem
-            .list_under(path, true)
-            .await
-            .map_err(ServiceError::FilesystemWrite)?;
-        if all_files.len() != files.len() {
-            return Err(ServiceError::Write(WriteError::InvalidUpdate {
-                reason: format!("folder '{path}' contains files the bridge does not support"),
-            }));
-        }
-        for file in &files {
-            let entry = filesystem
-                .read(file)
-                .await
-                .map_err(ServiceError::FilesystemWrite)?;
-            if !self.store.source_file_readable(auth, &entry).await {
-                return Err(ServiceError::Write(WriteError::PolicyDenied {
-                    operation,
-                    path: path.to_string(),
-                    reason: "the folder contains a file this context cannot read".to_string(),
-                }));
-            }
-            renames.insert(
-                file.clone(),
-                format!("{destination}{}", &file[path.len()..]),
-            );
-        }
+        renames.extend(
+            self.folder_file_renames(auth, filesystem, path, destination, operation)
+                .await?,
+        );
         directory_creates.push(destination.to_string());
         for directory in filesystem
             .list_dirs_under(path)
@@ -2949,6 +3358,11 @@ impl VaultBridgeService {
                     store_write_operation_id(&delete.path, &delete.expected_revision, Utc::now())
                 })
             })
+            .or_else(|| {
+                plan.image_moves.first().map(|pair| {
+                    store_write_operation_id(&pair.destination_path, &pair.source_path, Utc::now())
+                })
+            })
             .unwrap_or_default();
         for write in writes {
             let path = write.path.clone();
@@ -2964,16 +3378,22 @@ impl VaultBridgeService {
         }
         // A file the bridge does not parse has no projection row to write; it
         // only has to stop counting as an unpublished local write.
-        for write in &plan.direct_writes {
-            filesystem.finish_local_projection(&write.path, true);
-            self.store.clear_local_projection_pending(&write.path).await;
+        let unprojected = plan.direct_writes.iter().map(|write| &write.path).chain(
+            plan.image_moves
+                .iter()
+                .flat_map(|pair| [&pair.source_path, &pair.destination_path]),
+        );
+        for path in unprojected {
+            filesystem.finish_local_projection(path, true);
+            self.store.clear_local_projection_pending(path).await;
         }
         drop(guard);
+        let moved_readable = plan.moved_paths();
         Ok(AppliedRelocation {
             revisions,
             rewritten: plan.rewritten,
             rewritten_unreadable: plan.rewritten_unreadable,
-            moved_readable: plan.creates.iter().map(|c| c.path.clone()).collect(),
+            moved_readable,
             operation_id,
             deletes_projected,
         })
@@ -6387,19 +6807,16 @@ mod relocation_tests {
     }
 
     #[tokio::test]
-    async fn images_excluded_and_ignored_paths_cannot_be_deleted() {
+    async fn excluded_and_ignored_paths_cannot_be_deleted() {
         let fixture = fixture(delete_policy()).await;
         std::fs::create_dir_all(fixture.root.path().join("Notes")).unwrap();
         std::fs::create_dir_all(fixture.root.path().join("Scratch")).unwrap();
         std::fs::create_dir_all(fixture.root.path().join(".obsidian")).unwrap();
-        let image = b"\x89PNG\r\n\x1a\nnot really an image".to_vec();
-        std::fs::write(fixture.root.path().join("Notes/pic.png"), &image).unwrap();
         std::fs::write(fixture.root.path().join(".obsidian/workspace.json"), "{}").unwrap();
         std::fs::write(fixture.root.path().join(".gitignore"), "Scratch/\n").unwrap();
         std::fs::write(fixture.root.path().join("Scratch/Draft.md"), "# Draft\n").unwrap();
 
         for (path, bytes, expected) in [
-            ("Notes/pic.png", image.clone(), "image attachments"),
             (".obsidian/workspace.json", b"{}".to_vec(), "excluded"),
             ("Scratch/Draft.md", b"# Draft\n".to_vec(), ".gitignore"),
         ] {
@@ -11130,13 +11547,13 @@ mod opaque_file_tests {
     }
 
     #[tokio::test]
-    async fn refuses_excluded_image_and_missing_parent_paths() {
+    async fn refuses_excluded_and_missing_parent_paths_and_bytes_that_are_no_image() {
         let fixture = fixture(full_policy()).await;
         for (path, expected) in [
             (".obts/state.json", "excluded"),
             (".git/config", "excluded"),
             (".obsidian/plugins/obts/main.js", "excluded"),
-            ("Attachments/diagram.png", "never written"),
+            ("Attachments/diagram.png", "cannot be decoded"),
             ("Missing/folder/main.js", "does not exist"),
         ] {
             let error = fixture

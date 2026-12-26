@@ -189,7 +189,7 @@ impl Decryptor {
     }
 }
 
-fn rand_bytes<const N: usize>() -> [u8; N] {
+pub(crate) fn rand_bytes<const N: usize>() -> [u8; N] {
     use aes_gcm::aead::OsRng;
 
     let mut buf = [0u8; N];

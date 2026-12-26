@@ -238,7 +238,7 @@ in document order: canvas image file nodes, and `![[image.png]]`, `![](image.png
 in a note, resolved the way Obsidian resolves them. `nodes=` scopes both the selection and the images to
 the selected nodes, and a text range inside one node scopes them to that node.
 
-Images are never projected, indexed or written through the Bridge, and are hashed per read in their own
+Images are never projected or indexed, and are hashed per read in their own
 revision domain, so an image revision can never be accepted as a text revision. Their policy is path
 policy — no frontmatter, no tags — plus one derived check: an image embedded or linked by a note or
 canvas the caller's context cannot read is unreadable even when its own path is allowed. That check

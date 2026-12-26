@@ -163,6 +163,11 @@ contexts:
           extensions: [md, base, canvas]
         add_tags: ["ai-created"]
         set_owner: true
+      # New images, in one folder. An image carries no tags and no owner, so
+      # only its path and its extension can narrow a rule.
+      - allow:
+          path_prefix: "Attachments/"
+          extensions: [png, jpg, jpeg, gif, webp]
     edit:
       - allow:
           path_prefix: "44Newsletters/"
@@ -218,6 +223,10 @@ images:
   max_long_side: 1568
   max_bytes: 1572864
   max_source_bytes: 33554432
+  # Largest image a write stores. max_source_bytes and
+  # client.projection_max_file_text_bytes also bound it, because an image above
+  # either could not be read back or replaced.
+  max_write_bytes: 16777216
   max_per_call: 12
   types: [png, jpg, jpeg, gif, webp]
 

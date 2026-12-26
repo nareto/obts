@@ -16,6 +16,9 @@ mod error_metadata;
 pub mod filesystem;
 pub mod graph;
 pub mod headless;
+pub mod image_upload;
+#[cfg(test)]
+mod image_write_tests;
 pub mod images;
 pub mod links;
 pub mod livesync;

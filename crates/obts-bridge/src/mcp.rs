@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::header::AUTHORIZATION;
+use axum::http::header::{AUTHORIZATION, HOST};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -30,9 +30,9 @@ use crate::error_metadata::{ErrorCategory, ErrorMetadata, service_error_metadata
 use crate::new_note::{NewNoteRequest, UpdateNoteRequest, WriteError};
 use crate::runtime_config::{AuthConfigSnapshot, RuntimeAuthConfig};
 use crate::service::{
-    CreateVaultFolderRequest, DeleteVaultFileRequest, ImageContentBlock, MoveVaultFileRequest,
-    MoveVaultFolderRequest, RenameVaultFileRequest, RenameVaultFolderRequest, ServiceError,
-    VaultBridgeService,
+    CreateVaultFolderRequest, DeleteVaultFileRequest, ImageContentBlock, ImageUploadRequest,
+    MoveVaultFileRequest, MoveVaultFolderRequest, RenameVaultFileRequest, RenameVaultFolderRequest,
+    ServiceError, VaultBridgeService,
 };
 use crate::store::{
     MAX_GRAPH_TRAVERSAL_DEPTH, MAX_NOTE_LIST_LIMIT, NeighborDirection, NoteTimeFilter,
@@ -62,6 +62,7 @@ const TOOL_CAPABILITIES: &[(&str, ToolCapability)] = &[
     ("list_tags", ToolCapability::Read),
     ("create_vault_file", ToolCapability::Create),
     ("edit_vault_file", ToolCapability::Edit),
+    ("create_image_upload_url", ToolCapability::Upload),
     ("rename_vault_file", ToolCapability::Rename),
     ("update_vault_file_tags", ToolCapability::Tag),
     ("move_vault_file", ToolCapability::Move),
@@ -588,6 +589,7 @@ async fn mcp_endpoint(
                 &auth,
                 &params.name,
                 &params.arguments,
+                &request_origin(&headers),
             ))
             .await;
             let response = match result {
@@ -657,6 +659,21 @@ async fn mcp_endpoint(
             false,
         ),
     }
+}
+
+/// The scheme and host the caller reached this server through, so a URL handed
+/// back works from where the caller is. A reverse proxy that terminates TLS has
+/// to pass `Host` and `X-Forwarded-Proto`. Empty without a `Host` header, which
+/// leaves a host-relative URL.
+fn request_origin(headers: &HeaderMap) -> String {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let scheme = match header("x-forwarded-proto") {
+        Some("https") => "https",
+        _ => "http",
+    };
+    header(HOST.as_str())
+        .map(|host| format!("{scheme}://{host}"))
+        .unwrap_or_default()
 }
 
 async fn handle_resource_read(
@@ -832,6 +849,8 @@ impl ContextToolCapabilities {
             ToolCapability::Read => self.read,
             ToolCapability::Create => self.create,
             ToolCapability::Edit => self.edit,
+            // An upload creates or replaces one image, under those rights.
+            ToolCapability::Upload => self.create || self.edit,
             ToolCapability::Move => self.r#move,
             ToolCapability::Rename => self.rename,
             ToolCapability::Delete => self.delete,
@@ -857,6 +876,7 @@ enum ToolCapability {
     Read,
     Create,
     Edit,
+    Upload,
     Tag,
     Move,
     Rename,
@@ -872,6 +892,7 @@ impl ToolCapability {
             Self::Read => "read",
             Self::Create => "create",
             Self::Edit => "edit",
+            Self::Upload => "create or edit",
             Self::Move => "move",
             Self::Rename => "rename",
             Self::Delete => "delete",
@@ -1032,6 +1053,7 @@ async fn execute_tool_call(
     auth: &AuthContext,
     tool_name: &str,
     arguments: &Value,
+    origin: &str,
 ) -> Result<ToolValue, McpError> {
     match tool_name {
         "get_status" => {
@@ -1227,6 +1249,15 @@ async fn execute_tool_call(
             let response = state
                 .service
                 .edit_vault_file(auth, &note_id, request)
+                .await
+                .map_err(McpError::Service)?;
+            to_tool_value(response)
+        }
+        "create_image_upload_url" => {
+            let request = deserialize_arguments::<ImageUploadRequest>(tool_name, arguments)?;
+            let response = state
+                .service
+                .create_image_upload(auth, origin, request)
                 .await
                 .map_err(McpError::Service)?;
             to_tool_value(response)

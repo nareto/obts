@@ -772,7 +772,7 @@ impl Default for AuditConfig {
 /// defaults fit common model input limits; `max_long_side` is the pixel side a
 /// downscaled image is fitted to, `max_bytes` is the per-returned-image budget
 /// after downscaling, and `max_source_bytes` refuses to decode a larger
-/// original.
+/// original. `max_write_bytes` bounds one image a write stores.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ImageConfig {
@@ -780,6 +780,7 @@ pub struct ImageConfig {
     pub max_long_side: u32,
     pub max_bytes: u64,
     pub max_source_bytes: u64,
+    pub max_write_bytes: u64,
     pub max_per_call: usize,
     pub types: Vec<String>,
 }
@@ -791,6 +792,7 @@ impl Default for ImageConfig {
             max_long_side: 1_568,
             max_bytes: 1_572_864,
             max_source_bytes: 33_554_432,
+            max_write_bytes: 16_777_216,
             max_per_call: 12,
             types: crate::images::IMAGE_EXTENSIONS
                 .iter()
@@ -835,6 +837,11 @@ impl ImageConfig {
         if self.max_source_bytes == 0 {
             return Err(ConfigError::InvalidImages(
                 "images.max_source_bytes must be positive".to_string(),
+            ));
+        }
+        if self.max_write_bytes == 0 {
+            return Err(ConfigError::InvalidImages(
+                "images.max_write_bytes must be positive".to_string(),
             ));
         }
         if self.max_bytes > self.max_source_bytes {

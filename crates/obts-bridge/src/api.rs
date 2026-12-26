@@ -4,14 +4,14 @@ use std::path::PathBuf;
 
 use axum::extract::DefaultBodyLimit;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequest, Path, Query, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
 };
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -265,6 +265,8 @@ pub enum ApiError {
     Unauthorized,
     #[error("not found")]
     NotFound,
+    #[error("upload URL is unknown, used or expired")]
+    UploadUrlSpent,
     #[error("bad request: {0}")]
     BadRequest(String),
     #[error("forbidden: {0}")]
@@ -294,7 +296,7 @@ impl ApiError {
     fn status(&self) -> StatusCode {
         match self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::NotFound | Self::UploadUrlSpent => StatusCode::NOT_FOUND,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::Conflict(_) => StatusCode::CONFLICT,
@@ -310,6 +312,7 @@ impl ApiError {
         match self {
             Self::Unauthorized => "unauthorized".to_string(),
             Self::NotFound => "not found".to_string(),
+            Self::UploadUrlSpent => self.to_string(),
             Self::BadRequest(message)
             | Self::Forbidden(message)
             | Self::Conflict(message)
@@ -335,6 +338,13 @@ impl ApiError {
                 false,
                 "resource not found",
                 "The requested note or graph resource is not visible to this context",
+            )
+            .with_http_status(404),
+            Self::UploadUrlSpent => ErrorMetadata::new(
+                ErrorCategory::Business,
+                false,
+                "upload URL not usable",
+                "This upload URL is unknown, already used or expired; ask for a new one with the create_image_upload_url MCP tool",
             )
             .with_http_status(404),
             Self::BadRequest(message) => {
@@ -582,6 +592,7 @@ pub fn app_router(state: AppState) -> Router {
                 .put(edit_vault_file_endpoint)
                 .layer(write_body_limit),
         )
+        .route("/api/v1/image-uploads/{token}", put(upload_image_endpoint))
         .route("/api/v1/search", get(search_notes))
         .route("/api/v1/neighbors/{*id}", get(get_neighbors))
         .route("/api/v1/backlinks/{*id}", get(get_backlinks))
@@ -1301,6 +1312,56 @@ async fn edit_vault_file_endpoint(
         &auth,
         "/api/v1/vault-files/{id}",
         &json!({"id": response.id, "action": "edit"}),
+        std::slice::from_ref(&response.id),
+    )
+    .await;
+    Ok(write_response(response.local_projection, response))
+}
+
+/// Stores the raw bytes of one image. The token in the URL is the whole
+/// credential: the `create_image_upload_url` MCP tool issues it for one path,
+/// and it works for one request.
+async fn upload_image_endpoint(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    mut request: Request<axum::body::Body>,
+) -> Result<Response, ApiError> {
+    let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    // The token is checked before a single byte of the body is read.
+    let upload = state
+        .service
+        .claim_image_upload(
+            &token,
+            header(CONTENT_TYPE),
+            header(CONTENT_LENGTH).and_then(|value| value.parse().ok()),
+        )
+        .ok_or(ApiError::UploadUrlSpent)?
+        .map_err(map_service_error)?;
+    DefaultBodyLimit::max(upload.max_bytes).apply(&mut request);
+    let bytes = axum::body::Bytes::from_request(request, &state)
+        .await
+        .map_err(|rejection| {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                ApiError::PayloadTooLarge(format!(
+                    "this upload takes at most {} bytes",
+                    upload.max_bytes
+                ))
+            } else {
+                ApiError::BadRequest(rejection.body_text())
+            }
+        })?;
+    let auth = upload.auth.clone();
+    let response = state
+        .service
+        .store_image_upload(upload, bytes.into())
+        .await
+        .map_err(map_service_error)?;
+    log_access(
+        &state,
+        &auth,
+        "/api/v1/image-uploads/{token}",
+        &json!({"id": response.id, "status": response.status}),
         std::slice::from_ref(&response.id),
     )
     .await;

@@ -636,6 +636,11 @@ impl FilesystemSource {
         self.read_with_lease(path, None).await
     }
 
+    /// Largest file any byte-exact read or write accepts.
+    pub(crate) fn max_file_bytes(&self) -> u64 {
+        self.max_text_bytes
+    }
+
     pub(crate) async fn acquire_body_lease(
         &self,
     ) -> Result<Option<Arc<tokio::sync::OwnedSemaphorePermit>>, FilesystemError> {
@@ -1405,6 +1410,27 @@ impl FilesystemSource {
         .map_err(|error| FilesystemError::Task(error.to_string()))?
     }
 
+    /// Size and timestamps of an image attachment, for a policy decision that
+    /// does not need its bytes.
+    pub async fn asset_metadata(
+        &self,
+        path: &str,
+    ) -> Result<(u64, Option<DateTime<Utc>>, DateTime<Utc>), FilesystemError> {
+        let target = self.safe_asset_target(path)?;
+        let metadata = tokio::task::spawn_blocking(move || fs::metadata(&target))
+            .await
+            .map_err(|error| FilesystemError::Task(error.to_string()))?
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => FilesystemError::NotFound,
+                _ => FilesystemError::Io(error),
+            })?;
+        Ok((
+            metadata.len(),
+            system_time(metadata.created().ok()),
+            system_time(metadata.modified().ok()).unwrap_or_else(Utc::now),
+        ))
+    }
+
     /// Every image attachment path in the vault, sorted, excluding hard-excluded
     /// and root-ignored paths. Used to resolve embed targets the way Obsidian
     /// does; assets are never part of the text projection.
@@ -1426,11 +1452,11 @@ impl FilesystemSource {
         self.safe_target_matching(relative, is_supported_path)
     }
 
-    /// Write and opaque-read target: any vault file the bridge may touch, which
-    /// is every path except an image attachment (images are never written) and
-    /// the hard-excluded paths.
+    /// Write and byte-exact read target: every path except the hard-excluded
+    /// ones. An image is one of them, and whoever reads it through here owes it
+    /// the image read checks.
     fn safe_raw_target(&self, relative: &str) -> Result<PathBuf, FilesystemError> {
-        self.safe_target_matching(relative, is_writable_vault_path)
+        self.safe_target_matching(relative, |_| true)
     }
 
     fn safe_asset_target(&self, relative: &str) -> Result<PathBuf, FilesystemError> {
@@ -2583,11 +2609,6 @@ fn path_to_slashes(path: &Path) -> Result<String, FilesystemError> {
     Ok(parts.join("/"))
 }
 
-/// Whether a vault path is a file the bridge may write or read as opaque bytes.
-fn is_writable_vault_path(path: &str) -> bool {
-    !is_asset_path(path)
-}
-
 /// Whether `path` is a path the bridge refuses to read or write at all, whatever
 /// the context's rights are.
 pub(crate) fn is_hard_excluded_path(path: &str) -> bool {
@@ -2971,10 +2992,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_primitives_refuse_excluded_images_and_escapes() {
+    async fn raw_primitives_refuse_excluded_paths_and_escapes() {
         let root = tempdir().unwrap();
         let source = FilesystemSource::new(root.path()).unwrap();
-        fs::create_dir_all(root.path().join("Attachments")).unwrap();
 
         for path in [
             ".obts/queue.json",
@@ -2982,7 +3002,6 @@ mod tests {
             ".obsidian/plugins/obts/main.js",
             ".obsidian/workspace.json",
             ".obsidian/cache/entry.json",
-            "Attachments/Diagram.png",
         ] {
             assert!(
                 matches!(

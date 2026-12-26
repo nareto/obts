@@ -25,6 +25,7 @@ OBTS is intended for individuals and small trusted multi-user deployments. The s
 - An agent-facing OBTS Bridge that pairs as a normal device, treats its headless client state as authoritative device state, treats PostgreSQL search/index rows as rebuildable projection, and preserves retained non-reconstructable access/audit history.
 - Stable note and canvas references: every note and canvas carries a ULID `uid`, and an `obsidian://obts?uid=…` link (or a bare uid) names a file, a line range or a set of canvas nodes in the Obsidian plugin and in every OBTS Bridge surface that takes a file id. The plugin adds uids in bulk as one history entry, assigns one to new notes and canvases, copies a reference from the editor, canvas or file menu, and opens references through its `obts` protocol handler.
 - Vision-capable agents read the images a canvas or note displays through one Bridge read, bounded and downscaled to configured model input limits, with images of files the caller's context cannot read kept hidden.
+- Agents add, replace, move, rename and delete image attachments under the same policy as other files, and send their bytes from a shell through a single-use upload URL, so an image never has to pass through a model.
 
 ## Product Non-Goals
 
