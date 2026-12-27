@@ -465,3 +465,67 @@ describe('file footprint apply (OBTS-SYNC-DELTA-001)', () => {
     expect((await coreOf(restarted).readState()).local_main).toBe(await currentMain(value.server));
   });
 });
+
+// Obsidian on Android reports ctime as the older of a file's creation and last
+// access, so the first read after a write moves it although nobody wrote.
+describe('a capture that reads files not read since they were written, on Android', () => {
+  function emulateAndroidAccessTimeCtime(core: Core, paths: string[]) {
+    const unread = new Set(paths);
+    const reads: string[] = [];
+    const stat = core.adapter.stat.bind(core.adapter);
+    const readBinary = core.adapter.readBinary.bind(core.adapter);
+    core.adapter.stat = async (filePath: string) => {
+      const value = await stat(filePath);
+      return value && unread.has(filePath) ? { ...value, ctime: value.ctime - 1000 } : value;
+    };
+    core.adapter.readBinary = async (filePath: string) => {
+      const bytes = await readBinary(filePath);
+      unread.delete(filePath);
+      reads.push(filePath);
+      return bytes;
+    };
+    return reads;
+  }
+
+  const NOTES = Array.from({ length: 12 }, (_, index) => `notes/n${String(index).padStart(2, '0')}.md`);
+
+  async function vaultWithUnreadNotes() {
+    const value = await fixture();
+    for (const note of NOTES) await writeFile(join(value.writerDir, note), `${note}\n`);
+    expect((await settle(value.writer)).at(-1)).toBe('Synced');
+    expect((await settle(value.plugin)).at(-1)).toBe('Synced');
+    return value;
+  }
+
+  it('finishes in one sync when every file is hinted, and exchanges both sides\' changes', async () => {
+    const value = await vaultWithUnreadNotes();
+    await writeFile(join(value.writerDir, 'b.md'), 'b1 from the other device\n');
+    expect((await settle(value.writer)).at(-1)).toBe('Synced');
+    await writeFile(join(value.vaultDir, 'a.md'), 'a1 typed here\n');
+    // What an apply records when it could not take a stable inventory.
+    await value.core.recordLocalChangeHint(['a.md', 'b.md', 'notes/c.md', ...NOTES]);
+    value.core.requestFullInventory();
+    emulateAndroidAccessTimeCtime(value.core, ['a.md', ...NOTES]);
+
+    await value.plugin.syncOnce();
+
+    expect(await readFile(join(value.vaultDir, 'b.md'), 'utf8')).toBe('b1 from the other device\n');
+    expect(await serverFile(value.core, await currentMain(value.server), 'a.md')).toBe('a1 typed here\n');
+    expect((await value.core.readState()).last_error_code).toBeNull();
+    expect((await value.server.store.snapshot()).conflicts).toEqual([]);
+  });
+
+  it('still ends the attempt when the file is written during the second read', async () => {
+    const value = await vaultWithUnreadNotes();
+    const note = NOTES[3]!;
+    const reads = emulateAndroidAccessTimeCtime(value.core, [note]);
+    const readBinary = value.core.adapter.readBinary;
+    value.core.adapter.readBinary = async (filePath: string) => {
+      const bytes = await readBinary(filePath);
+      if (filePath === note && reads.filter((path) => path === note).length === 2) await writeFile(join(value.vaultDir, note), 'typed during the read\n');
+      return bytes;
+    };
+    await expect(value.core.captureLocalFileSnapshot([note], new Map(), { forcePaths: [note] })).rejects.toThrow(/consistency checkpoint/u);
+    expect(reads.filter((path) => path === note)).toHaveLength(2);
+  });
+});

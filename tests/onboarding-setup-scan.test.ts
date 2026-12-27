@@ -74,7 +74,8 @@ describe('setup snapshot stability', () => {
     const unread = emulateAndroidAccessTimeCtime(h);
 
     unread.add('.obsidian/app.json');
-    await expect(h.core.localSnapshotSummary()).rejects.toThrow(/consistency checkpoint/u);
+    // The capture itself reads such a file a second time, so one scan is enough.
+    expect((await h.core.localSnapshotSummary()).fileCount).toBe(1);
 
     await writeFile(join(phoneRoot, '.obsidian', 'app.json'), '{"vimMode":false}\n');
     unread.add('.obsidian/app.json');

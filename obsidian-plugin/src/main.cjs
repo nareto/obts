@@ -10660,35 +10660,43 @@ class ObtsObsidianClient {
       const releaseBytes = await byteBudget.acquire(before.size || 0);
       try {
         let content;
-        try {
-          if (filePath === ".gitignore") {
-            const raw = typeof this.adapter.readRootIgnorePolicyNoFollow === "function"
-              ? await this.adapter.readRootIgnorePolicyNoFollow(MAX_ROOT_IGNORE_BYTES)
-              : await this.adapter.readBinary(filePath);
-            if (raw === null || raw.byteLength > MAX_ROOT_IGNORE_BYTES) throw new LocalSnapshotChangedError(filePath);
-            content = Buffer.from(raw);
-            if (options.rootPolicy && (options.rootPolicy.bytes === null || !content.equals(options.rootPolicy.bytes))) {
-              throw new LocalSnapshotChangedError(filePath);
+        let afterMetadata;
+        let expected = metadata;
+        for (let reread = false; ; reread = true) {
+          try {
+            if (filePath === ".gitignore") {
+              const raw = typeof this.adapter.readRootIgnorePolicyNoFollow === "function"
+                ? await this.adapter.readRootIgnorePolicyNoFollow(MAX_ROOT_IGNORE_BYTES)
+                : await this.adapter.readBinary(filePath);
+              if (raw === null || raw.byteLength > MAX_ROOT_IGNORE_BYTES) throw new LocalSnapshotChangedError(filePath);
+              content = Buffer.from(raw);
+              if (options.rootPolicy && (options.rootPolicy.bytes === null || !content.equals(options.rootPolicy.bytes))) {
+                throw new LocalSnapshotChangedError(filePath);
+              }
+            } else {
+              content = Buffer.from(await this.adapter.readBinary(filePath));
             }
-          } else {
-            content = Buffer.from(await this.adapter.readBinary(filePath));
+          } catch (error) {
+            throw new LocalSnapshotChangedError(filePath, error);
           }
-        } catch (error) {
-          throw new LocalSnapshotChangedError(filePath, error);
-        }
-        let after;
-        try {
-          after = await this.adapter.stat(filePath);
-        } catch (error) {
-          throw new LocalSnapshotChangedError(filePath, error);
-        }
-        const afterMetadata = scanFileMetadata(after);
-        if (
-          !after || after.type !== "file" ||
-          afterMetadata.size !== content.byteLength ||
-          !sameScanFileMetadata(metadata, afterMetadata)
-        ) {
-          throw new LocalSnapshotChangedError(filePath);
+          let after;
+          try {
+            after = await this.adapter.stat(filePath);
+          } catch (error) {
+            throw new LocalSnapshotChangedError(filePath, error);
+          }
+          afterMetadata = scanFileMetadata(after);
+          if (!after || after.type !== "file" || afterMetadata.size !== content.byteLength) {
+            throw new LocalSnapshotChangedError(filePath);
+          }
+          if (sameScanFileMetadata(expected, afterMetadata)) break;
+          // Obsidian on Android reports ctime as the older of creation and last
+          // access, so the first read of a file after a write moves it by itself.
+          // Read such a file once more, against the stat that read left behind.
+          if (reread || expected.size !== afterMetadata.size || expected.mtime !== afterMetadata.mtime) {
+            throw new LocalSnapshotChangedError(filePath);
+          }
+          expected = afterMetadata;
         }
         const oid = (await git.hashBlob({ object: content })).oid;
         if (options.persistChangedBlobs && baseEntries.get(filePath)?.oid !== oid) {

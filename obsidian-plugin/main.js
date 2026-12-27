@@ -24238,7 +24238,7 @@ var {
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.16";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.17";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -33702,29 +33702,38 @@ var ObtsObsidianClient = class {
       const releaseBytes = await byteBudget.acquire(before.size || 0);
       try {
         let content;
-        try {
-          if (filePath === ".gitignore") {
-            const raw = typeof this.adapter.readRootIgnorePolicyNoFollow === "function" ? await this.adapter.readRootIgnorePolicyNoFollow(MAX_ROOT_IGNORE_BYTES) : await this.adapter.readBinary(filePath);
-            if (raw === null || raw.byteLength > MAX_ROOT_IGNORE_BYTES) throw new LocalSnapshotChangedError(filePath);
-            content = Buffer2.from(raw);
-            if (options.rootPolicy && (options.rootPolicy.bytes === null || !content.equals(options.rootPolicy.bytes))) {
-              throw new LocalSnapshotChangedError(filePath);
+        let afterMetadata;
+        let expected = metadata;
+        for (let reread = false; ; reread = true) {
+          try {
+            if (filePath === ".gitignore") {
+              const raw = typeof this.adapter.readRootIgnorePolicyNoFollow === "function" ? await this.adapter.readRootIgnorePolicyNoFollow(MAX_ROOT_IGNORE_BYTES) : await this.adapter.readBinary(filePath);
+              if (raw === null || raw.byteLength > MAX_ROOT_IGNORE_BYTES) throw new LocalSnapshotChangedError(filePath);
+              content = Buffer2.from(raw);
+              if (options.rootPolicy && (options.rootPolicy.bytes === null || !content.equals(options.rootPolicy.bytes))) {
+                throw new LocalSnapshotChangedError(filePath);
+              }
+            } else {
+              content = Buffer2.from(await this.adapter.readBinary(filePath));
             }
-          } else {
-            content = Buffer2.from(await this.adapter.readBinary(filePath));
+          } catch (error) {
+            throw new LocalSnapshotChangedError(filePath, error);
           }
-        } catch (error) {
-          throw new LocalSnapshotChangedError(filePath, error);
-        }
-        let after;
-        try {
-          after = await this.adapter.stat(filePath);
-        } catch (error) {
-          throw new LocalSnapshotChangedError(filePath, error);
-        }
-        const afterMetadata = scanFileMetadata(after);
-        if (!after || after.type !== "file" || afterMetadata.size !== content.byteLength || !sameScanFileMetadata(metadata, afterMetadata)) {
-          throw new LocalSnapshotChangedError(filePath);
+          let after;
+          try {
+            after = await this.adapter.stat(filePath);
+          } catch (error) {
+            throw new LocalSnapshotChangedError(filePath, error);
+          }
+          afterMetadata = scanFileMetadata(after);
+          if (!after || after.type !== "file" || afterMetadata.size !== content.byteLength) {
+            throw new LocalSnapshotChangedError(filePath);
+          }
+          if (sameScanFileMetadata(expected, afterMetadata)) break;
+          if (reread || expected.size !== afterMetadata.size || expected.mtime !== afterMetadata.mtime) {
+            throw new LocalSnapshotChangedError(filePath);
+          }
+          expected = afterMetadata;
         }
         const oid = (await git.hashBlob({ object: content })).oid;
         if (options.persistChangedBlobs && baseEntries.get(filePath)?.oid !== oid) {
