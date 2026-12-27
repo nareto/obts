@@ -40,6 +40,12 @@ const requiredChecks = new Map([
   ['fm001-heal-negative-copy-phase', 'negative-control'],
   ['fm001-heal-negative-retire-unproven', 'negative-control'],
   ['fm001-heal-negative-settled-carrier', 'negative-control'],
+  ['fm001-lock-safety', 'positive-safety'],
+  ['fm001-lock-liveness', 'positive-liveness'],
+  ['fm001-lock-setup-liveness', 'positive-liveness'],
+  ...['untouched-cleared', 'paired-again-cleared', 'finished-cleared', 'unfinished-blocked'].map((id) => [`fm001-lock-reach-${id}`, 'reachability']),
+  ...['live-owner', 'foreign-marker', 'bundle', 'refs', 'unchanged-target', 'setup-without-bundle', 'displaced', 'before-acknowledgement']
+    .map((id) => [`fm001-lock-negative-${id}`, 'negative-control']),
   ['fm001-stale-handover', 'positive-safety'],
   ['fm001-stale-held', 'positive-safety'],
   ['fm001-stale-held-repair', 'positive-safety'],

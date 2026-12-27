@@ -16,6 +16,7 @@
     "OBTSApplyRecovery",
     "OBTSApplyInPlace",
     "OBTSApplyJournalHeal",
+    "OBTSApplyLock",
     "OBTSDistributedSync",
     "modules/OBTSDomain",
     "modules/OBTSApplyRefinement",
@@ -3710,6 +3711,312 @@
         "minGenerated": 533,
         "minDistinct": 358,
         "minDepth": 5
+      }
+    },
+    {
+      "id": "fm001-lock-setup-liveness",
+      "model": "OBTSApplyLock",
+      "config": "configs/lock-setup-liveness.cfg",
+      "kind": "positive-liveness",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "baseline": {
+        "generated": 161346,
+        "distinct": 62021,
+        "depth": 67,
+        "minGenerated": 80673,
+        "minDistinct": 31010,
+        "minDepth": 33
+      }
+    },
+    {
+      "id": "fm001-lock-safety",
+      "model": "OBTSApplyLock",
+      "config": "configs/lock-safety.cfg",
+      "kind": "positive-safety",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "baseline": {
+        "generated": 161346,
+        "distinct": 62021,
+        "depth": 67,
+        "minGenerated": 80673,
+        "minDistinct": 31010,
+        "minDepth": 33
+      }
+    },
+    {
+      "id": "fm001-lock-liveness",
+      "model": "OBTSApplyLock",
+      "config": "configs/lock-liveness.cfg",
+      "kind": "positive-liveness",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "baseline": {
+        "generated": 46371,
+        "distinct": 17306,
+        "depth": 66,
+        "minGenerated": 23185,
+        "minDistinct": 8653,
+        "minDepth": 33
+      }
+    },
+    {
+      "id": "fm001-lock-reach-untouched-cleared",
+      "model": "OBTSApplyLock",
+      "config": "configs/lock-reach-untouched-cleared.cfg",
+      "kind": "reachability",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "NoUntouchedCleared",
+      "requiredWitness": "RemoveOrphanLock",
+      "minimumTraceDepth": 28,
+      "baseline": {
+        "generated": 25787,
+        "distinct": 9969,
+        "depth": 28,
+        "minGenerated": 12893,
+        "minDistinct": 4984,
+        "minDepth": 14
+      }
+    },
+    {
+      "id": "fm001-lock-reach-paired-again-cleared",
+      "model": "OBTSApplyLock",
+      "config": "configs/lock-reach-paired-again-cleared.cfg",
+      "kind": "reachability",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "NoPairedAgainCleared",
+      "requiredWitness": "RemoveOrphanLock",
+      "minimumTraceDepth": 30,
+      "baseline": {
+        "generated": 30439,
+        "distinct": 11628,
+        "depth": 30,
+        "minGenerated": 15219,
+        "minDistinct": 5814,
+        "minDepth": 15
+      }
+    },
+    {
+      "id": "fm001-lock-reach-finished-cleared",
+      "model": "OBTSApplyLock",
+      "config": "configs/lock-reach-finished-cleared.cfg",
+      "kind": "reachability",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "NoFinishedCleared",
+      "requiredWitness": "RemoveOrphanLock",
+      "minimumTraceDepth": 29,
+      "baseline": {
+        "generated": 27475,
+        "distinct": 10581,
+        "depth": 29,
+        "minGenerated": 13737,
+        "minDistinct": 5290,
+        "minDepth": 14
+      }
+    },
+    {
+      "id": "fm001-lock-reach-unfinished-blocked",
+      "model": "OBTSApplyLock",
+      "config": "configs/lock-reach-unfinished-blocked.cfg",
+      "kind": "reachability",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "NoUnfinishedBlocked",
+      "requiredWitness": "ReadBundles",
+      "minimumTraceDepth": 28,
+      "baseline": {
+        "generated": 43557,
+        "distinct": 17849,
+        "depth": 28,
+        "minGenerated": 21778,
+        "minDistinct": 8924,
+        "minDepth": 14
+      }
+    },
+    {
+      "id": "fm001-lock-negative-live-owner",
+      "model": "OBTSApplyLock",
+      "config": "configs/lock-negative-live-owner.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "NoLiveLockTaken",
+      "requiredWitness": "RemoveOrphanLock",
+      "minimumTraceDepth": 17,
+      "baseline": {
+        "generated": 36465,
+        "distinct": 13333,
+        "depth": 17,
+        "minGenerated": 18232,
+        "minDistinct": 6666,
+        "minDepth": 8
+      }
+    },
+    {
+      "id": "fm001-lock-negative-foreign-marker",
+      "model": "OBTSApplyLock",
+      "config": "configs/lock-negative-foreign-marker.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "NoLiveLockTaken",
+      "requiredWitness": "RemoveOrphanLock",
+      "minimumTraceDepth": 13,
+      "baseline": {
+        "generated": 4363,
+        "distinct": 1908,
+        "depth": 13,
+        "minGenerated": 2181,
+        "minDistinct": 954,
+        "minDepth": 6
+      }
+    },
+    {
+      "id": "fm001-lock-negative-bundle",
+      "model": "OBTSApplyLock",
+      "config": "configs/lock-negative-bundle.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "ClearedOnlySettled",
+      "requiredWitness": "RemoveOrphanLock",
+      "minimumTraceDepth": 21,
+      "baseline": {
+        "generated": 21908,
+        "distinct": 9160,
+        "depth": 21,
+        "minGenerated": 10954,
+        "minDistinct": 4580,
+        "minDepth": 10
+      }
+    },
+    {
+      "id": "fm001-lock-negative-refs",
+      "model": "OBTSApplyLock",
+      "config": "configs/lock-negative-refs.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "ClearedOnlySettled",
+      "requiredWitness": "RemoveOrphanLock",
+      "minimumTraceDepth": 21,
+      "baseline": {
+        "generated": 21476,
+        "distinct": 8980,
+        "depth": 21,
+        "minGenerated": 10738,
+        "minDistinct": 4490,
+        "minDepth": 10
+      }
+    },
+    {
+      "id": "fm001-lock-negative-unchanged-target",
+      "model": "OBTSApplyLock",
+      "config": "configs/lock-negative-unchanged-target.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "ClearedOnlySettled",
+      "requiredWitness": "RemoveOrphanLock",
+      "minimumTraceDepth": 21,
+      "baseline": {
+        "generated": 21908,
+        "distinct": 9160,
+        "depth": 21,
+        "minGenerated": 10954,
+        "minDistinct": 4580,
+        "minDepth": 10
+      }
+    },
+    {
+      "id": "fm001-lock-negative-setup-without-bundle",
+      "model": "OBTSApplyLock",
+      "config": "configs/lock-negative-setup-without-bundle.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "ClearedOnlySettled",
+      "requiredWitness": "RemoveOrphanLock",
+      "minimumTraceDepth": 21,
+      "baseline": {
+        "generated": 40399,
+        "distinct": 16683,
+        "depth": 21,
+        "minGenerated": 20199,
+        "minDistinct": 8341,
+        "minDepth": 10
+      }
+    },
+    {
+      "id": "fm001-lock-negative-displaced",
+      "model": "OBTSApplyLock",
+      "config": "configs/lock-negative-displaced.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "NoPreimageAbandoned",
+      "requiredWitness": "RemoveOrphanLock",
+      "minimumTraceDepth": 25,
+      "baseline": {
+        "generated": 34717,
+        "distinct": 14271,
+        "depth": 25,
+        "minGenerated": 17358,
+        "minDistinct": 7135,
+        "minDepth": 12
+      }
+    },
+    {
+      "id": "fm001-lock-negative-before-acknowledgement",
+      "model": "OBTSApplyLock",
+      "config": "configs/lock-negative-before-acknowledgement.cfg",
+      "kind": "negative-control",
+      "timeoutMs": 60000,
+      "heapMb": 1024,
+      "maximumDistinctStates": 100000,
+      "maximumDepth": 250,
+      "expectedInvariant": "NeverBlockedByAcknowledgement",
+      "requiredWitness": "ReadAcknowledgementAbsent",
+      "minimumTraceDepth": 21,
+      "baseline": {
+        "generated": 14907,
+        "distinct": 5949,
+        "depth": 21,
+        "minGenerated": 7453,
+        "minDistinct": 2974,
+        "minDepth": 10
       }
     },
     {

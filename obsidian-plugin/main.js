@@ -24238,7 +24238,7 @@ var {
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.17";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.18";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -27144,6 +27144,7 @@ var ObtsObsidianClient = class {
         return;
       }
     }
+    if (!journal) await this.retireOrphanApplyLock();
     if (!journal && !await exists(this.fsp, this.applyLockPath)) state = await this.clearApplyJournalLatch(state);
     if (journal) await this.retainApplyProvenance(journal);
     if (!journal) state = await this.repairLocalStateIfNeeded(state);
@@ -30475,7 +30476,7 @@ var ObtsObsidianClient = class {
   // horizon of a settled apply cannot claim it, and neither carrier depends on
   // local head having caught up with local main: an apply interrupted while
   // local proposals were pending keeps its evidence.
-  async discoverApplyJournalCarriers() {
+  async discoverApplyJournalCarriers({ strict = false } = {}) {
     let lockApplyId = null;
     try {
       const details = await this.fsp.lstat(this.applyLockPath);
@@ -30486,7 +30487,8 @@ var ObtsObsidianClient = class {
     } catch {
     }
     const displacedApplyIds = /* @__PURE__ */ new Set();
-    const displaced = await this.fsp.readdir(path.join(this.obtsDir, "apply-displaced"), { withFileTypes: true }).catch(() => []);
+    const displacedRoot = path.join(this.obtsDir, "apply-displaced");
+    const displaced = strict ? await this.listApplyEvidence(displacedRoot) : await this.fsp.readdir(displacedRoot, { withFileTypes: true }).catch(() => []);
     for (const entry of displaced) {
       if (entry.isDirectory() && isApplyId(entry.name)) displacedApplyIds.add(entry.name);
     }
@@ -30532,7 +30534,7 @@ var ObtsObsidianClient = class {
     const state = carriers.state;
     const recoveryRoot = path.join(this.obtsDir, "recovery");
     const entries = await this.fsp.readdir(recoveryRoot, { withFileTypes: true }).catch(() => []);
-    const bundleIds = entries.filter((entry) => entry.isDirectory() && /^rec_[A-Za-z0-9_-]+$/u.test(entry.name)).map((entry) => entry.name).sort().reverse().slice(0, APPLY_JOURNAL_HEAL_MAX_CANDIDATES);
+    const bundleIds = newestRecoveryBundleIds(entries);
     const candidates = [];
     let veto = false;
     for (const bundleId of bundleIds) {
@@ -30596,6 +30598,86 @@ var ObtsObsidianClient = class {
     if (carriers.mainRef !== state.local_main || carriers.localRef !== state.local_head) return false;
     if (!carriers.pendingAcknowledgementReadable || carriers.pendingAcknowledgementMain) return false;
     return await this.commitExists(state.local_main);
+  }
+  // OBTS-PER-LOCK-001: an app killed between the lock and the apply journal
+  // leaves a lock that names an apply and nothing else. The operation slot
+  // proves that no plugin instance of this app is applying. A second program
+  // that syncs the same folder never shows in the slot, so only a phone or
+  // tablet, whose app is the one process that owns the vault, may conclude that
+  // the apply is dead. Whatever cannot be read or proven keeps the lock.
+  async retireOrphanApplyLock() {
+    if (!isNativeMobileApp() || !this.holdsOperationSlot()) return false;
+    try {
+      if (await this.provenAbsent(this.applyLockPath)) return false;
+      if (!await this.provenAbsent(this.applyJournalPath) || !await this.provenAbsent(this.pendingAppliedAckPath)) return false;
+      const carriers = await this.discoverApplyJournalCarriers({ strict: true });
+      const { lockApplyId, state } = carriers;
+      if (!lockApplyId || !await this.applyBundlesSettled(lockApplyId, state)) return false;
+      const settled = state.local_main || state.local_head ? await this.proveApplyWindowNotMutated(carriers) : await this.proveSetupApplyNotMutated(carriers);
+      return settled && await this.dropMatchingApplyLock(lockApplyId);
+    } catch {
+      return false;
+    }
+  }
+  holdsOperationSlot() {
+    return operationLeaseOwner(operationRegistry().get(this.adapter)) === this.plugin;
+  }
+  // An apply publishes a recovery bundle that names it before it writes a file,
+  // so without one it wrote none. With one it is settled only when the state
+  // moved from another main to the bundle's target: the apply records that
+  // after it verified every write and moved both refs. An apply whose target
+  // already was the main leaves no such trace and stays unproven.
+  async applyBundlesSettled(applyId, state) {
+    const recoveryRoot = path.join(this.obtsDir, "recovery");
+    let named = false;
+    let finished = false;
+    for (const bundleId of newestRecoveryBundleIds(await this.listApplyEvidence(recoveryRoot))) {
+      const manifest = await readJson(this.fsp, path.join(recoveryRoot, bundleId, "manifest.json"), null);
+      if (!manifest || manifest.bundle_id !== bundleId) return false;
+      if (manifest.apply_id !== applyId) continue;
+      if (manifest.target_main !== state.local_main) return false;
+      named = true;
+      if (manifest.prior_local_main !== manifest.target_main) finished = true;
+    }
+    return !named || finished;
+  }
+  // The first apply of a setup that takes the server's files starts with no
+  // recorded main. A device that was paired before still has the refs of that
+  // time, and they may already name the new target, so no ref value can show
+  // whether the apply moved them. It does not have to: with every file of the
+  // target and of the vault in its footprint, this apply publishes its bundle
+  // before it moves a ref. One ref without the other is a move cut short.
+  async proveSetupApplyNotMutated(carriers) {
+    const { state } = carriers;
+    if (carriers.displacedApplyIds.size > 0 || !state.vault_id || !state.device_id) return false;
+    if (Boolean(carriers.mainRef) !== Boolean(carriers.localRef)) return false;
+    return (await this.readPendingOnboarding())?.journal.selected_mode === "use_server";
+  }
+  // The mobile adapter can report a failed read of an existing path as ENOENT,
+  // so only its stat tells "not there" from "cannot be read".
+  async provenAbsent(filePath) {
+    try {
+      await this.fsp.stat(filePath);
+      return false;
+    } catch (error) {
+      if (error?.code === "ENOENT") return true;
+      throw error;
+    }
+  }
+  async listApplyEvidence(dirPath) {
+    return await this.provenAbsent(dirPath) ? [] : await this.fsp.readdir(dirPath, { withFileTypes: true });
+  }
+  // A pull that leads to an apply looks at the lock before it downloads a target
+  // or verifies a checkpoint, so a device whose lock cannot be cleared fails at
+  // once. It must not stop what ends without the lock: an apply returns before
+  // it takes the lock when main has not moved, and a server that refuses the
+  // pull has its own answer to report.
+  async admitApplyLock(token, currentLocalMain) {
+    if (!await exists(this.fsp, this.applyLockPath) || await this.retireOrphanApplyLock()) return;
+    if (this.managedHeadlessOwner?.canReclaim(await readJson(this.fsp, this.applyLockPath, null))) return;
+    const self = await this.getDeviceSelf(token);
+    if (self.current_main === currentLocalMain || self.vault_status !== "active" || ["review_needed", "blocked_recovery"].includes(self.status)) return;
+    await this.block("apply_lock_active", "Another apply operation already holds the local vault lock.");
   }
   // Quarantine is already durable here. The lock goes first so a kill before the
   // journal removal cannot leave an unreadable journal under an unheld lock, and
@@ -31071,6 +31153,7 @@ var ObtsObsidianClient = class {
       return false;
     }
     const applyId = `apply_${Date.now()}_${randomHex(8)}`;
+    await this.retireOrphanApplyLock();
     await this.acquireApplyLock(applyId);
     this.plugin.isApplying = true;
     try {
@@ -34731,11 +34814,13 @@ var ObtsObsidianClient = class {
       }
     }
   }
-  async pull(vaultId, deviceId, token, currentLocalMain, requestedTarget = "latest", currentEventSeq = void 0) {
+  // `objectsOnly` marks a caller that imports the objects and applies nothing.
+  async pull(vaultId, deviceId, token, currentLocalMain, requestedTarget = "latest", currentEventSeq = void 0, { objectsOnly = false } = {}) {
     this.reportOperationProgress("Checking (requesting changes)", "sync_request");
     await this.admitApplyRecovery();
     await this.retryPendingAppliedAcknowledgement();
     if (await this.readPendingAppliedAcknowledgement()) throw new ObtsBlockedError("applied_main_acknowledgement_failed", "Settle the previous applied snapshot before pulling another.");
+    if (!objectsOnly && requestedTarget !== currentLocalMain) await this.admitApplyLock(token, currentLocalMain);
     const capabilities = await this.syncCapabilities();
     if (capabilities) {
       const checkpoint = await readRecoveryJsonStrict(this.fsp, this.pullTransferPath, "invalid_transfer_checkpoint", "The saved pull checkpoint is unreadable. Preserve it for recovery.");
@@ -35082,6 +35167,7 @@ var ObtsObsidianClient = class {
       }));
     }
     await this.completePendingAppliedAcknowledgement(pending, await this.readState());
+    await this.retireOrphanApplyLock();
     return true;
   }
   async completePendingAppliedAcknowledgement(pending, state = void 0) {
@@ -35950,7 +36036,7 @@ var ObtsObsidianClient = class {
   }
   async importCurrentServerMain(vaultId, deviceId, token, localMain) {
     try {
-      const pulled = await this.pull(vaultId, deviceId, token, localMain, "latest", 0);
+      const pulled = await this.pull(vaultId, deviceId, token, localMain, "latest", 0, { objectsOnly: true });
       await this.importPack(pulled.packfile);
     } catch {
     }
@@ -39244,6 +39330,9 @@ function isTerminalSyncError(code) {
 function isMobilePlatform() {
   return Boolean(Platform && Platform.isMobile);
 }
+function isNativeMobileApp() {
+  return Boolean(Platform && (Platform.isAndroidApp || Platform.isIosApp));
+}
 function backgroundSyncSuppressedByVisibility() {
   return isMobilePlatform() && typeof document !== "undefined" && document.hidden === true;
 }
@@ -39415,7 +39504,7 @@ function localSyncFailureExplanation(code, details) {
   }
   if (safeCode === "apply_journal_recovery_required" || safeCode === "apply_recovery_required") return `Local apply recovery needs review (${safeCode}). Reload or restart the app once so an interrupted apply can finish; if sync still cannot continue, run Rebuild from server main from the command palette. The unreadable journal is preserved under .obts/recovery-corrupt for diagnostics.`;
   if (safeCode === "directory_recovery_journal_invalid") return "The local directory recovery journal is invalid. Preserve .obts/directory-recovery.json and the vault; send sanitized diagnostics before assisted recovery.";
-  if (safeCode === "apply_lock_active") return "A local apply lock is active. Another operation may still own it; do not remove the lock. If it persists after restarting Obsidian, preserve the vault and .obts state for recovery support.";
+  if (safeCode === "apply_lock_active") return "Another apply holds the local vault lock, or an interrupted one left it behind. Restart Obsidian once. On a phone or tablet the restart clears the lock of an interrupted apply, unless that apply may have changed files. On a desktop the lock stays, because another program may be syncing this folder. If this message stays, do not delete the lock; keep the vault and its .obts folder as they are and ask for recovery support.";
   if (safeCode === "recovery_bundle_failed") return "Recovery evidence could not be completed, so destructive apply stopped. Check local storage and permissions; preserve the vault and .obts state before retrying.";
   if (safeCode === "recovery_bundle_verification_failed" || safeCode === "recovery_bundle_durability_unavailable") return `Recovery evidence is not verified or durable (${safeCode}), so destructive apply stopped. Preserve the vault and .obts state; check storage and permissions, then seek assisted recovery if it persists.`;
   if (safeCode === "local_ref_changed") return "Sync stopped because this device's local sync history moved while it was being updated. Your notes were not changed. Run Sync now once more; if this keeps happening, keep the vault and its .obts folder as they are and run Send troubleshooting snapshot now from the command palette.";
@@ -39490,6 +39579,9 @@ function selectApplyRecoveryBundle(candidates, carriers) {
   if (carriers.lockApplyId) return candidates.find((candidate) => candidate.applyId === carriers.lockApplyId) || null;
   if (new Set(candidates.map((candidate) => candidate.applyId)).size !== 1) return null;
   return candidates[0] || null;
+}
+function newestRecoveryBundleIds(entries) {
+  return entries.filter((entry) => entry.isDirectory() && /^rec_[A-Za-z0-9_-]+$/u.test(entry.name)).map((entry) => entry.name).sort().reverse().slice(0, APPLY_JOURNAL_HEAL_MAX_CANDIDATES);
 }
 function applyWindowCarrierHolds(carriers, candidate) {
   if (carriers.lockApplyId === candidate.applyId) return true;

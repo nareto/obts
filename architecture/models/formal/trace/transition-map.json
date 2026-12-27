@@ -3853,6 +3853,433 @@
         }
       }
     },
+    "OBTSApplyLock": {
+      "rootModule": "OBTSApplyLock.tla",
+      "architectureRevision": 112,
+      "implementationStatus": "The mobile clear of an apply lock without a journal under the operation slot, and the lock admission before any transfer, are implemented in the Obsidian client; the bounded model is design evidence, not runtime replay",
+      "actions": {
+        "StartOperation": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:2755-2798",
+            "obsidian-plugin/src/main.cjs:1278-1315"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "ReloadPlugin": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:1232-1242",
+            "obsidian-plugin/src/main.cjs:2694-2746"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "SettleAcknowledgement": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:12258-12277"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "TakeLock": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:12658-12700"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "FailPreparation": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:8216-8218"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "PublishJournal": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:8006-8013"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "PublishBundle": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:11214-11254"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "WriteFirstFile": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:10070-10188"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "FinishWrites": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:8124-8136"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "MoveMainRef": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:8186-8187"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "MoveLocalRef": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:8187-8188"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "RecordState": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:8188-8204"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "WriteAcknowledgement": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:8234-8359"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "ArchivePreimages": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:12736-12775",
+            "obsidian-plugin/src/main.cjs:7262-7277"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "RemoveJournal": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:12736-12775"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "ReleaseLock": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:12736-12775",
+            "obsidian-plugin/src/main.cjs:12702-12734"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "FinishSetup": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:3859-3895"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "KillApp": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:3271-3424"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "LoseJournal": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:7091-7106"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "InstallForeignMarker": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:7206-7230"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "ResumeJournal": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:8480-8496",
+            "obsidian-plugin/src/main.cjs:8575-8729"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "StartWithoutJournal": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:3271-3424",
+            "obsidian-plugin/src/main.cjs:7091-7106",
+            "obsidian-plugin/src/main.cjs:7108-7110"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "CheckLockTooEarly": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:11883-12015"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "EndOperation": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:2808-2823"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "BlockOnLock": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:7166-7174",
+            "obsidian-plugin/src/main.cjs:12658-12700"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "ReadJournalAbsent": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:7091-7106",
+            "obsidian-plugin/src/main.cjs:7147-7155"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "ReadAcknowledgementAbsent": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:7091-7106",
+            "obsidian-plugin/src/main.cjs:7147-7155"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "ReadMarker": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:6949-6999"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "ReadDisplacedAbsent": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:6949-6999",
+            "obsidian-plugin/src/main.cjs:7157-7159"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "ReadState": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:6949-6999"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "ReadRefs": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:7074-7083",
+            "obsidian-plugin/src/main.cjs:7138-7143"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "ReadBundles": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:7117-7130"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "RereadMarker": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:7206-7230"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        },
+        "RemoveOrphanLock": {
+          "contracts": [
+            "OBTS-PER-LOCK-001",
+            "OBTS-SAF-005"
+          ],
+          "code": [
+            "obsidian-plugin/src/main.cjs:7206-7230"
+          ],
+          "tests": [
+            "tests/plugin-apply-journal-heal.test.ts"
+          ]
+        }
+      }
+    },
     "OBTSFolderApply": {
       "rootModule": "OBTSFolderApply.tla",
       "architectureRevision": 103,

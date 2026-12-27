@@ -95,7 +95,7 @@ The recommended installation path is [BRAT](https://github.com/TfTHacker/obsidia
 1. Install BRAT from Obsidian's community plugin browser.
 2. Run **BRAT: Add a beta plugin for testing** and enter `nareto/obts`.
 3. Track the latest release, then enable **Obsidian True Sync**.
-4. Enter the server URL and device name. Optionally enable **Share error diagnostics with this obts server**, then run **Set up sync**.
+4. Enter the server URL and device name. The vault folder must not also be synced by another tool, such as iCloud Drive, Syncthing, or Dropbox. Optionally enable **Share error diagnostics with this obts server**, then run **Set up sync**.
 5. Authenticate in the browser, approve a new or existing vault, and return to Obsidian.
 6. If local and server content differ, explicitly choose **Use the server vault** or **Merge local content** after reviewing the recovery/conflict warning.
 7. If merge submission creates a conflict, open the dashboard from the plugin, resolve the conflict, return to the same plugin screen, and choose **Check resolution**. Do not submit the merge again.

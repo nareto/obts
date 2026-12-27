@@ -7,7 +7,10 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ObtsPluginClient } from '../src/client/core.js';
+import { createObtsServer, type ObtsServer } from '../src/server/app.js';
 import { MemoryDataAdapter } from './helpers/memoryDataAdapter.js';
+import { whenSyncLeaseFree } from './helpers/mobileOnboardingHarness.js';
+import { createObsidianVaultHarness, type VaultHarness } from './helpers/obsidianVaultHarness.js';
 
 const require = createRequire(import.meta.url);
 const { ObtsClientCore, installPathMutationGate } = require('../obsidian-plugin/src/main.cjs') as {
@@ -20,9 +23,13 @@ const { createDataAdapterFs } = require('../obsidian-plugin/src/data-adapter-fs.
 
 const settings = { serverUrl: 'http://127.0.0.1:1', deviceName: 'heal-fixture' };
 const roots: string[] = [];
+const servers: ObtsServer[] = [];
+const devices: VaultHarness[] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  await Promise.all(devices.splice(0).map((device) => device.dispose()));
+  await Promise.all(servers.splice(0).map((server) => server.app.close()));
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })));
 });
 
@@ -1747,4 +1754,661 @@ describe('unreadable apply journal heal over the mobile adapter shape', () => {
       .toHaveLength(0);
     expect(await mobile.read('note-a.md')).toBe(NOTE_A);
   });
+});
+
+type Platform = 'desktop' | 'desktop-mobile-ui' | 'mobile';
+
+type PairedVault = {
+  server: ObtsServer;
+  baseUrl: string;
+  writer: any;
+  writerDir: string;
+  root: string;
+  lockPath: string;
+  journalPath: string;
+  approve: (connectionId: string) => Promise<any>;
+};
+
+/** One server, a writer device, and a second device paired and synced on `a.md`, `b.md` and `notes/c.md`. */
+async function pairedVault(): Promise<PairedVault> {
+  const base = await mkdtemp(join(tmpdir(), 'obts-orphan-lock-'));
+  roots.push(base);
+  const server = await createObtsServer({ dataDir: join(base, 'data'), sessionSecret: 'orphan-lock-secret-with-entropy' }, { readiness: { autoStart: false } });
+  servers.push(server);
+  const baseUrl = await server.app.listen({ port: 0, host: '127.0.0.1' });
+  let cookie = '';
+  let csrf = '';
+  const post = async (path: string, body: unknown): Promise<any> => {
+    const response = await fetch(`${baseUrl}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}), ...(csrf ? { 'x-obts-csrf': csrf } : {}) },
+      body: JSON.stringify(body)
+    });
+    const cookies = response.headers.getSetCookie().map((entry) => entry.split(';')[0]);
+    if (cookies.length > 0) cookie = cookies.join('; ');
+    const parsed: any = await response.json();
+    if (typeof parsed.csrf_token === 'string') csrf = parsed.csrf_token;
+    return parsed;
+  };
+  await post('/api/v1/setup', { username: 'admin', password: 'admin-password-1234' });
+  const vaultId = (await post('/api/v1/vaults', { display_name: 'Orphan lock' })).vault_id;
+  const approve = async (connectionId: string) =>
+    await post(`/api/v1/connections/${connectionId}/approve`, { selection: 'existing_vault', vault_id: vaultId });
+  const pair = async (vaultDir: string, deviceName: string) => {
+    const client = new ObtsPluginClient(vaultDir, { serverUrl: baseUrl, deviceName });
+    const connection = await client.startOnboarding('Orphan lock');
+    await approve(connection.connection_id);
+    const analysis = await client.analyzeOnboarding(connection.connection_id, connection.connection_secret);
+    await client.finishOnboarding({ connectionId: connection.connection_id, secret: connection.connection_secret, analysis, mode: 'use_server' });
+    return client;
+  };
+  const writerDir = join(base, 'writer');
+  const root = join(base, 'device');
+  const writer = await pair(writerDir, 'orphan-writer');
+  await mkdir(join(writerDir, 'notes'), { recursive: true });
+  await writeFile(join(writerDir, 'a.md'), 'a0\n');
+  await writeFile(join(writerDir, 'b.md'), 'b0\n');
+  await writeFile(join(writerDir, 'notes', 'c.md'), 'c0\n');
+  await writer.syncOnce({ confirmInitialImport: true });
+  await syncUntilSynced(() => writer.syncOnce());
+  const device = await pair(root, 'orphan-device');
+  await syncUntilSynced(() => device.syncOnce());
+  return {
+    server, baseUrl, writer, writerDir, root, approve,
+    lockPath: join(root, '.obts', 'apply.lock'),
+    journalPath: join(root, '.obts', 'apply-journal.json')
+  };
+}
+
+/** Syncs until the device reports that nothing is left to do. */
+async function syncUntilSynced(sync: () => Promise<any>): Promise<void> {
+  while ((await sync()).status !== 'Synced') await new Promise((resolve) => setTimeout(resolve, 50));
+}
+
+/** A new app process over the device's vault: every call evaluates the plugin in its own realm. */
+async function launchApp(value: PairedVault, platform: Platform, patch?: (core: any) => void): Promise<VaultHarness> {
+  const app = await createObsidianVaultHarness({ root: value.root, serverUrl: value.baseUrl, vaultName: 'Orphan lock', platform });
+  devices.push(app);
+  if (patch) patch(app.plugin.client);
+  await app.layoutReady();
+  await whenSyncLeaseFree(app.plugin);
+  return app;
+}
+
+/** The "Sync once" command, through the operation slot, with the failure surfaced instead of shown. */
+async function syncApp(app: VaultHarness): Promise<any> {
+  await whenSyncLeaseFree(app.plugin);
+  // This is the attempt the plugin had queued; its own dispatcher clears the mark in the same way.
+  app.plugin.syncQueued = false;
+  return await app.plugin.runExclusiveAction(() => app.plugin.syncOnceOrPollResolvedConflict({ confirmInitialImport: false }));
+}
+
+type KillPoint = 'before_journal' | 'during_footprint';
+
+/**
+ * Runs one operation and stops the app for good inside its apply, before the apply journal exists. The
+ * process is frozen on a promise that never settles, so nothing it owns is released: no `finally`, no lock
+ * removal, no operation slot.
+ */
+async function killBeforeJournal(
+  app: VaultHarness, at: KillPoint, beforeKill: () => Promise<void> = async () => {}, run: () => Promise<any> = () => syncApp(app)
+): Promise<void> {
+  const core = app.plugin.client;
+  await freezeAfter(app, core, at === 'before_journal' ? 'acquireApplyLock' : 'preApplyAuthoringBase',
+    () => Boolean(core.applyLockOwner), beforeKill, run);
+}
+
+/** Freezes the app for good after the first call of `target[name]` for which `reached` holds. */
+async function freezeAfter(
+  app: VaultHarness, target: any, name: string, reached: (...args: any[]) => boolean,
+  beforeKill: () => Promise<void> = async () => {}, run: () => Promise<any> = () => syncApp(app)
+): Promise<void> {
+  const original = target[name].bind(target);
+  await whenSyncLeaseFree(app.plugin);
+  await new Promise<void>((resolve, reject) => {
+    target[name] = async (...args: any[]) => {
+      const result = await original(...args);
+      if (!reached(...args)) return result;
+      await beforeKill();
+      resolve();
+      return await new Promise(() => {});
+    };
+    void run().then(() => reject(new Error('The operation finished without reaching the kill point.')), reject);
+  });
+}
+
+async function writeOnServer(value: PairedVault, filePath: string, bytes: string): Promise<void> {
+  await writeFile(join(value.writerDir, filePath), bytes);
+  await syncUntilSynced(() => value.writer.syncOnce());
+}
+
+async function serverText(value: PairedVault, filePath: string): Promise<string | null> {
+  await syncUntilSynced(() => value.writer.syncOnce());
+  return await fileBytes(join(value.writerDir, filePath));
+}
+
+async function conflictCount(value: PairedVault): Promise<number> {
+  return ((await value.server.store.snapshot()) as any).conflicts.length;
+}
+
+/** Connects the app's vault to the server and returns the step that takes the server's files. */
+async function beginSetup(app: VaultHarness, value: PairedVault): Promise<(plugin: any) => Promise<any>> {
+  const { plugin } = app;
+  const connection = await plugin.runExclusiveAction(() => plugin.client.startOnboarding('Orphan lock'));
+  await value.approve(connection.connection_id);
+  const analysis = await plugin.runExclusiveAction(() =>
+    plugin.client.analyzeOnboarding(connection.connection_id, connection.connection_secret));
+  return async (target) => {
+    await whenSyncLeaseFree(target);
+    return await target.runOnboardingAction(() => target.client.finishOnboarding(
+      connection.connection_id, connection.connection_secret, analysis, 'use_server'));
+  };
+}
+
+const orphanMarker = (applyId = 'apply_dead_fixture') =>
+  JSON.stringify({ apply_id: applyId, created_at: '2026-01-01T00:00:00.000Z' }, null, 2);
+
+async function publishManifest(root: string, bundleId: string, manifest: Record<string, unknown>): Promise<void> {
+  const dir = join(root, '.obts', 'recovery', bundleId);
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, 'manifest.json'), JSON.stringify({ bundle_id: bundleId, ...manifest }));
+}
+
+describe('apply lock without a journal (OBTS-PER-LOCK-001)', () => {
+  for (const at of ['before_journal', 'during_footprint'] as KillPoint[]) {
+    it(`case 51 applies the target after one restart of a phone and keeps the edits from both sides of the kill (${at})`, async () => {
+      const value = await pairedVault();
+      const app = await launchApp(value, 'mobile');
+      await writeOnServer(value, 'a.md', 'a1 from the other device\n');
+
+      await killBeforeJournal(app, at, async () => {
+        await writeFile(join(value.root, 'notes', 'c.md'), 'c1 edited before the kill\n');
+      });
+      expect(await fileBytes(value.lockPath)).not.toBeNull();
+      expect(await fileBytes(value.journalPath)).toBeNull();
+      expect(await fileBytes(join(value.root, 'a.md'))).toBe('a0\n');
+      await writeFile(join(value.root, 'b.md'), 'b1 edited after the kill\n');
+
+      const restarted = await launchApp(value, 'mobile');
+      const lockAfterStartup = await fileBytes(value.lockPath);
+      await syncApp(restarted);
+
+      // Startup alone clears the lock, before any transfer is verified again.
+      expect(lockAfterStartup).toBeNull();
+      expect(await fileBytes(join(value.root, 'a.md'))).toBe('a1 from the other device\n');
+      expect((await restarted.plugin.client.readState()).last_error_code).toBeNull();
+      await syncUntilSynced(() => syncApp(restarted));
+      expect(await serverText(value, 'a.md')).toBe('a1 from the other device\n');
+      expect(await serverText(value, 'b.md')).toBe('b1 edited after the kill\n');
+      expect(await serverText(value, 'notes/c.md')).toBe('c1 edited before the kill\n');
+      expect(await fileBytes(join(value.root, 'b.md'))).toBe('b1 edited after the kill\n');
+      expect(await fileBytes(join(value.root, 'notes', 'c.md'))).toBe('c1 edited before the kill\n');
+      expect(await conflictCount(value)).toBe(0);
+    });
+  }
+
+  it('case 52 recovers a phone that kept failing on the lock with a complete checkpoint', async () => {
+    const value = await pairedVault();
+    const app = await launchApp(value, 'mobile');
+    await writeOnServer(value, 'a.md', 'a1 from the other device\n');
+    await killBeforeJournal(app, 'during_footprint');
+    expect(await readJson(join(value.root, '.obts', 'pull-transfer.json'))).toMatchObject({ complete: true });
+
+    // A client that may not clear the lock records the failure, as every attempt before the fix
+    // did, but does not verify the saved checkpoint again first.
+    const verified: string[] = [];
+    const failing = await launchApp(value, 'desktop');
+    const validate = failing.plugin.client.validateCompleteTransferCheckpoint.bind(failing.plugin.client);
+    failing.plugin.client.validateCompleteTransferCheckpoint = async (...args: any[]) => {
+      verified.push('checkpoint');
+      return await validate(...args);
+    };
+    await expect(syncApp(failing)).rejects.toMatchObject({ code: 'apply_lock_active' });
+    expect(verified).toEqual([]);
+    expect(await failing.plugin.client.readState()).toMatchObject({ last_error_code: 'apply_lock_active', status_label: 'Out of sync' });
+
+    const recovered = await launchApp(value, 'mobile');
+    await syncApp(recovered);
+    expect(await fileBytes(join(value.root, 'a.md'))).toBe('a1 from the other device\n');
+    expect(await fileBytes(value.lockPath)).toBeNull();
+    await syncUntilSynced(() => syncApp(recovered));
+    expect((await recovered.plugin.client.readState()).last_error_code).toBeNull();
+    expect(await conflictCount(value)).toBe(0);
+  });
+
+  // Each of these leaves a device that has a server change to apply, a lock and no journal.
+  const blocked: [string, Platform, (value: PairedVault) => Promise<string>][] = [
+    ['a desktop client', 'desktop', async () => orphanMarker()],
+    ['a desktop client that emulates the mobile interface', 'desktop-mobile-ui', async () => orphanMarker()],
+    ['a managed headless marker', 'mobile', async () => JSON.stringify({
+      version: 2, domain: 'obts-managed-linux-headless', generation: '11111111-1111-4111-8111-111111111111', apply_id: 'apply_managed'
+    })],
+    ['a marker without its creation time', 'mobile', async () => '{"apply_id":"apply_existing"}\n'],
+    ['a marker with a foreign field', 'mobile', async () => JSON.stringify({ ...JSON.parse(orphanMarker()), owner: 'someone else' })],
+    ['a marker that is not JSON', 'mobile', async () => '{"apply_id": "apply_torn'],
+    ['a displaced pre-image', 'mobile', async (value) => {
+      const dir = join(value.root, '.obts', 'apply-displaced', 'apply_dead_fixture');
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, `${encodeURIComponent('a.md')}.entry`), 'a0\n');
+      return orphanMarker();
+    }],
+    ['a recovery bundle whose target the state does not record', 'mobile', async (value) => {
+      await publishManifest(value.root, 'rec_dead_fixture', { apply_id: 'apply_dead_fixture', target_main: 'f'.repeat(40), prior_local_main: null });
+      return orphanMarker();
+    }],
+    ['a recovery bundle that cannot be read', 'mobile', async (value) => {
+      await publishManifest(value.root, 'rec_dead_fixture', { bundle_id: 'rec_other' });
+      return orphanMarker();
+    }],
+    ['a recovery bundle whose target was the main before', 'mobile', async (value) => {
+      // A rebuild of an unchanged main: the state cannot show whether it finished.
+      const { local_main: main } = JSON.parse(await readFile(join(value.root, '.obts', 'state.json'), 'utf8'));
+      await publishManifest(value.root, 'rec_dead_fixture', { apply_id: 'apply_dead_fixture', target_main: main, prior_local_main: main });
+      return orphanMarker();
+    }],
+    ['a main ref the state does not record', 'mobile', async (value) => {
+      const core = (new ObtsPluginClient(value.root, { ...settings, serverUrl: value.baseUrl }) as any).client;
+      const moved = await core.createMetadataCommit('a main the state never recorded');
+      await core.updateRef('refs/heads/local', (await core.readState()).local_head, null, true);
+      await core.updateRef('refs/heads/main', moved, null, true);
+      return orphanMarker();
+    }]
+  ];
+  for (const [label, platform, prepare] of blocked) {
+    it(`case 53 keeps the lock and fails before any transfer for ${label}`, async () => {
+      const value = await pairedVault();
+      await writeOnServer(value, 'a.md', 'a1 from the other device\n');
+      const marker = await prepare(value);
+      await writeFile(value.lockPath, marker);
+
+      const app = await launchApp(value, platform);
+      const core = app.plugin.client;
+      expect(await fileBytes(value.lockPath)).toBe(marker);
+      const transfers: string[] = [];
+      for (const name of ['syncCapabilities', 'validateCompleteTransferCheckpoint', 'pullChunk']) {
+        core[name] = async () => { transfers.push(name); throw new Error(`unexpected ${name}`); };
+      }
+      await expect(syncApp(app)).rejects.toMatchObject({ code: 'apply_lock_active' });
+
+      expect(transfers).toEqual([]);
+      expect(await fileBytes(value.lockPath)).toBe(marker);
+      expect(await fileBytes(value.journalPath)).toBeNull();
+      expect(await fileBytes(join(value.root, 'a.md'))).toBe('a0\n');
+    });
+  }
+
+  // The mobile adapter reports such a failure without a code, and for a path that exists.
+  const unreadable: [string, 'list' | 'stat'][] = [
+    ['.obts/apply-displaced', 'list'],
+    ['.obts/recovery', 'list'],
+    ['.obts/apply-journal.json', 'stat'],
+    ['.obts/pending-applied-ack.json', 'stat']
+  ];
+  for (const [evidence, method] of unreadable) {
+    it(`case 54 keeps the lock while ${evidence} cannot be read`, async () => {
+      const value = await pairedVault();
+      const app = await launchApp(value, 'mobile');
+      const core = app.plugin.client;
+      await mkdir(join(value.root, '.obts', 'apply-displaced'), { recursive: true });
+      await mkdir(join(value.root, '.obts', 'recovery'), { recursive: true });
+      await writeOnServer(value, 'a.md', 'a1 from the other device\n');
+      await writeFile(value.lockPath, orphanMarker());
+      const adapter = app.adapter as any;
+      const original = adapter[method].bind(adapter);
+      let failing = true;
+      adapter[method] = async (path: string) => {
+        if (failing && path === evidence) throw new Error('The file system is not available.');
+        return await original(path);
+      };
+      const apply = () => app.plugin.runExclusiveAction(() => core.pullAndApply(true));
+
+      await expect(apply()).rejects.toMatchObject({ code: 'apply_lock_active' });
+      expect(await fileBytes(value.lockPath)).toBe(orphanMarker());
+
+      failing = false;
+      await apply();
+      expect(await fileBytes(value.lockPath)).toBeNull();
+      expect(await fileBytes(join(value.root, 'a.md'))).toBe('a1 from the other device\n');
+    });
+  }
+
+  it('case 55 clears an orphan lock only once a pending acknowledgement is settled', async () => {
+    const value = await pairedVault();
+    const state = JSON.parse(await readFile(join(value.root, '.obts', 'state.json'), 'utf8'));
+    await writeFile(join(value.root, '.obts', 'pending-applied-ack.json'), JSON.stringify({
+      target_main: state.local_main, event_seq: state.last_applied_event_seq, created_at: new Date().toISOString()
+    }));
+    await writeOnServer(value, 'a.md', 'a1 from the other device\n');
+    await writeFile(value.lockPath, orphanMarker());
+
+    const app = await launchApp(value, 'mobile');
+    expect(await fileBytes(value.lockPath)).toBe(orphanMarker());
+    await syncUntilSynced(() => syncApp(app));
+
+    expect(await fileBytes(value.lockPath)).toBeNull();
+    expect(await fileBytes(join(value.root, 'a.md'))).toBe('a1 from the other device\n');
+  });
+
+  for (const at of ['before_journal', 'during_footprint'] as KillPoint[]) {
+    it(`case 56 never takes the lock of a live apply from a reloaded plugin (${at})`, async () => {
+      const value = await pairedVault();
+      const app = await launchApp(value, 'mobile');
+      await writeOnServer(value, 'a.md', 'a1 from the other device\n');
+
+      // The old instance is parked inside its apply, alive: it continues below.
+      const live = app.plugin;
+      const core = live.client;
+      const name = at === 'before_journal' ? 'acquireApplyLock' : 'preApplyAuthoringBase';
+      const original = core[name].bind(core);
+      let release!: () => void;
+      const parked = new Promise<void>((resolve) => { release = resolve; });
+      let running!: Promise<any>;
+      await new Promise<void>((resolve, reject) => {
+        core[name] = async (...args: any[]) => {
+          const result = await original(...args);
+          if (!core.applyLockOwner) return result;
+          resolve();
+          await parked;
+          return result;
+        };
+        running = syncApp(app);
+        running.catch(reject);
+      });
+      const lock = await fileBytes(value.lockPath);
+      expect(lock).not.toBeNull();
+      expect(await fileBytes(value.journalPath)).toBeNull();
+
+      // The update evaluates a new plugin over the same adapter in the same process.
+      const { exports } = (app.context as any).module;
+      const replacement = new exports();
+      replacement.app = app.app;
+      live.onunload();
+      await replacement.onload();
+      expect(replacement.operationAvailability()).toBe('restart_required');
+      await expect(replacement.initializeClient()).rejects.toMatchObject({ code: 'sync_lease_blocked' });
+      expect(await replacement.client.retireOrphanApplyLock()).toBe(false);
+      await expect(replacement.client.pullAndApply(true)).rejects.toMatchObject({ code: 'apply_lock_active' });
+      expect(await fileBytes(value.lockPath)).toBe(lock);
+
+      release();
+      await running;
+      expect(await fileBytes(value.lockPath)).toBeNull();
+      expect(await fileBytes(join(value.root, 'a.md'))).toBe('a1 from the other device\n');
+      await replacement.ensureClientReady();
+      expect(replacement.operationAvailability()).not.toBe('restart_required');
+      replacement.onunload();
+    });
+  }
+
+  // The last two steps of an apply remove the journal and then release the lock. The acknowledgement is
+  // written before both, so a restart finds it pending together with the lock of the finished apply.
+  const syncNow = (app: VaultHarness) => syncApp(app);
+  const rebuild = async (app: VaultHarness) => {
+    await whenSyncLeaseFree(app.plugin);
+    return await app.plugin.runExclusiveAction(() => app.plugin.client.rebuildFromServerMain());
+  };
+  const killAtJournalRemoval = async (app: VaultHarness, run: () => Promise<any>) =>
+    await freezeAfter(app, app.plugin.client.fsp, 'rm', (filePath: string) => filePath.endsWith('/apply-journal.json'), async () => {}, run);
+
+  for (const [killed, killedName, resumed, resumedName] of [
+    [syncNow, 'Sync now', syncNow, 'Sync now'],
+    [syncNow, 'Sync now', rebuild, 'Rebuild from server main'],
+    [rebuild, 'Rebuild from server main', rebuild, 'Rebuild from server main']
+  ] as const) {
+    it(`case 57 clears the lock of a finished apply: ${killedName} killed at the journal removal, then ${resumedName}`, async () => {
+      const value = await pairedVault();
+      const app = await launchApp(value, 'mobile');
+      await writeOnServer(value, 'a.md', 'a1 from the other device\n');
+      await killAtJournalRemoval(app, () => killed(app));
+      const { apply_id: applyId } = JSON.parse(await readFile(value.lockPath, 'utf8'));
+      const manifests = await Promise.all((await bundleIds(value.root)).map((id) => readJson(join(value.root, '.obts', 'recovery', id, 'manifest.json'))));
+      expect(manifests.some((manifest) => manifest.apply_id === applyId)).toBe(true);
+      expect(await fileBytes(join(value.root, '.obts', 'pending-applied-ack.json'))).not.toBeNull();
+      await writeOnServer(value, 'b.md', 'b1 from the other device\n');
+
+      const restarted = await launchApp(value, 'mobile');
+      await resumed(restarted);
+
+      expect(await fileBytes(value.lockPath)).toBeNull();
+      // A rebuild keeps the visible files as local work, which the next sync settles.
+      await syncUntilSynced(() => syncApp(restarted));
+      expect(await fileBytes(join(value.root, 'a.md'))).toBe('a1 from the other device\n');
+      expect(await fileBytes(join(value.root, 'b.md'))).toBe('b1 from the other device\n');
+      expect(await conflictCount(value)).toBe(0);
+    });
+  }
+
+  for (const platform of ['mobile', 'desktop'] as const) {
+    it(`case 62 finishes a setup killed at the journal removal of its first apply (${platform})`, async () => {
+      const value = await pairedVault();
+      const root = join(value.root, '..', 'new-device');
+      await mkdir(root);
+      const device = { ...value, root };
+      const app = await launchApp(device, platform);
+      const setup = await beginSetup(app, value);
+      await killAtJournalRemoval(app, () => setup(app.plugin));
+      const lock = await fileBytes(join(root, '.obts', 'apply.lock'));
+      expect(lock).not.toBeNull();
+      expect(await fileBytes(join(root, '.obts', 'pending-applied-ack.json'))).not.toBeNull();
+
+      const restarted = await launchApp(device, platform);
+      expect((await setup(restarted.plugin)).status).toBe('Synced');
+
+      // A desktop may not clear the lock. It finishes the setup because nothing is left to apply.
+      expect(await fileBytes(join(root, '.obts', 'apply.lock'))).toBe(platform === 'mobile' ? null : lock);
+      expect(await restarted.plugin.client.readPendingOnboarding()).toBeNull();
+      expect(await fileBytes(join(root, '.obts', 'pending-applied-ack.json'))).toBeNull();
+      expect(await fileBytes(join(root, 'a.md'))).toBe('a0\n');
+      await syncUntilSynced(() => syncApp(restarted));
+      expect(await conflictCount(value)).toBe(0);
+    });
+  }
+
+  // A desktop keeps the lock, and these end without taking it: nothing is applied, or main did not move.
+  const withoutLock: [string, (value: PairedVault, app: VaultHarness) => Promise<void>][] = [
+    ['a catch-up that already applied the main', async (value, app) => {
+      await writeOnServer(value, 'a.md', 'a1 from the other device\n');
+      await freezeAfter(app, app.plugin.client, 'ensureNoQueuedLocalChangesBeforeApply', () => true);
+      const second = await launchApp(value, 'desktop');
+      await killAtJournalRemoval(second, () => syncApp(second));
+      expect(await fileBytes(join(value.root, '.obts', 'catchup.json'))).not.toBeNull();
+      const lock = await fileBytes(value.lockPath);
+      const restarted = await launchApp(value, 'desktop');
+      await syncUntilSynced(() => syncApp(restarted));
+      expect(await fileBytes(join(value.root, '.obts', 'catchup.json'))).toBeNull();
+      expect(await fileBytes(value.lockPath)).toBe(lock);
+    }],
+    ['an expired event cursor', async (value, app) => {
+      await writeFile(value.lockPath, orphanMarker());
+      const { client } = app.plugin;
+      const pollEvents = client.pollEvents.bind(client);
+      const { TransportError } = (app.context as any).module.exports;
+      let expired = true;
+      client.pollEvents = async (...args: any[]) => {
+        if (!expired) return await pollEvents(...args);
+        expired = false;
+        throw new TransportError(410, 'event_cursor_expired', 'expired', { current_event_seq: (await client.readState()).last_event_seq });
+      };
+      await syncApp(app);
+      expect(expired).toBe(false);
+      expect((await client.readState()).last_error_code).toBeNull();
+    }],
+    ['a device block that the server no longer reports', async (value, app) => {
+      await writeFile(value.lockPath, orphanMarker());
+      await app.plugin.client.markBlocked('device_blocked');
+      await syncApp(app);
+      expect((await app.plugin.client.readState()).last_error_code).toBeNull();
+    }],
+    ['an acknowledgement that never reached the server', async (value, app) => {
+      await writeOnServer(value, 'a.md', 'a1 from the other device\n');
+      await killAtJournalRemoval(app, () => syncApp(app));
+      for (const name of ['pending-applied-ack.json', 'pull-transfer.json']) await rm(join(value.root, '.obts', name));
+      const restarted = await launchApp(value, 'desktop');
+      const { client } = restarted.plugin;
+      await client.writeState({ ...(await client.readState()), last_error_code: 'sync_error' });
+      await syncApp(restarted);
+      const self = await client.getDeviceSelf(await client.readDeviceToken());
+      expect(self.last_applied_main).toBe(self.current_main);
+    }],
+    ['a pull of the recorded main', async (value, app) => {
+      await writeOnServer(value, 'a.md', 'a1 from the other device\n');
+      await writeFile(value.lockPath, orphanMarker());
+      const { client } = app.plugin;
+      const state = await client.readState();
+      const pulled = await client.pull(state.vault_id, state.device_id, await client.readDeviceToken(),
+        state.local_main, state.local_main, state.last_applied_event_seq);
+      expect(pulled.manifest.target_main).toBe(state.local_main);
+    }],
+    ['a repair of a lost state file', async (value) => {
+      await writeOnServer(value, 'a.md', 'a1 from the other device\n');
+      await writeFile(value.lockPath, orphanMarker());
+      for (const name of ['state.json', 'state.json.bak']) await rm(join(value.root, '.obts', name), { force: true });
+      const restarted = await launchApp(value, 'desktop');
+      const target = String(((await value.server.store.snapshot()) as any).vaults[0].current_main);
+      expect(await restarted.plugin.client.commitExists(target)).toBe(true);
+      expect((await restarted.plugin.client.readState()).last_error_code).toBeNull();
+    }],
+    ['an upload that ends in a conflict', async (value, app) => {
+      await writeOnServer(value, 'a.md', 'a1 from the other device\n');
+      await writeFile(join(value.root, 'a.md'), 'a1 from this device\n');
+      await app.plugin.client.recordLocalChangeHint(['a.md']);
+      await writeFile(value.lockPath, orphanMarker());
+      await syncApp(app);
+      expect((await app.plugin.client.readState()).last_error_code).toBe('conflict_review_required');
+      expect(await conflictCount(value)).toBe(1);
+    }]
+  ];
+  for (const [label, finish] of withoutLock) {
+    it(`case 63 lets a desktop with a lock it may not clear finish ${label}`, async () => {
+      const value = await pairedVault();
+      await finish(value, await launchApp(value, 'desktop'));
+    });
+  }
+
+  for (const [refusal, code, refuse] of [
+    ['its vault failed an integrity check', 'blocked_integrity', (db: any) => { db.vaults[0].status = 'blocked_integrity'; }],
+    ['the device has a conflict to review', 'device_blocked', (db: any) => { for (const device of db.devices) device.status = 'review_needed'; }],
+    ['the device needs recovery', 'device_blocked', (db: any) => { for (const device of db.devices) device.status = 'blocked_recovery'; }]
+  ] as const) {
+    it(`case 65 reports why the server refuses a pull, not the lock, when ${refusal}`, async () => {
+      const value = await pairedVault();
+      const app = await launchApp(value, 'desktop');
+      await writeOnServer(value, 'a.md', 'a1 from the other device\n');
+      await writeFile(value.lockPath, orphanMarker());
+      await value.server.store.mutate(refuse);
+      const { client } = app.plugin;
+      const state = await client.readState();
+      await expect(client.pull(state.vault_id, state.device_id, await client.readDeviceToken(), state.local_main,
+        'latest', state.last_applied_event_seq)).rejects.toMatchObject({ code });
+      expect((await client.readState()).last_error_code).toBeNull();
+    });
+  }
+
+  it('case 64 clears an orphan lock that a phone meets only at its apply', async () => {
+    const value = await pairedVault();
+    const app = await launchApp(value, 'mobile');
+    await writeOnServer(value, 'a.md', 'a1 from the other device\n');
+    const { client } = app.plugin;
+    const ensureNoQueued = client.ensureNoQueuedLocalChangesBeforeApply.bind(client);
+    client.ensureNoQueuedLocalChangesBeforeApply = async (...args: any[]) => {
+      await writeFile(value.lockPath, orphanMarker());
+      return await ensureNoQueued(...args);
+    };
+    await syncApp(app);
+    expect(await fileBytes(join(value.root, 'a.md'))).toBe('a1 from the other device\n');
+    expect(await fileBytes(value.lockPath)).toBeNull();
+  });
+
+  it('case 58 keeps the lock of an apply that stopped among its writes and lost its journal', async () => {
+    // A new file leaves no displaced pre-image, so the recovery bundle is the only trace.
+    const value = await pairedVault();
+    const app = await launchApp(value, 'mobile');
+    await writeOnServer(value, 'new.md', 'a new note from the other device\n');
+    await freezeAfter(app, app.plugin.client, 'writeTargetFilesFromJournal', () => true);
+    await rm(value.journalPath);
+    const lock = await fileBytes(value.lockPath);
+    expect(lock).not.toBeNull();
+    expect(await readdir(join(value.root, '.obts', 'apply-displaced')).catch(() => [])).toEqual([]);
+
+    const restarted = await launchApp(value, 'mobile');
+    await expect(syncApp(restarted)).rejects.toMatchObject({ code: 'apply_lock_active' });
+    expect(await fileBytes(value.lockPath)).toBe(lock);
+  });
+
+  for (const at of ['before_journal', 'during_footprint'] as KillPoint[]) {
+    it(`case 59 resumes the first setup of a new phone killed in its first apply (${at})`, async () => {
+      const value = await pairedVault();
+      const root = join(value.root, '..', 'new-phone');
+      await mkdir(root);
+      const phone = { ...value, root };
+      const app = await launchApp(phone, 'mobile');
+      const setup = await beginSetup(app, value);
+      await killBeforeJournal(app, at, async () => {}, () => setup(app.plugin));
+      expect(await fileBytes(join(root, '.obts', 'apply.lock'))).not.toBeNull();
+      expect(await app.plugin.client.readState()).toMatchObject({ local_main: null, local_head: null });
+      expect(await app.plugin.client.resolveRef('refs/heads/main')).toBeNull();
+
+      const restarted = await launchApp(phone, 'mobile');
+      expect(await fileBytes(join(root, '.obts', 'apply.lock'))).toBeNull();
+      await setup(restarted.plugin);
+      expect(await fileBytes(join(root, 'a.md'))).toBe('a0\n');
+      expect(await fileBytes(join(root, 'notes', 'c.md'))).toBe('c0\n');
+      expect(await conflictCount(value)).toBe(0);
+    });
+  }
+
+  /** A phone that was paired, was disconnected, and was killed in the first apply of its new pairing. */
+  async function killedAfterPairingAgain(disconnect: 'unpairCurrentDevice' | 'resetLocalPairingState', serverMoved: boolean) {
+    const value = await pairedVault();
+    const app = await launchApp(value, 'mobile');
+    const earlierMain = (await app.plugin.client.readState()).local_main;
+    await app.plugin.runExclusiveAction(() => app.plugin.client[disconnect]());
+    if (serverMoved) await writeOnServer(value, 'a.md', 'a1 from the other device\n');
+    const setup = await beginSetup(app, value);
+    await killBeforeJournal(app, 'during_footprint', async () => {}, () => setup(app.plugin));
+    expect(await app.plugin.client.readState()).toMatchObject({ local_main: null, local_head: null });
+    expect(await app.plugin.client.resolveRef('refs/heads/main')).toBe(earlierMain);
+    const target = String(((await value.server.store.snapshot()) as any).vaults[0].current_main);
+    expect(target === earlierMain).toBe(!serverMoved);
+    return { value, setup, lock: await fileBytes(value.lockPath) };
+  }
+
+  for (const [disconnect, serverMoved] of [['unpairCurrentDevice', false], ['unpairCurrentDevice', true], ['resetLocalPairingState', false]] as const) {
+    it(`case 60 resumes a phone paired again and killed in its first apply (${disconnect}, server ${serverMoved ? 'moved' : 'unchanged'})`, async () => {
+      const { value, setup } = await killedAfterPairingAgain(disconnect, serverMoved);
+
+      const restarted = await launchApp(value, 'mobile');
+      expect(await fileBytes(value.lockPath)).toBeNull();
+      await setup(restarted.plugin);
+      await syncUntilSynced(() => syncApp(restarted));
+
+      expect(await fileBytes(join(value.root, 'a.md'))).toBe(serverMoved ? 'a1 from the other device\n' : 'a0\n');
+      expect(await fileBytes(join(value.root, 'b.md'))).toBe('b0\n');
+      expect(await conflictCount(value)).toBe(0);
+    });
+  }
+
+  const unprovenSetups: [string, (value: PairedVault, applyId: string) => Promise<unknown>][] = [
+    ['no unfinished setup is recorded', async (value) => await rm(join(value.root, '.obts', 'onboarding.json'))],
+    ['only one of the two refs exists', async (value) => await rm(join(value.root, '.obts', 'git', 'refs', 'heads', 'local'))],
+    ['a recovery bundle names the apply', async (value, applyId) =>
+      await publishManifest(value.root, `rec_${Date.now()}_fixture`, { apply_id: applyId, target_main: 'f'.repeat(40), prior_local_main: null })],
+    ['a displaced pre-image exists', async (value, applyId) =>
+      await mkdir(join(value.root, '.obts', 'apply-displaced', applyId), { recursive: true })]
+  ];
+  for (const [label, prepare] of unprovenSetups) {
+    it(`case 61 keeps the lock of a phone paired again when ${label}`, async () => {
+      const { value, lock } = await killedAfterPairingAgain('unpairCurrentDevice', false);
+      await prepare(value, JSON.parse(lock as string).apply_id);
+
+      const restarted = await launchApp(value, 'mobile');
+      expect(await fileBytes(value.lockPath)).toBe(lock);
+      const { client } = restarted.plugin;
+      const state = await client.readState();
+      await expect(restarted.plugin.runExclusiveAction(async () =>
+        await client.pull(state.vault_id, state.device_id, await client.readDeviceToken(), null, 'latest', 0)))
+        .rejects.toMatchObject({ code: 'apply_lock_active' });
+      expect(await fileBytes(value.lockPath)).toBe(lock);
+    });
+  }
 });

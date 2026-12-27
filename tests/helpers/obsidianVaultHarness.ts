@@ -50,7 +50,8 @@ export type VaultHarnessOptions = {
   root: string;
   serverUrl: string;
   vaultName?: string;
-  platform?: 'desktop' | 'mobile';
+  /** `desktop-mobile-ui` is a desktop app that emulates the mobile interface. */
+  platform?: 'desktop' | 'desktop-mobile-ui' | 'mobile';
   /** The view a leaf gets when the plugin opens a file. */
   leafViewFor?: (path: string) => any;
 };
@@ -203,7 +204,7 @@ export async function createObsidianVaultHarness(options: VaultHarnessOptions) {
     Setting,
     Modal,
     Notice: class { constructor(message: string) { notices.push(message); } },
-    Platform: options.platform === 'mobile' ? { isMobile: true, isAndroidApp: true } : { isMobile: false, isDesktopApp: true },
+    Platform: options.platform === 'mobile' ? { isMobile: true, isAndroidApp: true } : { isMobile: options.platform === 'desktop-mobile-ui', isDesktopApp: true },
     apiVersion: '1.9.12',
     requestUrl: async (request: any) => {
       const response = await fetch(request.url, { method: request.method, headers: request.headers, ...(request.body === undefined ? {} : { body: request.body }) });

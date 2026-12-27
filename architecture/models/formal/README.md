@@ -19,6 +19,7 @@ Formal models are bounded refinements of stable contracts in `architecture/contr
 | In-place companion / revision | `OBTSApplyInPlace.tla`, revision 36; gated modify/delete safety, liveness, recovery/seam witnesses and gate-off/external controls; `OBTSStaleProposal.tla` provenance companion (revision 36, acknowledgement per-path rule revisions 62 and 92, touched footprint revision 93, captured folder settlement revision 99, folder capture of the paths under it revision 101) |
 | Own-lineage companion / revision | `OBTSOwnLineageClaim.tla`, revision 105; the own-lineage base claim of `OBTS-SYNC-OWN-001` with the last-write and capture records of `OBTS-PER-OWN-001`: single-writer, deep single-writer and two-device safety, claim and ordinary-after-claim witnesses, and controls for today's records alone and for a write record lost in a crash |
 | Unreadable-journal companion / revision | `OBTSApplyJournalHeal.tla`, revision 72; quarantine-before-disturb ordering, identity-bound reconstruction, evidence-derived phase, retirement proof, torn-marker repair on resume, fail-closed block and rebuild escape; six mandatory negative controls |
+| Apply-lock companion / revision | `OBTSApplyLock.tla`, revision 112; how a mobile client clears an apply lock without a journal: operation slot, acknowledgement settled before the lock check, one step per read of evidence, finished and paired-again applies; eight mandatory negative controls |
 
 The model covers one client, one path, the captured local version, one concurrent local edit, a target server version, recovery staging/publication, mutation, verification, ref and coordination publication, acknowledgement intent, cleanup, one crash, and restart. Values stand for exact bytes plus path identity and provenance.
 
@@ -131,6 +132,38 @@ TLC 2.19, one worker, fingerprint polynomial 0, 1 GiB heap. `REACHED` and `REJEC
 | `fm001-heal-negative-retire-unproven` | REJECTED | 1,134 | 770 | 11 |
 | `fm001-heal-negative-settled-carrier` | REJECTED | 1,066 | 716 | 10 |
 | `fm001-heal-negative-retire-torn-lock` | REJECTED | 846 | 583 | 10 |
+
+### Apply-lock companion (revision 112)
+
+`OBTSApplyLock.tla` refines `OBTS-PER-LOCK-001` for a phone or tablet app. Two plugin instances share one app process and its operation slot; `ReloadPlugin` puts the second one in place while the first keeps what it started. The bounds are two applies, one kill of the app, one lost journal and one foreign marker. The device starts synced, in the first setup of a new vault, or paired again with the refs of an earlier pairing. An apply takes the lock, publishes its journal and its bundle, writes, moves the two refs, records the state, writes the acknowledgement, archives its pre-images, removes the journal and releases the lock, and the kill may fall between any two of these steps. Desktop and headless clients clear no lock without a journal, so they are not modelled, and neither is a second program: that no such program syncs the folder of a mobile app is an assumption of the contract.
+
+An operation resumes a journal or tries to clear a lock without one at its startup, then settles a pending acknowledgement and tries again. Only then does a lock that is left fail it, and only when it needs the lock: a setup whose main is recorded finishes, and an operation with nothing to apply ends. An operation can therefore meet the lock of a finished apply while its acknowledgement is still pending.
+
+Clearing a lock is one step for every read, in the order of the implementation: no journal, no acknowledgement, marker, no pre-image, state, refs, bundles, marker again. The removal is a further step and removes whatever lock is there. Another instance can therefore act between any two reads and before the removal; only the slot prevents it. `NoLiveLockTaken` says that the removed lock never belongs to a running apply or to an unknown owner, `ClearedOnlySettled` that its apply changed nothing or finished, `NoPreimageAbandoned` that no pre-image loses the lock that explains it, and `NeverBlockedByAcknowledgement` that no operation fails on a lock while the acknowledgement that explains it is unsettled. Liveness says that without storage loss every such lock is cleared, except that of an apply whose target already was the recorded main, and that a setup whose apply is recorded finishes, also with a foreign marker or a lost journal.
+
+Each negative control removes one guard. `fm001-lock-negative-live-owner` ignores the slot: the instance loaded by an update finds the lock of the apply that the old instance is still preparing, every read of evidence passes, and `NoLiveLockTaken` fails at `RemoveOrphanLock`. `foreign-marker` accepts a marker of an unknown owner and fails the same invariant. `bundle` clears the lock of an apply that wrote one file and lost its journal, `refs` that of an apply that moved a ref, and `unchanged-target` that of an interrupted rebuild whose bundle names the recorded main; each fails `ClearedOnlySettled`. `setup-without-bundle` lets a setup apply move the refs without a bundle and fails it too, so the rule for a device paired again depends on that bundle. `displaced` fails `NoPreimageAbandoned`. `before-acknowledgement` checks the lock before it settles the acknowledgement: an app killed between the journal removal and the lock release of its first setup apply then blocks at every restart, and `NeverBlockedByAcknowledgement` fails. With that order neither liveness property holds.
+
+The companion proves no filesystem, adapter or platform property and is not runtime conformance. The static action map is `OBTSApplyLock` in `trace/transition-map.json`; the executable evidence is `tests/plugin-apply-journal-heal.test.ts`.
+
+TLC 2.19, one worker, fingerprint polynomial 0, 1 GiB heap; configs are `configs/lock-*.cfg`.
+
+| Check | Result | Generated | Distinct | Depth |
+| --- | --- | ---: | ---: | ---: |
+| `fm001-lock-setup-liveness` | PASS | 161,346 | 62,021 | 67 |
+| `fm001-lock-safety` | PASS | 161,346 | 62,021 | 67 |
+| `fm001-lock-liveness` | PASS | 46,371 | 17,306 | 66 |
+| `fm001-lock-reach-untouched-cleared` | REACHED | 25,787 | 9,969 | 28 |
+| `fm001-lock-reach-paired-again-cleared` | REACHED | 30,439 | 11,628 | 30 |
+| `fm001-lock-reach-finished-cleared` | REACHED | 27,475 | 10,581 | 29 |
+| `fm001-lock-reach-unfinished-blocked` | REACHED | 43,557 | 17,849 | 28 |
+| `fm001-lock-negative-live-owner` | REJECTED | 36,465 | 13,333 | 17 |
+| `fm001-lock-negative-foreign-marker` | REJECTED | 4,363 | 1,908 | 13 |
+| `fm001-lock-negative-bundle` | REJECTED | 21,908 | 9,160 | 21 |
+| `fm001-lock-negative-refs` | REJECTED | 21,476 | 8,980 | 21 |
+| `fm001-lock-negative-unchanged-target` | REJECTED | 21,908 | 9,160 | 21 |
+| `fm001-lock-negative-setup-without-bundle` | REJECTED | 40,399 | 16,683 | 21 |
+| `fm001-lock-negative-displaced` | REJECTED | 34,717 | 14,271 | 25 |
+| `fm001-lock-negative-before-acknowledgement` | REJECTED | 14,907 | 5,949 | 21 |
 
 ### Revision-36 companion TLC evidence
 
