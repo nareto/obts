@@ -345,7 +345,8 @@ Unprovable(id) ==
 OrphanLock == Quiet /\ s.lock # NoApply /\ s.journal = NoApply /\ ~Unprovable(s.lock)
 OrphanEventuallyCleared == OrphanLock ~> (s.lock # 1 \/ s.journal # NoApply)
 
-\* A setup whose apply is recorded finishes, also with a lock that stays.
+\* A setup whose apply is recorded finishes, also with a lock that stays. The
+\* server's main does not move in this model.
 SetupEventuallyFinishes == SetupApplied ~> ~s.setup
 
 CompanionActions == {
