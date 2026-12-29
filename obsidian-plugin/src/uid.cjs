@@ -70,6 +70,21 @@ function isUid(value) {
   return typeof value === "string" && UID_PATTERN.test(value);
 }
 
+/**
+ * The creation timestamp a frontmatter `created` carries, formatted the way the
+ * bridge writes it: local time with its UTC offset, whole seconds.
+ */
+function frontmatterTimestamp(date = new Date()) {
+  const pad = (value, length = 2) => String(Math.abs(value)).padStart(length, "0");
+  const offset = -date.getTimezoneOffset();
+  const sign = offset < 0 ? "-" : "+";
+  const hours = Math.floor(Math.abs(offset) / 60);
+  const minutes = Math.abs(offset) % 60;
+  return `${pad(date.getFullYear(), 4)}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    `T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}` +
+    `${sign}${pad(hours)}:${pad(minutes)}`;
+}
+
 /** The uid a path can carry, or null for a file that never gets one. */
 function uidFileKind(filePath) {
   if (typeof filePath !== "string") return null;
@@ -161,7 +176,9 @@ function canvasUid(content) {
 /**
  * Adds `uid` to `metadata.frontmatter` and re-writes the canvas in Obsidian's
  * layout, which is the only layout the bridge stores (canvas.rs). A canvas that
- * already carries a uid is returned untouched unless `replace` is set.
+ * already carries a uid is returned untouched unless `replace` is set. `created`
+ * adds `metadata.frontmatter.created` in the same write when it is absent, and
+ * leaves an existing value untouched.
  */
 function withCanvasUid(content, uid, options = {}) {
   if (!isUid(uid)) throw new ObtsReferenceError("invalid_uid", `"${uid}" is not a uid.`);
@@ -183,6 +200,9 @@ function withCanvasUid(content, uid, options = {}) {
     metadata.frontmatter = {};
   }
   metadata.frontmatter.uid = uid;
+  if (typeof options.created === "string" && options.created && !Object.hasOwn(metadata.frontmatter, "created")) {
+    metadata.frontmatter.created = options.created;
+  }
   return serializeCanvas(document);
 }
 
@@ -825,6 +845,7 @@ module.exports = {
   canvasUid,
   editorPositionsForRange,
   fileUidMetadata,
+  frontmatterTimestamp,
   isUid,
   markdownUid,
   newUid,

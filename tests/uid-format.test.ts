@@ -45,6 +45,7 @@ const {
   canvasTags,
   canvasUid,
   editorPositionsForRange,
+  frontmatterTimestamp,
   isUid,
   markdownUid,
   newUid,
@@ -71,6 +72,7 @@ const {
   canvasTags: (content: string) => string[] | null;
   canvasUid: (content: string) => string | null;
   editorPositionsForRange: (editor: EditorLike, range: LineRange) => { from: EditorPosition; to: EditorPosition } | null;
+  frontmatterTimestamp: (date?: Date) => string;
   isUid: (value: unknown) => boolean;
   markdownUid: (content: string) => string | null;
   newUid: (now?: number, randomBytes?: Uint8Array) => string;
@@ -88,7 +90,7 @@ const {
   uidFileKind: (path: string) => 'md' | 'canvas' | null;
   uniqueCanvasTags: (tags: unknown) => string[];
   withCanvasTags: (content: string, tags: string[]) => string;
-  withCanvasUid: (content: string, uid: string) => string;
+  withCanvasUid: (content: string, uid: string, options?: { replace?: boolean; created?: string }) => string;
   withMarkdownUid: (content: string, uid: string) => string;
 };
 
@@ -148,6 +150,16 @@ describe('uid format', () => {
     expect(uidFileKind('Boards/Sprint.CANVAS')).toBe('canvas');
     expect(uidFileKind('assets/diagram.png')).toBeNull();
     expect(uidFileKind('folder.md.bak')).toBeNull();
+  });
+
+  it('formats created timestamps as local time with offset and whole seconds', () => {
+    const when = new Date(2026, 11, 28, 12, 33, 29, 987);
+    const offset = -when.getTimezoneOffset();
+    const sign = offset < 0 ? '-' : '+';
+    const hours = String(Math.floor(Math.abs(offset) / 60)).padStart(2, '0');
+    const minutes = String(Math.abs(offset) % 60).padStart(2, '0');
+    expect(frontmatterTimestamp(when)).toBe(`2026-12-28T12:33:29${sign}${hours}:${minutes}`);
+    expect(frontmatterTimestamp()).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/u);
   });
 });
 
@@ -245,6 +257,28 @@ describe('uid insertion in canvases', () => {
   it('leaves a canvas that already carries a uid untouched', () => {
     const canvas = canvasWithUid(UID);
     expect(withCanvasUid(canvas, '01JF8Z3T9K4Q7X2V6MB1NC5RTB')).toBe(canvas);
+  });
+
+  it('writes created with the uid only when the canvas carries none', () => {
+    const created = '2026-12-28T12:33:29+01:00';
+    const bare = '{"nodes":[],"edges":[]}';
+    expect(JSON.parse(withCanvasUid(bare, UID, { created }))).toEqual({
+      nodes: [],
+      edges: [],
+      metadata: { frontmatter: { created, uid: UID } }
+    });
+    const existing = serializeCanvas({
+      nodes: [],
+      edges: [],
+      metadata: { frontmatter: { created: '2026-12-01T09:12:00+00:00' } }
+    });
+    const kept = JSON.parse(withCanvasUid(existing, UID, { created }));
+    expect(kept.metadata.frontmatter).toEqual({ created: '2026-12-01T09:12:00+00:00', uid: UID });
+    // An empty created value is still a value the canvas states.
+    const statedEmpty = serializeCanvas({ nodes: [], edges: [], metadata: { frontmatter: { created: '' } } });
+    expect(JSON.parse(withCanvasUid(statedEmpty, UID, { created })).metadata.frontmatter.created).toBe('');
+    // Without the option, as in the bulk pass or a copied reference, no date is added.
+    expect(JSON.parse(withCanvasUid(bare, UID)).metadata.frontmatter).toEqual({ uid: UID });
   });
 
   it('creates the metadata objects it needs and keeps every other key', () => {

@@ -83,7 +83,12 @@ untouched.
 Every note and canvas carries a uid: frontmatter `uid` for a note,
 `metadata.frontmatter.uid` for a canvas. The plugin assigns one to a note or
 canvas as it appears in the vault and never rewrites the bytes of a file it
-applied from the server. **Add missing uids to notes and canvases** covers
+applied from the server. On a canvas created in this vault on this device, that
+write also sets `metadata.frontmatter.created` to the local time with UTC offset,
+such as `2026-12-28T12:33:29+01:00`, unless the canvas already carries one. An
+older edited canvas, a file applied from the server, the bulk command and
+**Copy obts reference** add only the `uid`; new Markdown notes get no `created`
+date from the plugin. **Add missing uids to notes and canvases** covers
 files that predate the plugin, including notes in folders or under tags that an
 agent context cannot read, because it runs in the owner's plugin. It writes
 every candidate in one pass and syncs once afterwards, so the whole run lands as

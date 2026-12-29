@@ -24,6 +24,7 @@ const {
   canvasUid,
   editorPositionsForRange,
   fileUidMetadata,
+  frontmatterTimestamp,
   isUid,
   markdownUid,
   newUid,
@@ -258,6 +259,8 @@ module.exports = class ObtsPlugin extends Plugin {
     // pass never rewrites them mid-apply or right after it.
     this.recentlyAppliedPaths = new Set();
     this.pendingUidPaths = new Set();
+    this.newCanvasPaths = new Set();
+    this.initialVaultPaths = new Set();
     this.uidAssignmentTimer = null;
     this.uidDeferrals = new Map();
     // uid -> path for obsidian://obts links resolved in this session.
@@ -548,19 +551,30 @@ module.exports = class ObtsPlugin extends Plugin {
   startAfterLayoutReady() {
     if (this.unloaded || this.layoutStarted) return;
     this.layoutStarted = true;
+    // Obsidian can also emit `create` for files already in the vault at startup;
+    // only a path outside this snapshot (or deleted since) was created here.
+    const vault = this.app && this.app.vault;
+    if (vault && typeof vault.getFiles === "function") {
+      this.initialVaultPaths = new Set(vault.getFiles().map((entry) => entry && entry.path).filter((entryPath) => typeof entryPath === "string"));
+    }
     this.registerEvent(this.app.vault.on("create", (file) => {
       this.queueSyncFromWatcher(file && file.path);
       this.guardPortableName(file, null);
-      this.scheduleUidAssignment(file);
+      const isNew = Boolean(file && typeof file.path === "string" && !this.initialVaultPaths.has(file.path));
+      this.scheduleUidAssignment(file, { isNew });
     }));
     this.registerEvent(this.app.vault.on("modify", (file) => {
       this.queueSyncFromWatcher(file && file.path);
       this.scheduleUidAssignment(file);
     }));
-    this.registerEvent(this.app.vault.on("delete", (file) => this.queueSyncFromWatcher(file && file.path)));
+    this.registerEvent(this.app.vault.on("delete", (file) => {
+      this.queueSyncFromWatcher(file && file.path);
+      this.forgetUidPath(file && file.path);
+    }));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
       queueRenameWatcherEvent(this, file, oldPath);
       this.guardPortableName(file, oldPath);
+      this.followUidPathRename(file, oldPath);
     }));
     if (this.operationAvailability() === "available") {
       void this.initializeClient().catch((error) => this.handleClientInitializationFailure(error));
@@ -603,14 +617,39 @@ module.exports = class ObtsPlugin extends Plugin {
    * bridge, so a note written here can be referenced before it is ever synced.
    * The pass is deferred and coalesced because a create arrives before the first
    * save, and it never touches a file the plugin is applying or one whose editor
-   * buffer is ahead of the disk.
+   * buffer is ahead of the disk. A new canvas seen on create also gets
+   * `metadata.frontmatter.created`; an edit or an older file does not.
    */
-  scheduleUidAssignment(file) {
+  scheduleUidAssignment(file, options = {}) {
     if (this.unloaded || this.isApplying || !file || typeof file.path !== "string") return;
-    if (!uidFileKind(file.path) || !isSyncableVaultPath(file.path)) return;
-    if (this.recentlyAppliedPaths.has(file.path)) return;
+    const kind = uidFileKind(file.path);
+    if (!kind || !isSyncableVaultPath(file.path)) return;
+    if (this.recentlyAppliedPaths.has(file.path)) {
+      this.newCanvasPaths.delete(file.path);
+      return;
+    }
+    if (options.isNew && kind === "canvas") this.newCanvasPaths.add(file.path);
     this.pendingUidPaths.add(file.path);
     this.restartUidAssignmentTimer(UID_ASSIGN_DEBOUNCE_MS);
+  }
+
+  forgetUidPath(filePath) {
+    if (typeof filePath !== "string") return;
+    this.pendingUidPaths.delete(filePath);
+    this.newCanvasPaths.delete(filePath);
+    this.uidDeferrals.delete(filePath);
+    this.initialVaultPaths.delete(filePath);
+  }
+
+  followUidPathRename(file, oldPath) {
+    const newPath = file && typeof file.path === "string" ? file.path : null;
+    if (typeof oldPath !== "string" || !newPath || oldPath === newPath) return;
+    if (this.initialVaultPaths.delete(oldPath)) this.initialVaultPaths.add(newPath);
+    if (this.newCanvasPaths.delete(oldPath)) this.newCanvasPaths.add(newPath);
+    if (this.pendingUidPaths.delete(oldPath)) {
+      this.pendingUidPaths.add(newPath);
+      this.restartUidAssignmentTimer(UID_ASSIGN_DEBOUNCE_MS);
+    }
   }
 
   restartUidAssignmentTimer(delay) {
@@ -674,8 +713,16 @@ module.exports = class ObtsPlugin extends Plugin {
   }
 
   async assignUidToFile(file, policy) {
-    if (this.unloaded || this.isApplying || this.recentlyAppliedPaths.has(file.path)) return;
-    if (policy && policy.ignores(file.path)) return;
+    if (this.unloaded) return;
+    if (this.recentlyAppliedPaths.has(file.path)) {
+      this.newCanvasPaths.delete(file.path);
+      return;
+    }
+    if (this.isApplying) return;
+    if (policy && policy.ignores(file.path)) {
+      this.newCanvasPaths.delete(file.path);
+      return;
+    }
     const kind = uidFileKind(file.path);
     if (!kind) return;
     const diskContent = await this.app.vault.read(file);
@@ -687,17 +734,23 @@ module.exports = class ObtsPlugin extends Plugin {
       diskContent,
       editorValue: this.openEditorValue(file.path)
     });
-    if (decision.action === "skip") return;
+    if (decision.action === "skip") {
+      this.newCanvasPaths.delete(file.path);
+      return;
+    }
     if (decision.action === "defer") {
       this.deferUidAssignment(file.path);
       return;
     }
     const withUid = (data) => {
       if (kind === "md" ? markdownUid(data) : canvasUid(data)) return data;
-      return kind === "md" ? withMarkdownUid(data, newUid()) : withCanvasUid(data, newUid());
+      if (kind === "md") return withMarkdownUid(data, newUid());
+      const created = this.newCanvasPaths.has(file.path) ? frontmatterTimestamp() : undefined;
+      return withCanvasUid(data, newUid(), created ? { created } : {});
     };
     await this.writeVaultFile(file, withUid);
     this.uidDeferrals.delete(file.path);
+    this.newCanvasPaths.delete(file.path);
   }
 
   deferUidAssignment(filePath) {

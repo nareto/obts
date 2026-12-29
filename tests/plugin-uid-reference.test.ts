@@ -118,6 +118,19 @@ describe('copy obts reference', () => {
     expect(await readFile(join(root, 'Notes', 'Plan.md'), 'utf8')).toContain('uid: ');
   });
 
+  it('assigns a uid to a canvas without adding a created date', async () => {
+    const { root, harness } = await fixture();
+    const path = 'Boards/Undated.canvas';
+    await writeFile(join(root, path), JSON.stringify({ nodes: [], edges: [] }));
+    await harness.refreshFiles();
+    harness.setActiveFile(harness.fileFor(path));
+    await harness.runCommand('obts-copy-reference');
+    expect(harness.clips[0]).toMatch(/^obsidian:\/\/obts\?uid=[0-9A-HJKMNP-TV-Z]{26}$/u);
+    const saved = JSON.parse(await readFile(join(root, path), 'utf8'));
+    expect(saved.metadata.frontmatter.uid).toBe(harness.clips[0]!.split('uid=')[1]);
+    expect(saved.metadata.frontmatter.created).toBeUndefined();
+  });
+
   it('copies the character range a partial line selection covers', async () => {
     const { harness } = await fixture();
     const { editor } = lineEditor(NOTE, { from: { line: 3, ch: 0 }, to: { line: 5, ch: 4 } });

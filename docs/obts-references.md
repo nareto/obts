@@ -23,7 +23,7 @@ Example: `01JF8Z3T9K4Q7X2V6MB1NC5RTA`.
 | File | Where the uid lives | Notes |
 | --- | --- | --- |
 | Markdown note (`.md`) | YAML frontmatter key `uid` | Read and written as ordinary frontmatter |
-| JSON Canvas (`.canvas`) | `metadata.frontmatter.uid` | Same place the canvas keeps its `tags` and `created_by` |
+| JSON Canvas (`.canvas`) | `metadata.frontmatter.uid` | Same place the canvas keeps its `tags`, `created_by` and `created` |
 | Bases (`.base`) and every other file | none | No frontmatter, so no uid. A file the Bridge does not parse is still readable by path, and never by uid |
 
 A note or canvas gains its uid in one of four ways:
@@ -31,7 +31,12 @@ A note or canvas gains its uid in one of four ways:
 - the Bridge assigns one when it creates the file, unless the submitted content already carries one
   (a template may carry its own), and reports the resulting uid in the create receipt;
 - the plugin assigns one to a new note or canvas as soon as it appears in the vault, and never rewrites
-  a file it applied from the server;
+  a file it applied from the server. When it gives a uid to a canvas created in this vault on this
+  device, the same write also records `metadata.frontmatter.created` in the bridge's format
+  (`2026-12-28T12:33:29+01:00`, local time with offset and whole seconds), unless the canvas already
+  carries a `created` value. An older canvas that is only edited, a file applied from the server,
+  **Add missing uids to notes and canvases** and **Copy obts reference** add no `created` date; new
+  Markdown notes keep their existing frontmatter;
 - the owner runs **Add missing uids to notes and canvases**, which covers files that predate the plugin,
   including files in folders or under tags that an agent context cannot read, and lands as one commit;
 - **Copy obts reference** assigns one on the spot when the file it copies a reference for has none,

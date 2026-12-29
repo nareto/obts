@@ -215,6 +215,21 @@ describe('add missing uids', () => {
     expect(harness.notices.at(-1)).toContain('single commit in history');
   });
 
+  it('adds no created date when the bulk pass addresses a canvas', async () => {
+    const { vaultDir, harness } = await fixture();
+    const path = 'Boards/Undated.canvas';
+    await writeFile(join(vaultDir, path), JSON.stringify({ nodes: [], edges: [] }));
+    await harness.refreshFiles();
+    const running = harness.runCommand('obts-add-missing-uids');
+    await waitUntil(() => harness.modals.length > 0);
+    expect(harness.modals.at(-1).contentEl.allText).toContain('46');
+    await harness.clickModal('Add uids');
+    await running;
+    const saved = JSON.parse(await readFile(join(vaultDir, path), 'utf8'));
+    expect(UID_PATTERN.test(saved.metadata?.frontmatter?.uid ?? '')).toBe(true);
+    expect(saved.metadata.frontmatter.created).toBeUndefined();
+  });
+
   it('runs the pass as one sync attempt and refuses while a proposal is pending', async () => {
     const { vaultDir, harness, core } = await fixture();
     const queued = (await core.readState()).local_head;

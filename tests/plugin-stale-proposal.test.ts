@@ -4242,6 +4242,7 @@ describe('durable atomic rename proposals after stale conflict resolution', () =
       } } },
       client: f.core, clientReady: false, unloaded: false, layoutStarted: false,
       pendingWatcherPaths: new Set(), pendingWatcherRenames: [], watcherFlush: Promise.resolve(),
+      initialVaultPaths: new Set(), newCanvasPaths: new Set(), pendingUidPaths: new Set(),
       registerEvent: () => undefined, operationAvailability: () => 'unavailable', observeRetiredOperation: () => undefined,
       reportDeviceError: () => undefined
     });
