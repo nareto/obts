@@ -213,6 +213,9 @@ new_note:
   date_format: "%Y-%m-%d"
   max_title_slug_length: 60
   max_title_length: 200
+  # Every note and canvas created through the bridge gets these tags, whatever
+  # the token, and no token can remove them. A context can add more of its own.
+  add_tags: ["ai-created"]
 
 audit:
   enabled: true

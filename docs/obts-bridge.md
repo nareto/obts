@@ -101,7 +101,7 @@ Rule conditions available on every right:
 - `min_depth` and `max_depth`: bounds on the number of `/`-separated path segments. The vault root is 0, a top-level folder is 1 and `Projects/2026` is 2; a file path counts its file name, so `Projects/2026/Note.md` is 3.
 - `tags_all`, `tags_any`, `tags_none`, `created_*`, `updated_*`, `owner` and `title_regex`: note state. A folder target carries only a path, so a rule with any of these conditions never matches a folder operation. The tags these conditions read are the note's frontmatter `tags` plus the inline `#tags` in its body, and an inline tag is read the way Obsidian reads it: a `#` at a line start or after whitespace, followed by Unicode letters and digits plus `_`, `-` and `/`, with at least one character that is not a number. So `#inbox`, `#v2` and `#2026-plan` are tags while `#199` is not, and a `#` inside a code span, a code block, a raw HTML block or an inline HTML tag opens no tag (`style="color: #fff"` and a fence's shell comment contribute nothing). A rule naming a purely numeric tag therefore only matches a frontmatter tag of that name.
 - `tag_patterns`: tag globs for the `tag` right only, matched case-insensitively against the tag being added or removed. Config validation rejects `tag_patterns` on other rights and rejects a tag allow rule without patterns, so a note-shaped rule can never silently grant every tag. A tag *deny* rule without `tag_patterns` denies every tag write it matches by path or note state.
-- `add_tags`, `set_owner` and `preserve_tags`: metadata a `create` or `edit` rule applies. Protected tags are the ones a matching rule lists in `preserve_tags`; they are re-added on edit and cannot be removed by an edit or a tag-only write.
+- `add_tags`, `set_owner` and `preserve_tags`: metadata a `create` or `edit` rule applies. Protected tags are the ones a matching rule lists in `preserve_tags`; they are re-added on edit and cannot be removed by an edit or a tag-only write. Tags that every context must add go in `new_note.add_tags` instead (see [Tags on every new note](#tags-on-every-new-note)).
 
 The vault root is the folder path `""` at depth 0. A file move whose destination is the root is decided by the `move` rules on that folder, and a folder moved to the top level, like a top-level folder created, renamed or deleted, is decided by the `folders.*` rules on its top-level path, at depth 1. Only policy decides them, and `min_depth` is how a context is kept off them. `min_depth: 1` on `move` keeps files out of the root and `min_depth: 2` on `folders.*` keeps top-level folders as they are. A glob such as `"**/*"` matches the root too, so it cannot exclude it.
 
@@ -312,6 +312,15 @@ contexts:
 `writes.max_batch_items` can be raised to a few thousand, so a large reorganization is a handful of commits rather than one per file. Its practical ceiling is the batch's local-change hint, which lists every changed path and every rename pair and must fit the 1 MiB headless protocol line (see [Local change hints](#local-change-hints)); a batch whose hint would not fit is refused before anything is applied, and a dry run reports the same refusal. With vault paths of about 60 characters, a deleted, written or retagged file costs about 65 bytes of hint and a moved or renamed file about 290, so one batch holds roughly 16,000 deletes or 3,500 moves; every file whose links a move rewrites adds its path. Cost grows with the batch too: validation reads every file the batch names, a batch that moves files reads every supported file in the vault once for its link rewrite, and the rollback journal keeps the original bytes of every file the batch changes or removes in memory until the batch is applied. A batch of about 3,000 mixed items over a vault of about 3,000 notes applies in a few seconds. Split a larger reorganization into batches of a few thousand items; each one is one commit.
 
 Batch items compose the way the single operations do: moves and renames rewrite links across the vault in the same commit, and a tag item on a file that also moves applies to the file at its new path.
+
+## Tags on every new note
+
+`new_note.add_tags` lists the tags that every Markdown note and canvas created through the bridge gets, whatever the token or context. A context added later gets them too, so an automation cannot create a note that lacks the mark.
+
+- The tags are added to the ones a matching `create` rule lists in `add_tags`.
+- On a file that has one of these tags, an edit keeps it and a tag-only write cannot remove it, for every context. A file without the tag never gains it from an edit.
+- Bases, images and [opaque files](#opaque-files) hold no tags, so they get none.
+- The default is an empty list.
 
 ## Tag-only writes
 

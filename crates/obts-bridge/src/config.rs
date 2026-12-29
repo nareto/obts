@@ -9,7 +9,9 @@ use thiserror::Error;
 
 use globset::GlobBuilder;
 
-use crate::authorization::{AccessMatcher, AccessPolicy, AccessRule};
+use crate::authorization::{
+    AccessMatcher, AccessPolicy, AccessRule, add_unique_tag, normalize_tag,
+};
 
 /// Operation name of the tag-only right, the only rule list whose matchers may
 /// carry `tag_patterns`.
@@ -110,7 +112,26 @@ impl AppConfig {
         let mut cfg = serde_yaml::from_str::<Self>(&expanded)?;
         cfg.apply_legacy_env_overrides()?;
         cfg.validate()?;
+        cfg.apply_new_note_tags();
         Ok(cfg)
+    }
+
+    /// Gives every context the `new_note.add_tags` tags, so a context or token
+    /// added later cannot miss them: each `create` allow rule adds them, and
+    /// each `edit` and `tag` allow rule protects them on a file that has them.
+    fn apply_new_note_tags(&mut self) {
+        for policy in self.contexts.values_mut() {
+            for tag in &self.new_note.add_tags {
+                for rule in policy.create.iter_mut().filter(|rule| rule.is_allow()) {
+                    add_unique_tag(&mut rule.add_tags, tag);
+                }
+                for rule in policy.edit.iter_mut().chain(&mut policy.tag) {
+                    if rule.is_allow() {
+                        add_unique_tag(&mut rule.preserve_tags, tag);
+                    }
+                }
+            }
+        }
     }
 
     pub fn server_addr(&self) -> String {
@@ -136,6 +157,16 @@ impl AppConfig {
         if self.writes.max_opaque_file_bytes == 0 {
             return Err(ConfigError::InvalidClient(
                 "writes.max_opaque_file_bytes must be at least 1".to_string(),
+            ));
+        }
+        if self
+            .new_note
+            .add_tags
+            .iter()
+            .any(|tag| normalize_tag(tag).is_empty())
+        {
+            return Err(ConfigError::InvalidClient(
+                "new_note.add_tags must not contain an empty tag".to_string(),
             ));
         }
         self.validate_contexts()?;
@@ -738,6 +769,8 @@ pub struct NewNoteConfig {
     pub date_format: String,
     pub max_title_slug_length: usize,
     pub max_title_length: usize,
+    /// Tags every created note and canvas gets, whatever the context.
+    pub add_tags: Vec<String>,
 }
 
 impl Default for NewNoteConfig {
@@ -748,6 +781,7 @@ impl Default for NewNoteConfig {
             date_format: "%Y-%m-%d".to_string(),
             max_title_slug_length: 60,
             max_title_length: 200,
+            add_tags: Vec::new(),
         }
     }
 }
@@ -1553,6 +1587,60 @@ contexts:
                 policy.folders.create[1].matcher().unwrap().max_depth,
                 Some(4)
             );
+        });
+    }
+
+    #[test]
+    fn new_note_tags_reach_every_context_that_creates_or_edits() {
+        run_config_test(|| {
+            let cfg = load_config(
+                r##"
+new_note:
+  add_tags: ["generated", "#shared"]
+contexts:
+  plain:
+    create:
+      - deny:
+          path_prefix: Private/
+      - allow:
+          default: true
+    edit:
+      - allow:
+          default: true
+    tag:
+      - allow:
+          tag_patterns: ["**"]
+  tagged:
+    create:
+      - allow:
+          default: true
+        add_tags: ["generated", "work"]
+  reader:
+    read:
+      - allow:
+          default: true
+"##,
+            )
+            .expect("load config");
+
+            let plain = &cfg.contexts["plain"];
+            assert!(
+                plain.create[0].add_tags.is_empty(),
+                "a deny rule stays bare"
+            );
+            assert_eq!(plain.create[1].add_tags, ["generated", "shared"]);
+            assert_eq!(plain.edit[0].preserve_tags, ["generated", "shared"]);
+            assert_eq!(plain.tag[0].preserve_tags, ["generated", "shared"]);
+            assert_eq!(
+                cfg.contexts["tagged"].create[0].add_tags,
+                ["generated", "work", "shared"]
+            );
+            assert!(cfg.contexts["reader"].create.is_empty());
+
+            let error =
+                load_config("new_note:\n  add_tags: ['#']\ncontexts:\n  reader:\n    read: []\n")
+                    .expect_err("an empty tag is a mistake, not a tag");
+            assert!(matches!(error, ConfigError::InvalidClient(_)));
         });
     }
 

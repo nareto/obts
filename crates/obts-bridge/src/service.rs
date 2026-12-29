@@ -5140,6 +5140,99 @@ mod relocation_tests {
         );
     }
 
+    #[tokio::test]
+    async fn new_note_tags_mark_every_created_note_and_no_write_removes_them() {
+        // The context names no tags of its own: the config file marks its notes.
+        let mut config = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut config,
+            br#"
+new_note:
+  add_tags: [generated]
+contexts:
+  agent:
+    read: [{allow: {default: true}}]
+    create: [{allow: {default: true}}]
+    edit: [{allow: {default: true}}]
+    tag: [{allow: {tag_patterns: ["**"]}}]
+"#,
+        )
+        .unwrap();
+        let mut contexts = crate::config::AppConfig::load_from_path(config.path())
+            .unwrap()
+            .contexts;
+        let fixture = tag_fixture(contexts.remove("agent").unwrap()).await;
+
+        for (path, content, edited) in [
+            ("Notes/New.md", "# New\n", "# Edited\n"),
+            (
+                "Notes/New.canvas",
+                r#"{"nodes":[],"edges":[]}"#,
+                r#"{"nodes":[],"edges":[]}"#,
+            ),
+        ] {
+            let created = fixture
+                .service
+                .create_vault_file(
+                    &fixture.auth,
+                    serde_json::from_value(serde_json::json!({
+                        "title": "New", "content": content, "path": path,
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{path}: {error:?}"));
+            let on_disk = || std::fs::read_to_string(fixture.root.path().join(path)).unwrap();
+            assert!(on_disk().contains("generated"), "{path}: {}", on_disk());
+
+            // A whole-content edit that leaves the tag out: Markdown gets it back,
+            // and a canvas, which is stored verbatim, is refused.
+            let revision = revision_of(&fixture, path).await;
+            let edit = fixture
+                .service
+                .edit_vault_file(
+                    &fixture.auth,
+                    &created.id,
+                    serde_json::from_value(serde_json::json!({
+                        "content": edited, "expected_revision": revision,
+                    }))
+                    .unwrap(),
+                )
+                .await;
+            assert_eq!(edit.is_ok(), path.ends_with(".md"), "{path}: {edit:?}");
+            assert!(on_disk().contains("generated"), "{path}: {}", on_disk());
+
+            let revision = revision_of(&fixture, path).await;
+            fixture
+                .service
+                .update_vault_file_tags(
+                    &fixture.auth,
+                    tag_request(path, &[], &["generated"], Some(&revision)),
+                )
+                .await
+                .expect_err("no token removes the tag");
+        }
+
+        // A note written outside the bridge stays unmarked when it is edited.
+        let path = "Notes/Inbox/Note.md";
+        let revision = revision_of(&fixture, path).await;
+        fixture
+            .service
+            .edit_vault_file(
+                &fixture.auth,
+                &crate::model::NoteId::new(path),
+                serde_json::from_value(serde_json::json!({
+                    "content": "# Mine\n", "expected_revision": revision,
+                }))
+                .unwrap(),
+            )
+            .await
+            .expect("edit");
+        let content = std::fs::read_to_string(fixture.root.path().join(path)).unwrap();
+        assert!(content.contains("# Mine"), "{content}");
+        assert!(!content.contains("generated"), "{content}");
+    }
+
     fn batch_item(json: serde_json::Value) -> crate::batch_api::VaultChangeItem {
         serde_json::from_value(json).expect("item parses")
     }
