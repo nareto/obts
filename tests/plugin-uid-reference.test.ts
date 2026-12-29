@@ -199,6 +199,22 @@ describe('copy obts reference', () => {
 });
 
 describe('obsidian://obts handler', () => {
+  it('opens the note a uid names when Obsidian includes the action parameter', async () => {
+    const { harness } = await fixture();
+    await harness.protocolHandlers.get('obts')!({ action: 'obts', uid: UID });
+    expect(harness.openedFiles).toEqual(['Notes/Addressed.md']);
+  });
+
+  it('opens the canvas a uid names when Obsidian includes the action parameter', async () => {
+    const { canvas, selectedIds } = canvasWith([{ id: 'a1' }]);
+    const { harness } = await fixture({
+      leafViewFor: (path) => ({ getViewType: () => 'canvas', file: { path }, canvas })
+    });
+    await harness.protocolHandlers.get('obts')!({ action: 'obts', uid: CANVAS_UID, nodes: 'a1' });
+    expect(harness.openedFiles).toEqual(['Boards/Board.canvas']);
+    expect(selectedIds()).toEqual(['a1']);
+  });
+
   it('opens the note a uid names and selects its lines', async () => {
     const calls: Array<{ from: any; to: any }> = [];
     const editor: any = {

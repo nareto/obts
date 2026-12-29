@@ -24238,7 +24238,7 @@ var {
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.18";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.19";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -25066,7 +25066,9 @@ module.exports = class ObtsPlugin extends Plugin {
   async handleObtsReference(params) {
     let reference;
     try {
-      reference = parseObtsParams(params || {});
+      const referenceParams = { ...params || {} };
+      delete referenceParams.action;
+      reference = parseObtsParams(referenceParams);
     } catch (error) {
       new Notice(`obts: ${error instanceof Error ? error.message : "That obts reference is not valid."}`, 1e4);
       return;

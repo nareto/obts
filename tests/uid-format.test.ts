@@ -363,6 +363,7 @@ describe('obsidian://obts references', () => {
       [`obsidian://obts?uid=${UID}&lines=1-2&nodes=a1,b2`, 'conflicting_selection'],
       [`obsidian://obts?uid=${UID}&lines=1:2-3`, 'invalid_lines'],
       [`obsidian://obts?uid=${UID}&limit=10`, 'unknown_parameter'],
+      [`obsidian://obts?uid=${UID}&action=obts`, 'unknown_parameter'],
       // Names every object inherits are unknown parameters, not duplicates.
       [`obsidian://obts?uid=${UID}&constructor=1`, 'unknown_parameter'],
       [`obsidian://obts?uid=${UID}&toString=1`, 'unknown_parameter'],

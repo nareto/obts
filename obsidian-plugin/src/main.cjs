@@ -1020,7 +1020,10 @@ module.exports = class ObtsPlugin extends Plugin {
   async handleObtsReference(params) {
     let reference;
     try {
-      reference = parseObtsParams(params || {});
+      // Obsidian hands every protocol handler its own action key beside the link's parameters.
+      const referenceParams = { ...(params || {}) };
+      delete referenceParams.action;
+      reference = parseObtsParams(referenceParams);
     } catch (error) {
       new Notice(`obts: ${error instanceof Error ? error.message : "That obts reference is not valid."}`, 10000);
       return;
