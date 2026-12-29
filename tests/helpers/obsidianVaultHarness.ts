@@ -2,6 +2,8 @@ import { readFile } from 'node:fs/promises';
 import { webcrypto } from 'node:crypto';
 import vm from 'node:vm';
 
+import { parse as parseYaml } from 'yaml';
+
 import { NodeDataAdapter } from '../../src/client/nodeDataAdapter.js';
 import { eventually } from './eventually.js';
 
@@ -44,6 +46,18 @@ export class HarnessElement {
   }
   createDiv(options: any = {}) { return this.createEl('div', options); }
   get allText(): string { return [this.text, ...this.children.map((child) => child.allText)].join(' '); }
+}
+
+function frontmatterFrom(content: string): Record<string, unknown> {
+  const text = content.startsWith('\uFEFF') ? content.slice(1) : content;
+  const match = /^---[ \t]*\r?\n([\s\S]*?)^(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/mu.exec(text);
+  if (!match) return {};
+  try {
+    const parsed = parseYaml(match[1] ?? '');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
 }
 
 export type VaultHarnessOptions = {
@@ -137,13 +151,25 @@ export async function createObsidianVaultHarness(options: VaultHarnessOptions) {
   }
 
   const fileFor = (path: string) => ({ path, name: path.split('/').at(-1) ?? path, basename: path.replace(/\.[^.]+$/u, ''), extension: path.split('.').at(-1) ?? '', stat: { mtime: Date.now(), ctime: Date.now(), size: 0 }, children: undefined });
+  const markdownCaches = new Map<string, { frontmatter: Record<string, unknown> }>();
   let vaultFiles: any[] = [];
   async function refreshFiles() {
     const collected: any[] = [];
+    markdownCaches.clear();
     const walk = async (dir: string): Promise<void> => {
       const listing = await adapter.list(dir);
       for (const folder of listing.folders) await walk(folder);
-      for (const file of listing.files) collected.push(fileFor(file));
+      for (const file of listing.files) {
+        const entry = fileFor(file);
+        collected.push(entry);
+        if (entry.path.toLowerCase().endsWith('.md')) {
+          try {
+            markdownCaches.set(entry.path, { frontmatter: frontmatterFrom(await adapter.read(entry.path)) });
+          } catch {
+            // An unreadable note has no cache entry, so lookups fall back to reading the file.
+          }
+        }
+      }
     };
     await walk('');
     vaultFiles = collected.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
@@ -257,7 +283,7 @@ export async function createObsidianVaultHarness(options: VaultHarnessOptions) {
   const app: any = {
     vault,
     workspace,
-    metadataCache: { getFileCache: () => ({ frontmatter: {} }) },
+    metadataCache: { getFileCache: (file: any) => markdownCaches.get(file?.path) ?? null },
     setting: { open: () => undefined, openTabById: () => undefined }
   };
   const plugin: any = new module.exports();

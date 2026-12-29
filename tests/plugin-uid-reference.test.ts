@@ -311,6 +311,38 @@ describe('obsidian://obts handler', () => {
     expect(harness.notices.some((notice) => notice.includes('is not a text node'))).toBe(true);
   });
 
+  it('trusts the metadata cache for notes without a uid and reads only uncached notes', async () => {
+    const { harness } = await fixture();
+    const reads: string[] = [];
+    const originalRead = harness.app.vault.read;
+    harness.app.vault.read = async (file: any) => {
+      reads.push(file.path);
+      return await originalRead.call(harness.app.vault, file);
+    };
+    await harness.protocolHandlers.get('obts')!({ action: 'obts', uid: UID });
+    expect(harness.openedFiles).toEqual(['Notes/Addressed.md']);
+    expect(reads.filter((path) => path.endsWith('.md'))).toEqual([]);
+  });
+
+  it('reads a note that has no metadata cache entry yet', async () => {
+    const { harness } = await fixture();
+    const originalGetFileCache = harness.app.metadataCache.getFileCache;
+    harness.app.metadataCache.getFileCache = (file: any) => (
+      file.path === 'Notes/Addressed.md' ? null : originalGetFileCache(file)
+    );
+    await harness.protocolHandlers.get('obts')!({ action: 'obts', uid: UID });
+    expect(harness.openedFiles).toEqual(['Notes/Addressed.md']);
+  });
+
+  it('still reports a uid that several files share and opens the first', async () => {
+    const { root, harness } = await fixture();
+    await writeFile(join(root, 'Notes', 'Copy.md'), `---\nuid: ${UID}\n---\nbody\n`);
+    await harness.refreshFiles();
+    await harness.protocolHandlers.get('obts')!({ action: 'obts', uid: UID });
+    expect(harness.openedFiles).toEqual(['Notes/Addressed.md']);
+    expect(harness.notices).toContain('obts: 2 files share that uid. Opening Notes/Addressed.md.');
+  });
+
   it('opens the canvas a uid names and selects its nodes', async () => {
     const { canvas, selectedIds } = canvasWith([{ id: 'a1' }, { id: 'b2' }]);
     const { harness } = await fixture({

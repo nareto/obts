@@ -25123,9 +25123,10 @@ module.exports = class ObtsPlugin extends Plugin {
       const kind = uidFileKind(file.path);
       if (!kind) continue;
       if (kind === "md") {
-        const cached = typeof cache?.getFileCache === "function" ? cache.getFileCache(file)?.frontmatter?.uid : null;
-        if (typeof cached === "string" && cached.trim()) {
-          if (cached.trim() === uid) matches.push(file);
+        const metadata = typeof cache?.getFileCache === "function" ? cache.getFileCache(file) : null;
+        if (metadata) {
+          const cached = metadata.frontmatter?.uid;
+          if (typeof cached === "string" && cached.trim() === uid) matches.push(file);
           continue;
         }
         const content2 = await this.app.vault.read(file).catch(() => null);
