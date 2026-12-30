@@ -48,8 +48,8 @@ function parseManifest(bytes) {
   }
 }
 
-/** Writes the server's newer plugin into `directory` and returns its version, or null when there is none. */
-async function installPluginUpdate({ adapter, directory, id, runningVersion, serverUrl, request, sha256 }) {
+/** The server's plugin when it is newer than the running one, else null. Writes nothing. */
+async function fetchNewerPlugin({ id, runningVersion, serverUrl, request }) {
   const base = pluginDownloadBase(serverUrl);
   const download = async (name) => {
     const response = await request(`${base}/${name}`);
@@ -62,6 +62,17 @@ async function installPluginUpdate({ adapter, directory, id, runningVersion, ser
   const offered = SEMVER.exec(String(manifest?.version));
   if (manifest?.id !== id || !offered) throw new Error("The server sent an invalid plugin manifest.");
   if (compareVersions(offered, SEMVER.exec(runningVersion)) <= 0) return null;
+  return { version: manifest.version, manifestBytes, download };
+}
+
+/**
+ * Writes the server's newer plugin into `directory` and returns its version. Returns null when there
+ * is none, and false when `deferred` still says, after the download, that this is not the moment.
+ */
+async function installPluginUpdate({ adapter, directory, sha256, deferred, ...source }) {
+  const newer = await fetchNewerPlugin(source);
+  if (!newer) return null;
+  const { download, manifestBytes } = newer;
 
   const sums = new TextDecoder().decode(await download("SHA256SUMS")).split("\n");
   const files = new Map([
@@ -75,6 +86,8 @@ async function installPluginUpdate({ adapter, directory, id, runningVersion, ser
     }
   }
 
+  if (await deferred?.()) return false;
+
   const installed = new Map();
   for (const name of WRITE_ORDER) {
     const path = `${directory}/${name}`;
@@ -87,7 +100,7 @@ async function installPluginUpdate({ adapter, directory, id, runningVersion, ser
     for (const [path, bytes] of installed) await adapter.writeBinary(path, bytes).catch(() => undefined);
     throw error;
   }
-  return manifest.version;
+  return newer.version;
 }
 
-module.exports = { installPluginUpdate };
+module.exports = { fetchNewerPlugin, installPluginUpdate };

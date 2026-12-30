@@ -23492,7 +23492,7 @@ var require_selfUpdate = __commonJS({
         return null;
       }
     }
-    async function installPluginUpdate2({ adapter, directory, id, runningVersion, serverUrl, request, sha256: sha2562 }) {
+    async function fetchNewerPlugin2({ id, runningVersion, serverUrl, request }) {
       const base = pluginDownloadBase(serverUrl);
       const download = async (name) => {
         const response = await request(`${base}/${name}`);
@@ -23504,6 +23504,12 @@ var require_selfUpdate = __commonJS({
       const offered = SEMVER.exec(String(manifest?.version));
       if (manifest?.id !== id || !offered) throw new Error("The server sent an invalid plugin manifest.");
       if (compareVersions(offered, SEMVER.exec(runningVersion)) <= 0) return null;
+      return { version: manifest.version, manifestBytes, download };
+    }
+    async function installPluginUpdate2({ adapter, directory, sha256: sha2562, deferred, ...source }) {
+      const newer = await fetchNewerPlugin2(source);
+      if (!newer) return null;
+      const { download, manifestBytes } = newer;
       const sums = new TextDecoder().decode(await download("SHA256SUMS")).split("\n");
       const files = /* @__PURE__ */ new Map([
         ["main.js", await download("main.js")],
@@ -23515,6 +23521,7 @@ var require_selfUpdate = __commonJS({
           throw new Error("The download does not match the server's checksums. Try again.");
         }
       }
+      if (await deferred?.()) return false;
       const installed = /* @__PURE__ */ new Map();
       for (const name of WRITE_ORDER) {
         const path2 = `${directory}/${name}`;
@@ -23526,9 +23533,9 @@ var require_selfUpdate = __commonJS({
         for (const [path2, bytes] of installed) await adapter.writeBinary(path2, bytes).catch(() => void 0);
         throw error;
       }
-      return manifest.version;
+      return newer.version;
     }
-    module2.exports = { installPluginUpdate: installPluginUpdate2 };
+    module2.exports = { fetchNewerPlugin: fetchNewerPlugin2, installPluginUpdate: installPluginUpdate2 };
   }
 });
 
@@ -24307,7 +24314,7 @@ var { createDataAdapterFs, createPackIndexFs, createReadOverlayFs } = require_da
 var { installPathMutationGate } = require_path_mutation_gate();
 var { createByteBudget, runBoundedWork } = require_work_pool();
 var { blobSizeFromGit } = require_blob_size_reader();
-var { installPluginUpdate } = require_selfUpdate();
+var { fetchNewerPlugin, installPluginUpdate } = require_selfUpdate();
 var { createRootIgnorePolicy, MAX_ROOT_IGNORE_BYTES } = require_rootIgnore();
 var { findUnportablePaths, isRestrictedNamePlatform, segmentHasReservedCharacters } = require_namePortability();
 var {
@@ -24336,7 +24343,7 @@ var {
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.10.0";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.10.1";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -24445,6 +24452,10 @@ var UID_ASSIGN_DEBOUNCE_MS = 1e3;
 var UID_ASSIGN_DEFERRAL_MS = 2e3;
 var UID_ASSIGN_MAX_DEFERRALS = 5;
 var RECENTLY_APPLIED_MAX_PATHS = 2e4;
+var PLUGIN_UPDATE_STARTUP_DELAY_MS = 30 * 1e3;
+var PLUGIN_UPDATE_INTERVAL_MS = 60 * 60 * 1e3;
+var PLUGIN_UPDATE_FEEDBACK_DELAY_MS = 5 * 1e3;
+var PLUGIN_UPDATE_RETRY_MS = 60 * 1e3;
 var DIAGNOSTIC_CONSENT_VERSION = 2;
 var TROUBLESHOOTING_DEDUP_MS = 15 * 60 * 1e3;
 var DIAGNOSTIC_FAILURE_COOLDOWN_MS = 60 * 1e3;
@@ -24494,6 +24505,8 @@ module.exports = class ObtsPlugin extends Plugin {
     this.uidDeferrals = /* @__PURE__ */ new Map();
     this.uidIndex = /* @__PURE__ */ new Map();
     this.pluginCompatibilityNoticeKey = null;
+    this.pluginUpdateTimer = null;
+    this.pluginUpdateRunning = false;
     this.unloaded = false;
     this.lifecycleAbortController = new AbortController();
     this.queuedSyncTimer = null;
@@ -24742,6 +24755,7 @@ module.exports = class ObtsPlugin extends Plugin {
   startAfterLayoutReady() {
     if (this.unloaded || this.layoutStarted) return;
     this.layoutStarted = true;
+    this.schedulePluginUpdate(PLUGIN_UPDATE_STARTUP_DELAY_MS);
     const vault = this.app && this.app.vault;
     if (vault && typeof vault.getFiles === "function") {
       this.initialVaultPaths = new Set(vault.getFiles().map((entry) => entry && entry.path).filter((entryPath) => typeof entryPath === "string"));
@@ -25425,6 +25439,10 @@ module.exports = class ObtsPlugin extends Plugin {
       this.queuedSyncTimer = null;
     }
     this.clearStaleSettleTimer();
+    if (this.pluginUpdateTimer !== null) {
+      window.clearTimeout(this.pluginUpdateTimer);
+      this.pluginUpdateTimer = null;
+    }
     if (this.uidAssignmentTimer !== null) {
       window.clearTimeout(this.uidAssignmentTimer);
       this.uidAssignmentTimer = null;
@@ -25929,42 +25947,94 @@ module.exports = class ObtsPlugin extends Plugin {
       return;
     }
     this.pluginCompatibilityNoticeKey = noticeKey;
-    const prefix = compatibility.update_required ? "obts plugin update required" : "obts plugin update available";
-    const notice = new Notice(`${prefix}: ${compatibility.recommended_version}. `, 15e3);
+    this.schedulePluginUpdate(PLUGIN_UPDATE_FEEDBACK_DELAY_MS);
+    if (!compatibility.update_required) return;
+    const notice = new Notice(`obts plugin update required: ${compatibility.recommended_version}. `, 15e3);
     const element = notice.messageEl || notice.noticeEl;
     element?.createEl("button", { text: "Update" }).addEventListener("click", () => void this.updatePlugin());
   }
+  // Checks run only in a plugin whose layout became ready, never in the headless host.
+  schedulePluginUpdate(delay) {
+    if (!this.layoutStarted || this.unloaded) return;
+    if (this.pluginUpdateTimer !== null) window.clearTimeout(this.pluginUpdateTimer);
+    this.pluginUpdateTimer = window.setTimeout(() => {
+      this.pluginUpdateTimer = null;
+      void this.runAutomaticUpdate();
+    }, delay);
+  }
+  // The check reads the manifest alone and takes no lease: it must not block a sync or change the
+  // status bar. Failures stay silent, because a phone is often offline; the next check tries again.
+  async runAutomaticUpdate() {
+    if (this.pluginUpdateRunning) return;
+    this.pluginUpdateRunning = true;
+    let delay = PLUGIN_UPDATE_INTERVAL_MS;
+    try {
+      const newer = await fetchNewerPlugin(this.pluginUpdateSource());
+      if (newer && !installedPluginVersions().has(newer.version)) {
+        const deferred = () => this.pluginReloadWouldInterrupt();
+        const installed = this.operationAvailability() === "available" && !await deferred() && await this.installNewerPlugin("interval", deferred);
+        if (installed === false) delay = PLUGIN_UPDATE_RETRY_MS;
+      }
+    } catch {
+    } finally {
+      this.pluginUpdateRunning = false;
+    }
+    this.schedulePluginUpdate(delay);
+  }
+  // A reload would interrupt what the user is doing in the settings, a dialog or a setup.
+  async pluginReloadWouldInterrupt() {
+    if (this.unloaded || this.settingTab?.isVisible()) return true;
+    const activeWindowDocument = typeof activeDocument !== "undefined" && activeDocument || typeof document !== "undefined" && document;
+    if (activeWindowDocument?.querySelector?.(".modal-container")) return true;
+    try {
+      return Boolean(await this.client.readPendingOnboarding());
+    } catch {
+      return false;
+    }
+  }
+  // The button and the command: unlike the automatic update, every outcome is told.
+  async updatePlugin() {
+    try {
+      const installed = await this.installNewerPlugin("user");
+      if (installed === false) {
+        new Notice("obts: Another operation is running. Try the update again when the sync is finished.", 15e3);
+      } else if (installed === null) {
+        new Notice(`obts: The plugin is up to date (${PLUGIN_VERSION}).`);
+      }
+    } catch (error) {
+      new Notice(`obts: Plugin update failed. ${error instanceof Error ? error.message : error}`, 15e3);
+    }
+  }
+  pluginUpdateSource() {
+    return {
+      id: this.manifest.id,
+      runningVersion: PLUGIN_VERSION,
+      serverUrl: this.settings.serverUrl,
+      request: fetchWithTimeout
+    };
+  }
   // OBTS-SEC-PLUGIN-001. Only the operation lease, without ensureClientReady: the update has to work
   // when the client cannot start, the device is not paired or the server refuses this version.
-  async updatePlugin() {
-    if (!this.beginSync("Updating the plugin", "user")) {
-      new Notice("obts: Another operation is running. Try the update again when the sync is finished.", 15e3);
-      return;
-    }
+  // Returns false when it did not run now, otherwise what installPluginUpdate returned.
+  async installNewerPlugin(trigger, deferred) {
+    if (!this.beginSync("Updating the plugin", trigger)) return false;
     let version2 = null;
     let completed = false;
     try {
       version2 = await installPluginUpdate({
+        ...this.pluginUpdateSource(),
         adapter: this.app.vault.adapter,
         directory: this.manifest.dir || `${this.app.vault.configDir || ".obsidian"}/plugins/${this.manifest.id}`,
-        id: this.manifest.id,
-        runningVersion: PLUGIN_VERSION,
-        serverUrl: this.settings.serverUrl,
-        request: fetchWithTimeout,
-        sha256
+        sha256,
+        deferred
       });
+      if (version2) installedPluginVersions().add(version2);
       completed = true;
-    } catch (error) {
-      new Notice(`obts: Plugin update failed. ${error instanceof Error ? error.message : error}`, 15e3);
-      return;
     } finally {
       this.endSync(completed);
     }
-    if (version2 === null) {
-      new Notice(`obts: The plugin is up to date (${PLUGIN_VERSION}).`);
-      return;
-    }
-    await this.reloadPlugin(version2);
+    if (version2) await this.reloadPlugin(version2);
+    return version2;
   }
   // loadManifests, disablePlugin and enablePlugin are not in Obsidian's public API.
   async reloadPlugin(version2) {
@@ -38560,6 +38630,11 @@ var ObtsSettingTab = class extends PluginSettingTab {
     super(app, plugin);
     this.plugin = plugin;
     this.operationRefreshTimer = null;
+    this.shown = false;
+  }
+  // A redraw that finishes after the tab was closed leaves a detached container.
+  isVisible() {
+    return this.shown && this.containerEl.isConnected !== false;
   }
   clearOperationRefreshTimer() {
     if (this.operationRefreshTimer !== null) {
@@ -38568,9 +38643,11 @@ var ObtsSettingTab = class extends PluginSettingTab {
     }
   }
   hide() {
+    this.shown = false;
     this.clearOperationRefreshTimer();
   }
   async display() {
+    this.shown = true;
     this.clearOperationRefreshTimer();
     const { containerEl } = this;
     containerEl.empty();
@@ -40009,6 +40086,11 @@ async function waitForMobileBrowserReturn(signals = []) {
     for (const signal of signals) signal.addEventListener("abort", onAbort, { once: true });
     timer = window.setTimeout(() => finish(!signals.some((signal) => signal.aborted)), 1500);
   });
+}
+function installedPluginVersions() {
+  const key = "__obtsInstalledPluginVersions";
+  if (!globalThis[key]) globalThis[key] = /* @__PURE__ */ new Set();
+  return globalThis[key];
 }
 function operationRegistry() {
   const key = "__obtsOperationRegistry";

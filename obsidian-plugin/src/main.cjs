@@ -14,7 +14,7 @@ const { createDataAdapterFs, createPackIndexFs, createReadOverlayFs } = require(
 const { installPathMutationGate } = require("./path-mutation-gate.cjs");
 const { createByteBudget, runBoundedWork } = require("./work-pool.cjs");
 const { blobSizeFromGit } = require("./blob-size-reader.cjs");
-const { installPluginUpdate } = require("./selfUpdate.cjs");
+const { fetchNewerPlugin, installPluginUpdate } = require("./selfUpdate.cjs");
 const { createRootIgnorePolicy, MAX_ROOT_IGNORE_BYTES } = require("../../src/shared/rootIgnore.cjs");
 const { findUnportablePaths, isRestrictedNamePlatform, segmentHasReservedCharacters } = require("../../src/shared/namePortability.cjs");
 const {
@@ -198,6 +198,11 @@ const UID_ASSIGN_MAX_DEFERRALS = 5;
 // Applied paths are remembered for the session: desktop watcher events for them
 // can land after the apply released the vault.
 const RECENTLY_APPLIED_MAX_PATHS = 20000;
+// OBTS-SEC-PLUGIN-001: the automatic plugin update. The first check leaves startup recovery its turn.
+const PLUGIN_UPDATE_STARTUP_DELAY_MS = 30 * 1000;
+const PLUGIN_UPDATE_INTERVAL_MS = 60 * 60 * 1000;
+const PLUGIN_UPDATE_FEEDBACK_DELAY_MS = 5 * 1000;
+const PLUGIN_UPDATE_RETRY_MS = 60 * 1000;
 const DIAGNOSTIC_CONSENT_VERSION = 2;
 const TROUBLESHOOTING_DEDUP_MS = 15 * 60 * 1000;
 const DIAGNOSTIC_FAILURE_COOLDOWN_MS = 60 * 1000;
@@ -266,6 +271,8 @@ module.exports = class ObtsPlugin extends Plugin {
     // uid -> path for obsidian://obts links resolved in this session.
     this.uidIndex = new Map();
     this.pluginCompatibilityNoticeKey = null;
+    this.pluginUpdateTimer = null;
+    this.pluginUpdateRunning = false;
     this.unloaded = false;
     this.lifecycleAbortController = new AbortController();
     this.queuedSyncTimer = null;
@@ -548,6 +555,7 @@ module.exports = class ObtsPlugin extends Plugin {
   startAfterLayoutReady() {
     if (this.unloaded || this.layoutStarted) return;
     this.layoutStarted = true;
+    this.schedulePluginUpdate(PLUGIN_UPDATE_STARTUP_DELAY_MS);
     // Obsidian can also emit `create` for files already in the vault at startup;
     // only a path outside this snapshot (or deleted since) was created here.
     const vault = this.app && this.app.vault;
@@ -1306,6 +1314,10 @@ module.exports = class ObtsPlugin extends Plugin {
       this.queuedSyncTimer = null;
     }
     this.clearStaleSettleTimer();
+    if (this.pluginUpdateTimer !== null) {
+      window.clearTimeout(this.pluginUpdateTimer);
+      this.pluginUpdateTimer = null;
+    }
     if (this.uidAssignmentTimer !== null) {
       window.clearTimeout(this.uidAssignmentTimer);
       this.uidAssignmentTimer = null;
@@ -1894,44 +1906,105 @@ module.exports = class ObtsPlugin extends Plugin {
       return;
     }
     this.pluginCompatibilityNoticeKey = noticeKey;
-    const prefix = compatibility.update_required ? "obts plugin update required" : "obts plugin update available";
-    const notice = new Notice(`${prefix}: ${compatibility.recommended_version}. `, 15000);
+    this.schedulePluginUpdate(PLUGIN_UPDATE_FEEDBACK_DELAY_MS);
+    // Any other update installs itself, so only a required one is announced.
+    if (!compatibility.update_required) return;
+    const notice = new Notice(`obts plugin update required: ${compatibility.recommended_version}. `, 15000);
     // The headless host's notices have no element to put a button on.
     const element = notice.messageEl || notice.noticeEl;
     element?.createEl("button", { text: "Update" }).addEventListener("click", () => void this.updatePlugin());
   }
 
+  // Checks run only in a plugin whose layout became ready, never in the headless host.
+  schedulePluginUpdate(delay) {
+    if (!this.layoutStarted || this.unloaded) return;
+    if (this.pluginUpdateTimer !== null) window.clearTimeout(this.pluginUpdateTimer);
+    this.pluginUpdateTimer = window.setTimeout(() => {
+      this.pluginUpdateTimer = null;
+      void this.runAutomaticUpdate();
+    }, delay);
+  }
+
+  // The check reads the manifest alone and takes no lease: it must not block a sync or change the
+  // status bar. Failures stay silent, because a phone is often offline; the next check tries again.
+  async runAutomaticUpdate() {
+    if (this.pluginUpdateRunning) return;
+    this.pluginUpdateRunning = true;
+    let delay = PLUGIN_UPDATE_INTERVAL_MS;
+    try {
+      const newer = await fetchNewerPlugin(this.pluginUpdateSource());
+      if (newer && !installedPluginVersions().has(newer.version)) {
+        const deferred = () => this.pluginReloadWouldInterrupt();
+        const installed = this.operationAvailability() === "available" && !await deferred()
+          && await this.installNewerPlugin("interval", deferred);
+        if (installed === false) delay = PLUGIN_UPDATE_RETRY_MS;
+      }
+    } catch {
+      // Silent, see above.
+    } finally {
+      this.pluginUpdateRunning = false;
+    }
+    this.schedulePluginUpdate(delay);
+  }
+
+  // A reload would interrupt what the user is doing in the settings, a dialog or a setup.
+  async pluginReloadWouldInterrupt() {
+    if (this.unloaded || this.settingTab?.isVisible()) return true;
+    const activeWindowDocument = typeof activeDocument !== "undefined" && activeDocument
+      || typeof document !== "undefined" && document;
+    if (activeWindowDocument?.querySelector?.(".modal-container")) return true;
+    try {
+      return Boolean(await this.client.readPendingOnboarding());
+    } catch {
+      return false;
+    }
+  }
+
+  // The button and the command: unlike the automatic update, every outcome is told.
+  async updatePlugin() {
+    try {
+      const installed = await this.installNewerPlugin("user");
+      if (installed === false) {
+        new Notice("obts: Another operation is running. Try the update again when the sync is finished.", 15000);
+      } else if (installed === null) {
+        new Notice(`obts: The plugin is up to date (${PLUGIN_VERSION}).`);
+      }
+    } catch (error) {
+      new Notice(`obts: Plugin update failed. ${error instanceof Error ? error.message : error}`, 15000);
+    }
+  }
+
+  pluginUpdateSource() {
+    return {
+      id: this.manifest.id,
+      runningVersion: PLUGIN_VERSION,
+      serverUrl: this.settings.serverUrl,
+      request: fetchWithTimeout
+    };
+  }
+
   // OBTS-SEC-PLUGIN-001. Only the operation lease, without ensureClientReady: the update has to work
   // when the client cannot start, the device is not paired or the server refuses this version.
-  async updatePlugin() {
-    if (!this.beginSync("Updating the plugin", "user")) {
-      new Notice("obts: Another operation is running. Try the update again when the sync is finished.", 15000);
-      return;
-    }
+  // Returns false when it did not run now, otherwise what installPluginUpdate returned.
+  async installNewerPlugin(trigger, deferred) {
+    if (!this.beginSync("Updating the plugin", trigger)) return false;
     let version = null;
     let completed = false;
     try {
       version = await installPluginUpdate({
+        ...this.pluginUpdateSource(),
         adapter: this.app.vault.adapter,
         directory: this.manifest.dir || `${this.app.vault.configDir || ".obsidian"}/plugins/${this.manifest.id}`,
-        id: this.manifest.id,
-        runningVersion: PLUGIN_VERSION,
-        serverUrl: this.settings.serverUrl,
-        request: fetchWithTimeout,
-        sha256
+        sha256,
+        deferred
       });
+      if (version) installedPluginVersions().add(version);
       completed = true;
-    } catch (error) {
-      new Notice(`obts: Plugin update failed. ${error instanceof Error ? error.message : error}`, 15000);
-      return;
     } finally {
       this.endSync(completed);
     }
-    if (version === null) {
-      new Notice(`obts: The plugin is up to date (${PLUGIN_VERSION}).`);
-      return;
-    }
-    await this.reloadPlugin(version);
+    if (version) await this.reloadPlugin(version);
+    return version;
   }
 
   // loadManifests, disablePlugin and enablePlugin are not in Obsidian's public API.
@@ -16090,6 +16163,12 @@ class ObtsSettingTab extends PluginSettingTab {
     super(app, plugin);
     this.plugin = plugin;
     this.operationRefreshTimer = null;
+    this.shown = false;
+  }
+
+  // A redraw that finishes after the tab was closed leaves a detached container.
+  isVisible() {
+    return this.shown && this.containerEl.isConnected !== false;
   }
 
   clearOperationRefreshTimer() {
@@ -16100,10 +16179,12 @@ class ObtsSettingTab extends PluginSettingTab {
   }
 
   hide() {
+    this.shown = false;
     this.clearOperationRefreshTimer();
   }
 
   async display() {
+    this.shown = true;
     this.clearOperationRefreshTimer();
     const { containerEl } = this;
     containerEl.empty();
@@ -18127,6 +18208,14 @@ async function waitForMobileBrowserReturn(signals = []) {
     for (const signal of signals) signal.addEventListener("abort", onAbort, { once: true });
     timer = window.setTimeout(() => finish(!signals.some((signal) => signal.aborted)), 1500);
   });
+}
+
+// Versions installed in this Obsidian session, kept across plugin reloads: a reload that did not take
+// effect must not install the same version again and again.
+function installedPluginVersions() {
+  const key = "__obtsInstalledPluginVersions";
+  if (!globalThis[key]) globalThis[key] = new Set();
+  return globalThis[key];
 }
 
 function operationRegistry() {

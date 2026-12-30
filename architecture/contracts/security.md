@@ -63,7 +63,11 @@ An image upload URL (OBTS-BRG-IMG-001) is a bearer capability and the only Bridg
 
 The server offers its own build of the plugin: `main.js`, `manifest.json` and `styles.css` under `/plugin/` with their `SHA256SUMS`, an install page at `/install` and a shell installer at `/install.sh`. These files are public code. They are served without authentication, carry no account or vault data, and are never cacheable, so that a cache cannot pair an old file with new checksums.
 
-An update runs only on the user's action, downloads only from the configured server, only over HTTPS or from a loopback address, verifies all three plugin files against the served checksums before writing any of them, and never downgrades. Installers verify the same checksums. Installers and updates write the manifest last and leave an existing `data.json`, the device's own settings, unchanged.
+Updates run automatically or on the user's action, with the same checks: an update downloads only from the configured server, only over HTTPS or from a loopback address, verifies all three plugin files against the served checksums before writing any of them, and never downgrades. Installers verify the same checksums. Installers and updates write the manifest last and leave an existing `data.json`, the device's own settings, unchanged.
+
+The automatic update belongs to the Obsidian plugin; a headless client never updates itself. It checks after startup, then hourly and when the server reports a newer version. A check reads the manifest alone and takes no operation lease, so it needs neither a ready nor a paired client and blocks no synchronization. An install waits while an operation holds the lease, a setup of the device is pending, or the settings or a dialog are open, because the reload would interrupt them. A version installed once in an Obsidian session is not installed automatically again, so a reload that did not take effect cannot loop. A failed automatic check or install is silent and is tried again.
+
+A device therefore runs whatever plugin version its configured server offers: a faulty release reaches every running device within about an hour.
 
 The checksums protect against damaged or mixed files. They do not protect against a hostile server, because files and checksums come from the same place: a device that installs or updates from a server runs the code that server provides.
 

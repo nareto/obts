@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { PLUGIN_VERSION } from '../obsidian-plugin/src/version.js';
+import { ObtsPluginClient } from '../src/client/core.js';
 import { mobileHarness, UiElement, waitUntil } from './helpers/mobileOnboardingHarness.js';
 
 const SERVER = 'https://obts.example.com';
@@ -13,9 +14,14 @@ const DIRECTORY = '.obsidian/plugins/obts';
 const DATA = '{"serverUrl":"https://obts.example.com","deviceName":"Desk"}';
 const [major, minor] = PLUGIN_VERSION.split('.').map(Number) as [number, number];
 const NEWER = `${major}.${minor + 1}.0`;
+const HOUR = 60 * 60 * 1000;
+const UPDATED = `obts: Plugin updated to ${NEWER}.`;
+const RESTART = 'obts: Restart Obsidian to finish the plugin update.';
 const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
@@ -33,9 +39,11 @@ function release(version: string, id = 'obts'): Record<string, string> {
 async function fixture(served: Record<string, string> = release(NEWER)) {
   const root = await mkdtemp(join(tmpdir(), 'obts-self-update-'));
   const requests: string[] = [];
+  const hooks = { requested: (_url: string): void => undefined };
   const client = await mobileHarness(root, SERVER, {
     request: async (request) => {
       requests.push(request.url);
+      hooks.requested(request.url);
       const body = served[new URL(request.url).pathname.replace('/plugin/', '')];
       const bytes = new TextEncoder().encode(body ?? '');
       return { status: body === undefined ? 404 : 200, headers: {}, arrayBuffer: bytes.buffer, text: body ?? '' };
@@ -62,8 +70,242 @@ async function fixture(served: Record<string, string> = release(NEWER)) {
     enablePlugin: async (id: string) => { reload.push(`enable ${id}`); }
   };
   const read = async (name: string) => await readFile(join(root, DIRECTORY, name), 'utf8');
-  return { ...client, root, served, writes, reload, read, urls: requests };
+  return { ...client, root, served, writes, reload, read, hooks, urls: requests };
 }
+
+/** Starts the plugin's automatic checks on fake timers; `pass` runs the clock and settles the checks it started. */
+async function automatic(client: Awaited<ReturnType<typeof fixture>>) {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  const runs = vi.spyOn(client.plugin, 'runAutomaticUpdate');
+  client.plugin.startAfterLayoutReady();
+  return {
+    runs,
+    async pass(milliseconds: number) {
+      await vi.advanceTimersByTimeAsync(milliseconds);
+      await Promise.all(runs.mock.results.map((result) => result.value));
+    }
+  };
+}
+
+describe('automatic plugin update', () => {
+  it('installs a newer version 30 seconds after the layout is ready, without user action', async () => {
+    const client = await fixture();
+    const clock = await automatic(client);
+    await clock.pass(29_999);
+    expect(client.urls).toEqual([]);
+    await clock.pass(1);
+    expect(client.writes).toEqual([`${DIRECTORY}/main.js`, `${DIRECTORY}/styles.css`, `${DIRECTORY}/manifest.json`]);
+    expect(await client.read('main.js')).toBe(client.served['main.js']);
+    expect(client.reload).toEqual(['loadManifests', 'disable obts (available)', 'enable obts']);
+    expect(client.notices).toEqual([UPDATED]);
+  });
+
+  it('checks once an hour with the manifest alone, taking no lease when there is nothing newer', async () => {
+    const client = await fixture(release(PLUGIN_VERSION));
+    const lease = vi.spyOn(client.plugin, 'beginSync');
+    const status = vi.spyOn(client.plugin, 'setStatus');
+    const clock = await automatic(client);
+    await clock.pass(30_000);
+    expect(client.urls).toEqual([`${SERVER}/plugin/manifest.json`]);
+    await clock.pass(HOUR - 1);
+    expect(client.urls).toHaveLength(1);
+    await clock.pass(1);
+    expect(client.urls).toEqual([`${SERVER}/plugin/manifest.json`, `${SERVER}/plugin/manifest.json`]);
+    expect(lease).not.toHaveBeenCalled();
+    expect(status).not.toHaveBeenCalled();
+    expect(client.notices).toEqual([]);
+    await expectUntouched(client);
+  });
+
+  it('installs on a device that is not paired and whose client is not ready', async () => {
+    const client = await fixture();
+    const clock = await automatic(client);
+    client.plugin.clientReady = false;
+    const initialize = vi.spyOn(client.core, 'initialize').mockRejectedValue(new Error('cannot start'));
+    await clock.pass(30_000);
+    expect(initialize).not.toHaveBeenCalled();
+    expect(client.notices).toEqual([UPDATED]);
+  });
+
+  type Fixture = Awaited<ReturnType<typeof fixture>>;
+  const modal = { querySelector: (selector: string) => selector === '.modal-container' ? {} : null };
+  it.each<[string, (client: Fixture) => Promise<() => void>]>([
+    ['the operation lease is busy', async (client) => {
+      expect(client.plugin.beginSync('Sync now', 'user')).toBe(true);
+      return () => client.plugin.endSync(true);
+    }],
+    ['a setup is pending', async (client) => {
+      const pending = vi.spyOn(client.core, 'readPendingOnboarding').mockResolvedValue({ journal: { stage: 'approved' } });
+      return () => { pending.mockResolvedValue(null); };
+    }],
+    ['the settings tab is visible', async (client) => {
+      client.plugin.settingTab.containerEl = new UiElement();
+      await client.plugin.settingTab.display();
+      return () => client.plugin.settingTab.hide();
+    }],
+    ['a modal is open', async (client) => {
+      (client.context as any).document.querySelector = modal.querySelector;
+      return () => { (client.context as any).document.querySelector = () => null; };
+    }],
+    ['a modal is open in the active window', async (client) => {
+      (client.context as any).activeDocument = { ...modal };
+      return () => { (client.context as any).activeDocument.querySelector = () => null; };
+    }]
+  ])('waits while %s and installs a minute after it ends', async (_case, block) => {
+    const client = await fixture();
+    const unblock = await block(client);
+    const clock = await automatic(client);
+    await clock.pass(30_000);
+    await clock.pass(60_000);
+    expect(client.urls).toEqual([`${SERVER}/plugin/manifest.json`, `${SERVER}/plugin/manifest.json`]);
+    expect(client.writes).toEqual([]);
+    expect(client.reload).toEqual([]);
+    expect(client.notices).toEqual([]);
+    unblock();
+    await clock.pass(60_000);
+    expect(client.notices).toEqual([UPDATED]);
+  });
+
+  it('writes nothing when a modal opens while it downloads', async () => {
+    const client = await fixture();
+    client.hooks.requested = (url) => {
+      if (url.endsWith('/main.js')) (client.context as any).activeDocument = modal;
+    };
+    const clock = await automatic(client);
+    await clock.pass(30_000);
+    expect(client.urls).toContain(`${SERVER}/plugin/main.js`);
+    await expectUntouched(client);
+    client.hooks.requested = () => undefined;
+    (client.context as any).activeDocument = undefined;
+    await clock.pass(60_000);
+    expect(client.notices).toEqual([UPDATED]);
+  });
+
+  it('treats an unreadable setup as none pending', async () => {
+    const client = await fixture();
+    vi.spyOn(client.core, 'readPendingOnboarding').mockRejectedValue(new Error('unreadable journal'));
+    const clock = await automatic(client);
+    await clock.pass(30_000);
+    expect(client.notices).toEqual([UPDATED]);
+  });
+
+  it.each(['manifest.json', 'main.js'])('shows nothing when %s cannot be downloaded and succeeds at a later check', async (name) => {
+    const client = await fixture();
+    const body = client.served[name]!;
+    delete client.served[name];
+    const clock = await automatic(client);
+    await clock.pass(30_000);
+    await clock.pass(HOUR - 1);
+    expect(client.notices).toEqual([]);
+    await expectUntouched(client);
+    client.served[name] = body;
+    await clock.pass(1);
+    expect(client.notices).toEqual([UPDATED]);
+  });
+
+  it('does not install a version again when Obsidian could not reload it, also after a reload of the plugin', async () => {
+    const client = await fixture();
+    delete client.plugin.app.plugins.enablePlugin;
+    const clock = await automatic(client);
+    await clock.pass(30_000);
+    await clock.pass(HOUR);
+    expect(client.writes).toHaveLength(3);
+    expect(client.notices).toEqual([RESTART]);
+
+    // A reload that did not take: a new instance of the old version in the same Obsidian session.
+    client.plugin.onunload();
+    const second = new (client.context as any).module.exports();
+    second.app = client.plugin.app;
+    await second.onload();
+    const runs = vi.spyOn(second, 'runAutomaticUpdate');
+    second.startAfterLayoutReady();
+    client.urls.length = 0;
+    await vi.advanceTimersByTimeAsync(30_000);
+    await Promise.all(runs.mock.results.map((result) => result.value));
+    expect(client.urls.filter((url) => url.includes('/plugin/'))).toEqual([`${SERVER}/plugin/manifest.json`]);
+    expect(client.writes).toHaveLength(3);
+    second.onunload();
+  });
+
+  it('does not reinstall what the button installed when the reload was unavailable', async () => {
+    const client = await fixture();
+    delete client.plugin.app.plugins.enablePlugin;
+    await client.plugin.updatePlugin();
+    const clock = await automatic(client);
+    await clock.pass(30_000);
+    expect(client.writes).toHaveLength(3);
+    expect(client.notices).toEqual([RESTART]);
+  });
+
+  it('checks 5 seconds after the server reports a newer version, once per version', async () => {
+    const client = await fixture(release(PLUGIN_VERSION));
+    const clock = await automatic(client);
+    await clock.pass(30_000);
+    client.urls.length = 0;
+    const compatibility = { update_available: true, update_required: false, recommended_version: NEWER };
+    client.plugin.handlePluginCompatibility(compatibility);
+    await clock.pass(4_999);
+    expect(client.urls).toEqual([]);
+    await clock.pass(1);
+    expect(client.urls).toEqual([`${SERVER}/plugin/manifest.json`]);
+    client.plugin.handlePluginCompatibility(compatibility);
+    await clock.pass(5_000);
+    expect(client.urls).toHaveLength(1);
+
+    Object.assign(client.served, release(NEWER));
+    client.plugin.handlePluginCompatibility({ ...compatibility, update_required: true });
+    await clock.pass(5_000);
+    expect(client.notices).toContain(UPDATED);
+  });
+
+  it('starts no check before the layout is ready', async () => {
+    const client = await fixture();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    client.plugin.handlePluginCompatibility({ update_available: true, update_required: false, recommended_version: NEWER });
+    await vi.advanceTimersByTimeAsync(2 * HOUR);
+    expect(client.urls).toEqual([]);
+  });
+
+  it('stops when the plugin is unloaded, also during a download', async () => {
+    const client = await fixture();
+    client.hooks.requested = (url) => {
+      if (url.endsWith('/main.js')) client.plugin.onunload();
+    };
+    const clock = await automatic(client);
+    await clock.pass(30_000);
+    expect(client.writes).toEqual([]);
+    expect(client.reload).toEqual([]);
+    client.urls.length = 0;
+    client.plugin.handlePluginCompatibility({ update_available: true, update_required: false, recommended_version: NEWER });
+    await clock.pass(2 * HOUR);
+    expect(client.urls).toEqual([]);
+  });
+
+  it('cancels the pending check on unload', async () => {
+    const client = await fixture();
+    const clock = await automatic(client);
+    client.plugin.onunload();
+    await clock.pass(2 * HOUR);
+    expect(clock.runs).not.toHaveBeenCalled();
+    expect(client.urls).toEqual([]);
+  });
+
+  it('is never started by the headless client', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'obts-self-update-headless-'));
+    // Before the client exists, so that no timer of its construction escapes the fake clock.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const headless = new ObtsPluginClient(root, { serverUrl: SERVER, deviceName: 'Headless' });
+    cleanups.push(async () => {
+      headless.stopDeviceStatusReports();
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    });
+    const requests = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    await headless.initialize();
+    (headless.client as any).plugin.handlePluginCompatibility({ update_available: true, update_required: false, recommended_version: NEWER });
+    await vi.advanceTimersByTimeAsync(2 * HOUR);
+    expect(requests).not.toHaveBeenCalled();
+  });
+});
 
 async function expectUntouched(client: Awaited<ReturnType<typeof fixture>>) {
   expect(client.writes).toEqual([]);
@@ -198,7 +440,7 @@ describe('plugin update from the server', () => {
     }
   });
 
-  it('offers the update as a command, a settings row before pairing and a button on the version notice', async () => {
+  it('offers the update as a command, a settings row before pairing and a button on the required-version notice', async () => {
     const client = await fixture();
     expect(client.commands.has('obts-update-plugin')).toBe(true);
     expect(client.commands.has('obts-update-plugin-via-brat')).toBe(false);
@@ -222,9 +464,12 @@ describe('plugin update from the server', () => {
     Object.defineProperty(obsidian.Notice.prototype, 'noticeEl', {
       value: { createEl: (_tag: string, options: { text: string }) => { expect(options.text).toBe('Update'); return button; } }
     });
-    const compatibility = { update_available: true, update_required: false, recommended_version: NEWER };
-    client.plugin.handlePluginCompatibility(compatibility);
-    client.plugin.handlePluginCompatibility(compatibility);
+    // An update that is not required installs itself, so nothing is announced.
+    client.plugin.handlePluginCompatibility({ update_available: true, update_required: false, recommended_version: NEWER });
+    expect(client.notices).toEqual([]);
+    const required = { update_available: true, update_required: true, recommended_version: NEWER };
+    client.plugin.handlePluginCompatibility(required);
+    client.plugin.handlePluginCompatibility(required);
     expect(client.notices.filter((notice) => notice.includes(NEWER))).toHaveLength(1);
     press();
     expect(update).toHaveBeenCalledTimes(3);

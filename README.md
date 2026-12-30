@@ -113,9 +113,11 @@ Then connect the vault:
 5. If merge submission creates a conflict, open the dashboard from the plugin, resolve the conflict, return to the same plugin screen, and choose **Check resolution**. Do not submit the merge again.
 6. Connect a second copied vault and complete the [manual smoke test](docs/phase3-smoke-test.md) before using primary data.
 
-**Update the plugin** with the **Update** button in the **Plugin version** row of the obts settings, or with the **Update plugin** command. It downloads the server's version over HTTPS (plain HTTP only on `localhost`), verifies it and reloads the plugin; if Obsidian cannot reload it, restart Obsidian. An update never downgrades.
+**Updates install themselves.** The plugin checks its server shortly after Obsidian starts, then once an hour, and when the server reports a newer version. It downloads that version over HTTPS (plain HTTP only on `localhost`), verifies it and reloads itself. It waits while a sync runs, a setup is unfinished, or the settings or a dialog are open, and it never downgrades. If Obsidian cannot reload the plugin, restart Obsidian. To update at once, use the **Update** button in the **Plugin version** row of the obts settings or the **Update plugin** command.
 
-The server reports minimum and recommended plugin versions. Compatible older clients continue syncing and receive an update notice with an **Update** button; clients below the minimum are blocked until they are updated.
+A device therefore runs whatever plugin version its server offers: a faulty release reaches every running device within about an hour. The install page or script repairs a device whose plugin no longer loads, once the server offers a working version.
+
+The server reports minimum and recommended plugin versions. Compatible older clients continue syncing while they update; clients below the minimum are blocked until they are updated, and show a notice with an **Update** button.
 
 Plugin commands include:
 
