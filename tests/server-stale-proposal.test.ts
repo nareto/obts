@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parse as parseYaml } from 'yaml';
 
 import { createObtsServer, type ObtsServer } from '../src/server/app.js';
 import { hashToken, type AuthenticatedDevice } from '../src/server/authService.js';
@@ -1784,5 +1785,105 @@ describe('canonical integration fast-forward', () => {
     });
     const auth = await restarted.auth.authenticateDevice(`Bearer ${f.token}`, f.auth.vault.vault_id);
     expect(await restarted.sync.pushDeviceCommit(auth, request.manifest, request.pack)).toMatchObject({ main: target });
+  });
+});
+
+describe('OBTS-SYNC-FORMAT-001: a format-only rewrite is not an edit', () => {
+  const canvas = (text: string, color?: string) => ({
+    nodes: [
+      { id: 'n1', type: 'text', x: 0, y: 0, width: 240, height: 120, text },
+      { id: 'n2', type: 'text', x: 300, y: 0, width: 240, height: 120, text: 'still', ...(color ? { color } : {}) }
+    ],
+    edges: [{ id: 'e1', fromNode: 'n1', fromSide: 'right', toNode: 'n2', toSide: 'left' }]
+  });
+  const kinds = [
+    {
+      kind: 'Canvas', path: 'board.canvas',
+      // The two sides write the same value with other whitespace and key order.
+      main: (text: string) => `${JSON.stringify(canvas(text))}\n`,
+      device: (text: string, extra?: string) => {
+        const { nodes, edges } = canvas(text, extra);
+        return JSON.stringify({ edges, nodes }, null, '\t');
+      },
+      parse: (text: string): unknown => JSON.parse(text),
+      merged: (text: string, extra: string): unknown => canvas(text, extra)
+    },
+    {
+      kind: 'Bases', path: 'library.base',
+      main: (text: string) => `{formulas: {score: "${text}", other: "1"}, views: [{type: table, name: Notes}]}\n`,
+      device: (text: string, extra?: string) =>
+        `views:\n    - name: Notes\n      type: table\nformulas:\n    other: "${extra ?? '1'}"\n    score: "${text}"\n`,
+      parse: (text: string): unknown => parseYaml(text),
+      merged: (text: string, extra: string): unknown =>
+        ({ formulas: { score: text, other: extra }, views: [{ type: 'table', name: 'Notes' }] })
+    }
+  ];
+
+  it.each(kinds)('$kind: takes the device bytes when main and the device differ only in format', async ({ path, main, device }) => {
+    const f = await fixture({ [path]: main('v1') });
+    const c = await commit(f, f.m0, { [path]: main('v2') });
+    await setMain(f, c);
+    const result = await push(f, await commit(f, c, { [path]: device('v2') }));
+    if (result.status !== 'merged') throw new Error(`Unexpected integration result: ${result.status}`);
+    expect(await blob(f, result.main, path)).toBe(device('v2'));
+  });
+
+  it.each(kinds)('$kind: keeps main\'s bytes when the device only reformatted the base', async ({ path, main, device }) => {
+    const f = await fixture({ [path]: main('v1') });
+    const c = await commit(f, f.m0, { [path]: main('v2') });
+    await setMain(f, c);
+    const result = await push(f, await commit(f, f.m0, { [path]: device('v1') }));
+    if (result.status !== 'merged') throw new Error(`Unexpected integration result: ${result.status}`);
+    expect(await blob(f, result.main, path)).toBe(main('v2'));
+  });
+
+  // Main went v1, v2, v3. The device has v2, and its proposal still declares v1.
+  it.each(kinds)('$kind: keeps main when the device only reformatted the natural base under an older declared base', async ({ path, main, device }) => {
+    const f = await fixture({ [path]: main('v1') });
+    const k = await commit(f, f.m0, { [path]: main('v2') });
+    const c = await commit(f, k, { [path]: main('v3') });
+    await setMain(f, c);
+    const result = await push(f, await commit(f, k, { [path]: device('v2') }), f.m0);
+    if (result.status !== 'merged') throw new Error(`Unexpected integration result: ${result.status}`);
+    expect(await blob(f, result.main, path)).toBe(main('v3'));
+  });
+
+  it.each(kinds)('$kind: still conflicts when the device edited the same field under an older declared base', async ({ path, main, device }) => {
+    const f = await fixture({ [path]: main('v1') });
+    const k = await commit(f, f.m0, { [path]: main('v2') });
+    const c = await commit(f, k, { [path]: main('v3') });
+    await setMain(f, c);
+    await expectConflict(f, await push(f, await commit(f, k, { [path]: device('mine') }), f.m0), c);
+  });
+
+  // The merge writes an empty map back when one side dropped it.
+  it('Bases: takes the device bytes when the device only dropped an empty map', async () => {
+    const path = 'library.base';
+    const views = (name: string) => `views:\n  - type: table\n    name: ${name}\n`;
+    const f = await fixture({ [path]: `${views('v1')}formulas: {}\n` });
+    const c = await commit(f, f.m0, { [path]: `${views('v2')}formulas: {}\n` });
+    await setMain(f, c);
+    const result = await push(f, await commit(f, c, { [path]: views('v2') }));
+    if (result.status !== 'merged') throw new Error(`Unexpected integration result: ${result.status}`);
+    expect(await blob(f, result.main, path)).toBe(views('v2'));
+  });
+
+  it('Bases: still conflicts when the device changed one non-finite number to another', async () => {
+    const path = 'library.base';
+    const base = (limit: string) => `limit: ${limit}\n`;
+    const f = await fixture({ [path]: base('1') });
+    const k = await commit(f, f.m0, { [path]: base('.inf') });
+    const c = await commit(f, k, { [path]: base('5') });
+    await setMain(f, c);
+    await expectConflict(f, await push(f, await commit(f, k, { [path]: base('.nan') }), f.m0), c);
+  });
+
+  it.each(kinds)('$kind: writes the server format when both sides changed the content', async ({ path, main, device, parse, merged }) => {
+    const f = await fixture({ [path]: main('v1') });
+    const c = await commit(f, f.m0, { [path]: main('v2') });
+    await setMain(f, c);
+    const result = await push(f, await commit(f, f.m0, { [path]: device('v1', '2') }));
+    if (result.status !== 'merged') throw new Error(`Unexpected integration result: ${result.status}`);
+    expect(parse(await blob(f, result.main, path))).toEqual(merged('v2', '2'));
   });
 });

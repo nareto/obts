@@ -5641,3 +5641,55 @@ describe('a file that changes while a sync reads the vault for a pending rename'
     expect(f.core.plugin.syncQueued).toBe(true);
   });
 });
+
+// OBTS-SYNC-FORMAT-001: Obsidian writes an open canvas again in its own format
+// after every apply. The server's merge must keep those bytes, or the device
+// uploads the same content for as long as the canvas stays open and its base
+// never moves past the first version.
+describe('a canvas the device reformats after every apply', () => {
+  const path = 'board.canvas';
+  const value = (text: string) => ({ nodes: [{ id: 'n1', type: 'text', x: 0, y: 0, width: 240, height: 120, text }], edges: [] });
+  const bridgeFormat = (text: string) => `${JSON.stringify(value(text))}\n`;
+  const obsidianFormat = (text: string) => JSON.stringify(value(text), null, '\t');
+
+  it('settles after one upload, and a later remote edit does not conflict', async () => {
+    const f = await fixture();
+    const disk = async () => await readFile(join(f.dir, path), 'utf8');
+    const save = async (text: string) => {
+      await f.core.adapter.write(path, text);
+      await f.plugin.recordLocalChangeHint([path]);
+    };
+    /** Syncs like the app with the canvas open until nothing is left to do; returns the number of uploads. */
+    const settle = async () => {
+      const uploads = vi.spyOn(f.core, 'uploadQueuedCommit');
+      let status = '';
+      await f.core.pullAndApply(true);
+      for (let round = 0; round < 8; round += 1) {
+        const text = await disk();
+        const saved = JSON.stringify(JSON.parse(text), null, '\t');
+        if (saved === text && status === 'Synced') break;
+        if (saved !== text) await save(saved);
+        status = (await f.plugin.syncOnce()).status;
+      }
+      const count = uploads.mock.calls.length;
+      uploads.mockRestore();
+      return { status, uploads: count };
+    };
+    await save(obsidianFormat('v1'));
+    expect((await f.plugin.syncOnce()).status).toBe('Synced');
+    expect(await f.canonical(path)).toBe(obsidianFormat('v1'));
+
+    await f.remote(REMOTE, { [path]: bridgeFormat('v2') });
+    expect(await settle()).toEqual({ status: 'Synced', uploads: 1 });
+    expect(await f.canonical(path)).toBe(obsidianFormat('v2'));
+
+    await f.remote(REMOTE, { [path]: bridgeFormat('v3') });
+    // The device saves the old content once more, in another format, before it has v3.
+    await save(bridgeFormat('v2'));
+    await f.plugin.syncOnce();
+    expect((await settle()).status).toBe('Synced');
+    expect(await f.canonical(path)).toBe(obsidianFormat('v3'));
+    expect(await disk()).toBe(obsidianFormat('v3'));
+    expect((await f.server.store.snapshot()).conflicts).toEqual([]);
+  });
+});

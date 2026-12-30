@@ -24,6 +24,7 @@ Code does not redefine a contract because tests pass. A failed test is classifie
 - Server ref/metadata operation interruption at every durable boundary.
 - Equal, descendant, covered, divergent, stale, duplicate, and retry outcomes.
 - Merge validators for Markdown, Canvas, Bases, binary, rename, delete/edit, and hierarchy collisions.
+- Format-only merge evidence (`OBTS-SYNC-FORMAT-001`), for Canvas and Bases: the device's bytes survive when both sides hold the same content; main's bytes survive when the device only reformatted the base, or the natural merge base under an older declared base; a device edit under that older base still conflicts with a different edit of the same field; a Bases file that only lost an empty map keeps the device's bytes; and a merge of two real changes holds both. A client that rewrites a canvas in its own format after every apply settles after one upload, and a later remote edit does not conflict, also when the device saves the old content once more before it has that edit.
 - Conflict package, stale review, resolution, history, restore, integrity, and maintenance behavior. Stale-review evidence covers:
   - a main advance outside the review keeps it current, and its resolution keeps the advance and applies exactly the reviewed change;
   - an advance whose applied candidate would change different paths, or that touches a reviewed path, is rejected as `stale_conflict_review`;

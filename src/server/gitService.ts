@@ -1153,11 +1153,11 @@ export class GitService {
       tree = asText(stdout).trim();
     } catch (error) {
       if (error instanceof GitDurabilityError) throw error;
-      return await this.trySemanticOverlayMergeTree(vaultId, base, currentMain, deviceCommit, deviceChanges, mergedTextPaths, metadataRules);
+      return await this.trySemanticOverlayMergeTree(vaultId, base, authoredBase, currentMain, deviceCommit, deviceChanges, mergedTextPaths, metadataRules);
     }
 
     if (!/^[0-9a-f]{40}$/u.test(tree)) {
-      return await this.trySemanticOverlayMergeTree(vaultId, base, currentMain, deviceCommit, deviceChanges, mergedTextPaths, metadataRules);
+      return await this.trySemanticOverlayMergeTree(vaultId, base, authoredBase, currentMain, deviceCommit, deviceChanges, mergedTextPaths, metadataRules);
     }
 
     let validation: { contentOverrides: Map<string, Buffer>; semanticKinds: Set<string>; timestampFields: Array<{ path: string; field: string; winner: 'server' | 'device' | 'tie_server' }> };
@@ -1166,6 +1166,7 @@ export class GitService {
       validation = await this.validateMergedTextPaths(vaultId, {
         tree,
         base,
+        naturalBase: authoredBase,
         currentMain,
         deviceCommit: renamePairs.length > 0 ? mergeDevice : deviceCommit,
         paths: mergedTextPaths,
@@ -1177,7 +1178,7 @@ export class GitService {
       }
     } catch (error) {
       if (error instanceof GitDurabilityError) throw error;
-      return await this.trySemanticOverlayMergeTree(vaultId, base, currentMain, deviceCommit, deviceChanges, mergedTextPaths, metadataRules);
+      return await this.trySemanticOverlayMergeTree(vaultId, base, authoredBase, currentMain, deviceCommit, deviceChanges, mergedTextPaths, metadataRules);
     }
 
     if (authoredBase !== base) {
@@ -2013,7 +2014,7 @@ export class GitService {
 
   private async validateMergedTextPaths(
     vaultId: string,
-    input: { tree: string; base: string; currentMain: string; deviceCommit: string; paths: string[]; metadataRules: MetadataConflictRule[] }
+    input: { tree: string; base: string; naturalBase: string; currentMain: string; deviceCommit: string; paths: string[]; metadataRules: MetadataConflictRule[] }
   ): Promise<{ contentOverrides: Map<string, Buffer>; semanticKinds: Set<string>; timestampFields: Array<{ path: string; field: string; winner: 'server' | 'device' | 'tie_server' }> }> {
     const contentOverrides = new Map<string, Buffer>();
     const semanticKinds = new Set<string>();
@@ -2053,12 +2054,14 @@ export class GitService {
       if (path.endsWith('.canvas')) {
         assertValidJsonCanvas(text);
         if (baseText !== null && currentText !== null && deviceText !== null) {
-          contentOverrides.set(path, Buffer.from(semanticMergeCanvasFile(baseText, currentText, deviceText), 'utf8'));
+          const naturalText = await this.readTextAtPathIfPresent(vaultId, input.naturalBase, path);
+          contentOverrides.set(path, Buffer.from(semanticMergeFile(path, { baseText, naturalText, currentText, deviceText }), 'utf8'));
           semanticKinds.add('json_canvas');
         }
       }
       if (path.endsWith('.base') && baseText !== null && currentText !== null && deviceText !== null) {
-        contentOverrides.set(path, Buffer.from(semanticMergeBasesFile(baseText, currentText, deviceText), 'utf8'));
+        const naturalText = await this.readTextAtPathIfPresent(vaultId, input.naturalBase, path);
+        contentOverrides.set(path, Buffer.from(semanticMergeFile(path, { baseText, naturalText, currentText, deviceText }), 'utf8'));
         semanticKinds.add('obsidian_bases');
       }
     }
@@ -2078,6 +2081,7 @@ export class GitService {
   private async trySemanticOverlayMergeTree(
     vaultId: string,
     base: string,
+    naturalBase: string,
     currentMain: string,
     deviceCommit: string,
     deviceChanges: GitDiffEntry[],
@@ -2095,12 +2099,10 @@ export class GitService {
         if (baseText === null || currentText === null || deviceText === null) {
           return null;
         }
-        if (path.endsWith('.canvas')) {
-          contentOverrides.set(path, Buffer.from(semanticMergeCanvasFile(baseText, currentText, deviceText), 'utf8'));
-          semanticKinds.add('json_canvas');
-        } else if (path.endsWith('.base')) {
-          contentOverrides.set(path, Buffer.from(semanticMergeBasesFile(baseText, currentText, deviceText), 'utf8'));
-          semanticKinds.add('obsidian_bases');
+        if (path.endsWith('.canvas') || path.endsWith('.base')) {
+          const naturalText = await this.readTextAtPathIfPresent(vaultId, naturalBase, path);
+          contentOverrides.set(path, Buffer.from(semanticMergeFile(path, { baseText, naturalText, currentText, deviceText }), 'utf8'));
+          semanticKinds.add(path.endsWith('.canvas') ? 'json_canvas' : 'obsidian_bases');
         } else if (path.endsWith('.md')) {
           const timestampMerge = mergeLatestTimestampFrontmatter(currentText, deviceText, metadataRules);
           if (!timestampMerge) return null;
@@ -2415,6 +2417,35 @@ function assertCanvasOrderMergeAllowed(
     mergedExistingOrder !== baseExistingOrder
   ) {
     throw new GitCommandError(`Canvas ${label} order merge could not be validated.`, '');
+  }
+}
+
+/** OBTS-SYNC-FORMAT-001. `naturalText` is the file at the natural merge base, null when that base has none. */
+function semanticMergeFile(
+  path: string,
+  { baseText, naturalText, currentText, deviceText }: { baseText: string; naturalText: string | null; currentText: string; deviceText: string }
+): string {
+  const canvas = path.endsWith('.canvas');
+  const parse = canvas ? JSON.parse : basesContent;
+  // A file the device only reformatted carries no edit, although the proposal may declare an older base.
+  const ancestor = naturalText !== null && sameParsedContent(naturalText, deviceText, parse) ? naturalText : baseText;
+  const merged = (canvas ? semanticMergeCanvasFile : semanticMergeBasesFile)(ancestor, currentText, deviceText);
+  // New bytes for a value the device already holds would make it upload that value again.
+  return [deviceText, currentText].find((side) => sameParsedContent(side, merged, parse)) ?? merged;
+}
+
+/** The merge writes an empty collection back where a side dropped it, so an empty one and an absent one compare equal. */
+function basesContent(text: string): PlainRecord {
+  const collections = new Set<string>([...BASE_MAP_FIELDS, 'views']);
+  return Object.fromEntries(Object.entries(parseBasesDocument(text).root)
+    .filter(([field, value]) => !collections.has(field) || Object.keys(value as object).length > 0));
+}
+
+function sameParsedContent(left: string, right: string, parse: (text: string) => unknown): boolean {
+  try {
+    return stableJson(parse(left)) === stableJson(parse(right));
+  } catch {
+    return false;
   }
 }
 
@@ -3048,5 +3079,6 @@ function stableJson(value: unknown): string {
       .map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`)
       .join(',')}}`;
   }
-  return JSON.stringify(value);
+  // JSON writes NaN and the infinities as null.
+  return typeof value === 'number' ? String(value) : JSON.stringify(value);
 }
