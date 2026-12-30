@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Install Obsidian True Sync</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { max-width: 34rem; margin: 0 auto; padding: 1.5rem; font: 1.25rem/1.5 system-ui, sans-serif; }
+  h1 { font-size: 1.75rem; line-height: 1.25; }
+  button { width: 100%; min-height: 4rem; padding: 0.75rem; border: 0; border-radius: 0.75rem; background: #6d4bd8; color: #fff; font: inherit; font-weight: 600; }
+  button:disabled { opacity: 0.5; }
+  pre { padding: 1rem; border: 1px solid GrayText; border-radius: 0.75rem; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 1rem; user-select: all; }
+  .note { margin-top: 2rem; color: GrayText; font-size: 1rem; }
+</style>
+</head>
+<body>
+<h1>Install Obsidian True Sync</h1>
+<div id="picker" hidden>
+  <button id="install" type="button">Choose vault folder and install</button>
+</div>
+<div id="shell" hidden>
+  <p>On a phone or tablet, open this page in Chrome.</p>
+  <p>On a Linux or macOS computer, run this command with your vault folder in place of the last part:</p>
+  <pre id="command"></pre>
+  <button id="copy" type="button">Copy command</button>
+</div>
+<div id="status" role="status"></div>
+<p class="note">The vault folder must be in normal device storage (on Android for example a folder inside Documents): the browser cannot reach Obsidian's private app storage or the Download folder itself.</p>
+<script>
+'use strict';
+// The manifest comes last: an interrupted install never announces a version whose code is missing.
+const FILES = ['main.js', 'styles.css', 'manifest.json'];
+const status = document.getElementById('status');
+
+function show(...lines) {
+  status.replaceChildren(...lines.map((line) => Object.assign(document.createElement('p'), { textContent: line })));
+}
+
+async function optional(handle) {
+  try {
+    return await handle;
+  } catch (error) {
+    if (error.name === 'NotFoundError') return null;
+    throw error;
+  }
+}
+
+async function write(directory, name, data) {
+  const writable = await (await directory.getFileHandle(name, { create: true })).createWritable();
+  await writable.write(data);
+  await writable.close();
+}
+
+/** The plugin files in the order of FILES, each verified against the served checksums. */
+async function download() {
+  const [sums, ...files] = await Promise.all(['SHA256SUMS', ...FILES].map(async (name) => {
+    const response = await fetch(`plugin/${name}`, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`The server did not provide ${name} (HTTP ${response.status}).`);
+    return await response.arrayBuffer();
+  }));
+  const expected = new TextDecoder().decode(sums).split('\n');
+  for (const [index, name] of FILES.entries()) {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', files[index]));
+    const hex = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+    if (!expected.includes(`${hex}  ${name}`)) {
+      throw new Error("The download does not match the server's checksums, so nothing was written.");
+    }
+  }
+  return files;
+}
+
+/** False when community-plugins.json is not a list of plugin ids; such a file is left alone. */
+async function enablePlugin(config) {
+  const file = await optional(config.getFileHandle('community-plugins.json'));
+  let ids = [];
+  if (file) {
+    try {
+      ids = JSON.parse(await (await file.getFile()).text());
+    } catch {
+      return false;
+    }
+    if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) return false;
+  }
+  if (!ids.includes('obts')) await write(config, 'community-plugins.json', JSON.stringify([...ids, 'obts'], null, 2));
+  return true;
+}
+
+async function install() {
+  let vault;
+  try {
+    vault = await window.showDirectoryPicker({ mode: 'readwrite' });
+  } catch (error) {
+    if (error.name === 'AbortError') return;
+    throw error;
+  }
+  if (vault.name === '.obsidian') {
+    show('This is the .obsidian folder. Choose the folder that contains it.');
+    return;
+  }
+  if (!await optional(vault.getDirectoryHandle('.obsidian')) && !(await vault.keys().next()).done &&
+      !window.confirm(`"${vault.name}" is not a vault yet. The notes in it will become part of the vault. Install here?`)) {
+    return;
+  }
+
+  show('Installing…');
+  const files = await download();
+  const config = await vault.getDirectoryHandle('.obsidian', { create: true });
+  const plugins = await config.getDirectoryHandle('plugins', { create: true });
+  const plugin = await plugins.getDirectoryHandle('obts', { create: true });
+  const hadPlugin = Boolean(await optional(plugin.getFileHandle('manifest.json')));
+  for (const [index, name] of FILES.entries()) await write(plugin, name, files[index]);
+  // data.json holds the device's own settings.
+  if (!await optional(plugin.getFileHandle('data.json'))) {
+    await write(plugin, 'data.json', JSON.stringify({ serverUrl: location.origin }));
+  }
+  const enabled = await enablePlugin(config);
+
+  show(
+    `Installed into "${vault.name}".`,
+    ...(hadPlugin ? ['Restart Obsidian to use the new version.'] : [
+      '1. Open the folder as a vault in Obsidian (restart Obsidian if it is already open).',
+      '2. Allow community plugins.',
+      '3. Open the obts settings and choose "Set up sync".'
+    ]),
+    ...(enabled ? [] : ['community-plugins.json could not be read: enable Obsidian True Sync by hand under Settings, Community plugins.'])
+  );
+}
+
+if (window.showDirectoryPicker) {
+  const button = document.getElementById('install');
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    show();
+    try {
+      await install();
+    } catch (error) {
+      show(`Installation failed. ${error.message}`, 'Try again.');
+    } finally {
+      button.disabled = false;
+    }
+  });
+  document.getElementById('picker').hidden = false;
+} else {
+  const command = document.getElementById('command');
+  command.textContent = `curl -fsSL ${location.origin}/install.sh | bash -s -- "/path/to/your/vault"`;
+  document.getElementById('copy').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(command.textContent);
+      show('Command copied.');
+    } catch {
+      getSelection().selectAllChildren(command);
+      show('Copy the selected command.');
+    }
+  });
+  document.getElementById('shell').hidden = false;
+}
+</script>
+</body>
+</html>

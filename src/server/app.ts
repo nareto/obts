@@ -116,6 +116,10 @@ export type ObtsServer = {
 
 let dashboardRootPromise: Promise<string> | null = null;
 
+// The same relative place from `src/server` and from `dist/src/server`.
+const pluginDistributionRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'obsidian-plugin');
+const PLUGIN_FILES = ['main.js', 'manifest.json', 'styles.css'];
+
 async function syncableTargetFileSizes(
   git: GitService,
   vaultId: string,
@@ -2406,6 +2410,12 @@ export async function createObtsServer(
   app.get('/dashboard/*', async (request, reply) => sendDashboardStatic(request, reply));
   app.get('/connect/:connectionId', async (request, reply) => sendDashboardStatic(request, reply));
   app.get('/assets/*', async (request, reply) => sendDashboardStatic(request, reply));
+  app.get('/install', async (request, reply) => sendPluginDistribution(config, request, reply, 'install.html'));
+  app.get('/install.sh', async (request, reply) => sendPluginDistribution(config, request, reply, 'install.sh'));
+  app.get('/plugin/*', async (request, reply) => {
+    const name = (request.params as { '*': string })['*'];
+    return sendPluginDistribution(config, request, reply, PLUGIN_FILES.includes(name) || name === 'SHA256SUMS' ? name : null);
+  });
 
   const diagnosticPruneTimer = setInterval(() => {
     void diagnostics.prune().catch((error) => log.backgroundFailure('diagnostic_prune', error));
@@ -3766,6 +3776,31 @@ async function sendDashboardStatic(request: FastifyRequest, reply: FastifyReply)
   }
 }
 
+// Public plugin code, served without authentication (OBTS-SEC-PLUGIN-001). `no-store` keeps a CDN
+// from pairing a cached `main.js` with newer checksums.
+async function sendPluginDistribution(
+  config: ServerConfig,
+  request: FastifyRequest,
+  reply: FastifyReply,
+  name: string | null
+): Promise<FastifyReply> {
+  reply.header('cache-control', 'no-store');
+  if (name === null) return sendStaticNotFound(reply, request.id);
+  const read = async (file: string) => await readFile(join(pluginDistributionRoot, file));
+  try {
+    if (name === 'SHA256SUMS') {
+      const lines = await Promise.all(PLUGIN_FILES.map(async (file) => `${sha256Hex(await read(file))}  ${file}\n`));
+      return reply.header('content-type', 'text/plain; charset=utf-8').send(lines.join(''));
+    }
+    const body = name === 'install.sh'
+      ? (await read(name)).toString('utf8').replaceAll('__OBTS_SERVER_URL__', () => new URL(config.publicBaseUrl).origin)
+      : await read(name);
+    return reply.header('content-type', contentTypeForPath(name)).send(body);
+  } catch {
+    return sendStaticNotFound(reply, request.id);
+  }
+}
+
 async function dashboardStaticRoot(): Promise<string> {
   dashboardRootPromise ??= findDashboardStaticRoot();
   return await dashboardRootPromise;
@@ -3828,6 +3863,8 @@ function contentTypeForPath(path: string): string {
       return 'text/javascript; charset=utf-8';
     case '.css':
       return 'text/css; charset=utf-8';
+    case '.sh':
+      return 'text/x-shellscript; charset=utf-8';
     case '.json':
       return 'application/json; charset=utf-8';
     case '.svg':

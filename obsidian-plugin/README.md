@@ -58,6 +58,7 @@ Commands:
 - `Rebuild from server main`
 - `Add missing uids to notes and canvases`
 - `Copy obts reference`
+- `Update plugin`
 
 ### Canvas tags
 

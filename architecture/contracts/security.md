@@ -57,6 +57,18 @@ A deployment can name tags that mark every note created through the Bridge (`new
 
 An image upload URL (OBTS-BRG-IMG-001) is a bearer capability and the only Bridge write that carries no API key or MCP token. It is issued only to an authenticated context whose policy allows that exact write, names one path, content type, size limit and revision, and is spent by one request or by its short lifetime, whichever comes first. The Bridge keeps a digest of the token, never the token, and records the write's audit entry under the issuing context with a route template instead of the URL. The policy in force when the bytes arrive decides the write, so withdrawing the right also stops an outstanding URL. Revoking the MCP token that requested a URL does not: the URL stays usable for the rest of its lifetime.
 
+## Plugin Distribution
+
+### OBTS-SEC-PLUGIN-001: Plugin Install And Update From The Server
+
+The server offers its own build of the plugin: `main.js`, `manifest.json` and `styles.css` under `/plugin/` with their `SHA256SUMS`, an install page at `/install` and a shell installer at `/install.sh`. These files are public code. They are served without authentication, carry no account or vault data, and are never cacheable, so that a cache cannot pair an old file with new checksums.
+
+An update runs only on the user's action, downloads only from the configured server, only over HTTPS or from a loopback address, verifies all three plugin files against the served checksums before writing any of them, and never downgrades. Installers verify the same checksums. Installers and updates write the manifest last and leave an existing `data.json`, the device's own settings, unchanged.
+
+The checksums protect against damaged or mixed files. They do not protect against a hostile server, because files and checksums come from the same place: a device that installs or updates from a server runs the code that server provides.
+
+The plugin's folder stays excluded from vault sync, because an update has to arrive when sync is broken or refused.
+
 ## Deployment Protection
 
 Persistent state is ordinary sensitive application data. Deployments provide restrictive ownership/permissions, HTTPS, encrypted disks/volumes/snapshots/backups where required, separately protected storage credentials, and point-in-time-consistent backup of metadata and Git state.

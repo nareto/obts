@@ -19,6 +19,10 @@ export async function packageSharedClient(sourceRoot, destinationRoot) {
     for (const match of source.matchAll(requirePattern)) pending.push(match[1]);
     await copyFile(new URL(file, sourceDirectory), new URL(file, destinationDirectory));
   }
+  // The files the server offers for installing and updating the plugin.
+  for (const file of ['main.js', 'manifest.json', 'styles.css', 'install.html', 'install.sh']) {
+    await copyFile(new URL(`../obsidian-plugin/${file}`, sourceRoot), new URL(`../dist/obsidian-plugin/${file}`, destinationRoot));
+  }
   const sharedDestination = new URL('../dist/src/shared/', destinationRoot);
   await mkdir(sharedDestination, { recursive: true });
   await copyFile(new URL('../src/shared/rootIgnore.cjs', sourceRoot), new URL('rootIgnore.cjs', sharedDestination));

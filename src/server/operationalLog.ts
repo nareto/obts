@@ -165,7 +165,7 @@ export const LOG_ROUTES = [
   '/api/v1/vaults/:vaultId/history/commits/:sha/revert/apply',
   '/api/v1/vaults/:vaultId/maintenance/git-gc/start',
   '/api/v1/vaults/:vaultId/events',
-  '/', '/dashboard', '/dashboard/*', '/connect/:connectionId', '/assets/*'
+  '/', '/dashboard', '/dashboard/*', '/install', '/install.sh', '/plugin/*', '/connect/:connectionId', '/assets/*'
 ] as const;
 
 const CHECK_NAMES = [
@@ -349,7 +349,8 @@ export function pushLogFields(result: PushResult): OperationalFields {
 }
 
 const DEBUG_READ_ROUTES = new Set<string>([
-  '/health/live', '/health/ready', '/', '/dashboard', '/dashboard/*', '/assets/*', '/connect/:connectionId'
+  '/health/live', '/health/ready', '/', '/dashboard', '/dashboard/*', '/install', '/install.sh', '/plugin/*', '/assets/*',
+  '/connect/:connectionId'
 ]);
 const DEBUG_EVENT_ROUTES = new Set<string>([
   '/api/v1/vaults/:vaultId/sync/events', '/api/v1/vaults/:vaultId/events', '/api/v1/dashboard/events'

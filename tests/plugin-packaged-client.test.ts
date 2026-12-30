@@ -22,6 +22,11 @@ describe('packaged shared client', () => {
       expect(packaged).toContain('path-mutation-gate.cjs');
       expect(await readFile(join(destination, 'dist', 'src', 'shared', 'rootIgnore.cjs'), 'utf8')).not.toBe('');
 
+      for (const file of ['main.js', 'manifest.json', 'styles.css', 'install.html', 'install.sh']) {
+        expect(await readFile(join(destination, 'dist', 'obsidian-plugin', file), 'utf8'))
+          .toBe(await readFile(join('obsidian-plugin', file), 'utf8'));
+      }
+
       const present = await readdir(pluginDirectory);
       const source = await readFile('obsidian-plugin/src/main.cjs', 'utf8');
       const required = [...source.matchAll(siblingPattern)].map((match) => match[1]);

@@ -23448,6 +23448,90 @@ var require_blob_size_reader = __commonJS({
   }
 });
 
+// obsidian-plugin/src/selfUpdate.cjs
+var require_selfUpdate = __commonJS({
+  "obsidian-plugin/src/selfUpdate.cjs"(exports2, module2) {
+    "use strict";
+    var WRITE_ORDER = ["main.js", "styles.css", "manifest.json"];
+    var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["localhost", "127.0.0.1", "[::1]"]);
+    var SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u;
+    function pluginDownloadBase(serverUrl) {
+      let url = null;
+      try {
+        url = new URL(String(serverUrl).trim());
+      } catch {
+      }
+      if (!url || !(url.protocol === "https:" || url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname))) {
+        throw new Error("Plugin updates need an HTTPS server URL; plain HTTP is accepted only for localhost.");
+      }
+      return `${url.origin}${url.pathname.replace(/\/+$/u, "")}/plugin`;
+    }
+    function compareVersions(left, right) {
+      for (let index2 = 1; index2 <= 3; index2 += 1) {
+        const difference = Number(left[index2]) - Number(right[index2]);
+        if (difference !== 0) return difference;
+      }
+      if (!left[4] || !right[4]) return (left[4] ? 0 : 1) - (right[4] ? 0 : 1);
+      const leftParts = left[4].split(".");
+      const rightParts = right[4].split(".");
+      for (let index2 = 0; index2 < Math.min(leftParts.length, rightParts.length); index2 += 1) {
+        const a = leftParts[index2];
+        const b = rightParts[index2];
+        if (a === b) continue;
+        const aNumeric = /^\d+$/u.test(a);
+        if (aNumeric !== /^\d+$/u.test(b)) return aNumeric ? -1 : 1;
+        if (aNumeric) return Number(a) - Number(b);
+        return a < b ? -1 : 1;
+      }
+      return leftParts.length - rightParts.length;
+    }
+    function parseManifest(bytes) {
+      try {
+        return JSON.parse(new TextDecoder().decode(bytes));
+      } catch {
+        return null;
+      }
+    }
+    async function installPluginUpdate2({ adapter, directory, id, runningVersion, serverUrl, request, sha256: sha2562 }) {
+      const base = pluginDownloadBase(serverUrl);
+      const download = async (name) => {
+        const response = await request(`${base}/${name}`);
+        if (!response.ok) throw new Error(`The server did not provide the plugin (HTTP ${response.status}).`);
+        return await response.arrayBuffer();
+      };
+      const manifestBytes = await download("manifest.json");
+      const manifest = parseManifest(manifestBytes);
+      const offered = SEMVER.exec(String(manifest?.version));
+      if (manifest?.id !== id || !offered) throw new Error("The server sent an invalid plugin manifest.");
+      if (compareVersions(offered, SEMVER.exec(runningVersion)) <= 0) return null;
+      const sums = new TextDecoder().decode(await download("SHA256SUMS")).split("\n");
+      const files = /* @__PURE__ */ new Map([
+        ["main.js", await download("main.js")],
+        ["styles.css", await download("styles.css")],
+        ["manifest.json", manifestBytes]
+      ]);
+      for (const [name, bytes] of files) {
+        if (!sums.includes(`${sha2562(bytes)}  ${name}`)) {
+          throw new Error("The download does not match the server's checksums. Try again.");
+        }
+      }
+      const installed = /* @__PURE__ */ new Map();
+      for (const name of WRITE_ORDER) {
+        const path2 = `${directory}/${name}`;
+        if (await adapter.exists(path2)) installed.set(path2, await adapter.readBinary(path2));
+      }
+      try {
+        for (const name of WRITE_ORDER) await adapter.writeBinary(`${directory}/${name}`, files.get(name));
+      } catch (error) {
+        for (const [path2, bytes] of installed) await adapter.writeBinary(path2, bytes).catch(() => void 0);
+        throw error;
+      }
+      return manifest.version;
+    }
+    module2.exports = { installPluginUpdate: installPluginUpdate2 };
+  }
+});
+
 // src/shared/rootIgnore.cjs
 var require_rootIgnore = __commonJS({
   "src/shared/rootIgnore.cjs"(exports2, module2) {
@@ -24223,6 +24307,7 @@ var { createDataAdapterFs, createPackIndexFs, createReadOverlayFs } = require_da
 var { installPathMutationGate } = require_path_mutation_gate();
 var { createByteBudget, runBoundedWork } = require_work_pool();
 var { blobSizeFromGit } = require_blob_size_reader();
+var { installPluginUpdate } = require_selfUpdate();
 var { createRootIgnorePolicy, MAX_ROOT_IGNORE_BYTES } = require_rootIgnore();
 var { findUnportablePaths, isRestrictedNamePlatform, segmentHasReservedCharacters } = require_namePortability();
 var {
@@ -24251,7 +24336,7 @@ var {
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.9.20";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.10.0";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -24360,7 +24445,6 @@ var UID_ASSIGN_DEBOUNCE_MS = 1e3;
 var UID_ASSIGN_DEFERRAL_MS = 2e3;
 var UID_ASSIGN_MAX_DEFERRALS = 5;
 var RECENTLY_APPLIED_MAX_PATHS = 2e4;
-var PLUGIN_UPDATE_URL = "obsidian://brat?plugin=nareto%2Fobts";
 var DIAGNOSTIC_CONSENT_VERSION = 2;
 var TROUBLESHOOTING_DEDUP_MS = 15 * 60 * 1e3;
 var DIAGNOSTIC_FAILURE_COOLDOWN_MS = 60 * 1e3;
@@ -24410,7 +24494,6 @@ module.exports = class ObtsPlugin extends Plugin {
     this.uidDeferrals = /* @__PURE__ */ new Map();
     this.uidIndex = /* @__PURE__ */ new Map();
     this.pluginCompatibilityNoticeKey = null;
-    this.pluginUpdateUrl = PLUGIN_UPDATE_URL;
     this.unloaded = false;
     this.lifecycleAbortController = new AbortController();
     this.queuedSyncTimer = null;
@@ -24604,11 +24687,9 @@ module.exports = class ObtsPlugin extends Plugin {
         }
       });
       this.addCommand({
-        id: "obts-update-plugin-via-brat",
-        name: "Update plugin with BRAT",
-        callback: () => {
-          window.open(this.pluginUpdateUrl || PLUGIN_UPDATE_URL);
-        }
+        id: "obts-update-plugin",
+        name: "Update plugin",
+        callback: () => this.updatePlugin()
       });
       this.addCommand({
         id: "obts-reset-local-pairing-state",
@@ -25843,14 +25924,62 @@ module.exports = class ObtsPlugin extends Plugin {
     if (!compatibility || !compatibility.update_available) {
       return;
     }
-    this.pluginUpdateUrl = compatibility.update_url || PLUGIN_UPDATE_URL;
     const noticeKey = `${compatibility.update_required}:${compatibility.recommended_version}`;
     if (this.pluginCompatibilityNoticeKey === noticeKey) {
       return;
     }
     this.pluginCompatibilityNoticeKey = noticeKey;
     const prefix = compatibility.update_required ? "obts plugin update required" : "obts plugin update available";
-    new Notice(`${prefix}: ${compatibility.recommended_version}. Run \u201CUpdate plugin with BRAT\u201D from the command palette.`, 15e3);
+    const notice = new Notice(`${prefix}: ${compatibility.recommended_version}. `, 15e3);
+    const element = notice.messageEl || notice.noticeEl;
+    element?.createEl("button", { text: "Update" }).addEventListener("click", () => void this.updatePlugin());
+  }
+  // OBTS-SEC-PLUGIN-001. Only the operation lease, without ensureClientReady: the update has to work
+  // when the client cannot start, the device is not paired or the server refuses this version.
+  async updatePlugin() {
+    if (!this.beginSync("Updating the plugin", "user")) {
+      new Notice("obts: Another operation is running. Try the update again when the sync is finished.", 15e3);
+      return;
+    }
+    let version2 = null;
+    let completed = false;
+    try {
+      version2 = await installPluginUpdate({
+        adapter: this.app.vault.adapter,
+        directory: this.manifest.dir || `${this.app.vault.configDir || ".obsidian"}/plugins/${this.manifest.id}`,
+        id: this.manifest.id,
+        runningVersion: PLUGIN_VERSION,
+        serverUrl: this.settings.serverUrl,
+        request: fetchWithTimeout,
+        sha256
+      });
+      completed = true;
+    } catch (error) {
+      new Notice(`obts: Plugin update failed. ${error instanceof Error ? error.message : error}`, 15e3);
+      return;
+    } finally {
+      this.endSync(completed);
+    }
+    if (version2 === null) {
+      new Notice(`obts: The plugin is up to date (${PLUGIN_VERSION}).`);
+      return;
+    }
+    await this.reloadPlugin(version2);
+  }
+  // loadManifests, disablePlugin and enablePlugin are not in Obsidian's public API.
+  async reloadPlugin(version2) {
+    const plugins = this.app.plugins;
+    try {
+      if (typeof plugins?.loadManifests === "function") await plugins.loadManifests();
+      if (typeof plugins?.disablePlugin !== "function" || typeof plugins.enablePlugin !== "function") {
+        throw new Error("Plugin reload is unavailable.");
+      }
+      await plugins.disablePlugin(this.manifest.id);
+      await plugins.enablePlugin(this.manifest.id);
+      new Notice(`obts: Plugin updated to ${version2}.`);
+    } catch {
+      new Notice("obts: Restart Obsidian to finish the plugin update.", 15e3);
+    }
   }
   setStatus(label, options = {}) {
     const presentation = statusPresentation(label);
@@ -38485,6 +38614,14 @@ var ObtsSettingTab = class extends PluginSettingTab {
         }
       })
     );
+    new Setting(containerEl).setName("Plugin version").setDesc(PLUGIN_VERSION).addButton((button) => button.setButtonText("Update").onClick(async () => {
+      button.setDisabled(true);
+      try {
+        await this.plugin.updatePlugin();
+      } finally {
+        button.setDisabled(false);
+      }
+    }));
     new Setting(containerEl).setName("Share sanitized troubleshooting diagnostics").setDesc(diagnosticSharingDescription(this.plugin.settings.serverUrl)).addToggle((toggle) => toggle.setValue(this.plugin.diagnosticSharingEnabled()).onChange(async (value) => {
       try {
         await this.plugin.setDiagnosticSharing(value);

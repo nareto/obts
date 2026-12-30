@@ -90,18 +90,32 @@ For anything beyond local evaluation, place the service behind HTTPS and replace
 
 ## Install The Obsidian Plugin
 
-The recommended installation path is [BRAT](https://github.com/TfTHacker/obsidian42-brat):
+The server offers its own copy of the plugin, so a device needs only the server. Open it under its HTTPS address (or on `localhost`), shown here as `https://obts.example.com`. The vault folder must not also be synced by another tool, such as iCloud Drive, Syncthing, or Dropbox.
 
-1. Install BRAT from Obsidian's community plugin browser.
-2. Run **BRAT: Add a beta plugin for testing** and enter `nareto/obts`.
-3. Track the latest release, then enable **Obsidian True Sync**.
-4. Enter the server URL and device name. The vault folder must not also be synced by another tool, such as iCloud Drive, Syncthing, or Dropbox. Optionally enable **Share error diagnostics with this obts server**, then run **Set up sync**.
-5. Authenticate in the browser, approve a new or existing vault, and return to Obsidian.
-6. If local and server content differ, explicitly choose **Use the server vault** or **Merge local content** after reviewing the recovery/conflict warning.
-7. If merge submission creates a conflict, open the dashboard from the plugin, resolve the conflict, return to the same plugin screen, and choose **Check resolution**. Do not submit the merge again.
-8. Connect a second copied vault and complete the [manual smoke test](docs/phase3-smoke-test.md) before using primary data.
+**Install page.** Open `https://obts.example.com/install` in Chrome, press **Choose vault folder and install**, and pick an existing vault or an empty folder for a new one. The folder must be in normal device storage (on Android for example a folder inside Documents), because the browser cannot reach Obsidian's private app storage or the Download folder itself.
 
-The server reports minimum and recommended plugin versions. Compatible older clients continue syncing and receive an update notice; clients below the minimum are blocked with an actionable BRAT update command. For manual installation, copy `main.js`, `manifest.json`, and `styles.css` from a GitHub release into `<vault>/.obsidian/plugins/obts/`.
+**Shell script** (Linux and macOS). Give it an existing folder:
+
+```sh
+curl -fsSL https://obts.example.com/install.sh | bash -s -- /path/to/vault
+```
+
+The script downloads from `OBTS_PUBLIC_BASE_URL`, so set that to the address devices use.
+
+**[BRAT](https://github.com/TfTHacker/obsidian42-brat)** is the alternative, for example on a device whose browser has no folder picker and that has no shell: install BRAT from Obsidian's community plugin browser, run **BRAT: Add a beta plugin for testing**, enter `nareto/obts`, and track the latest release. For manual installation, copy `main.js`, `manifest.json`, and `styles.css` from a GitHub release into `<vault>/.obsidian/plugins/obts/`.
+
+Then connect the vault:
+
+1. Open the folder as a vault in Obsidian, allow community plugins, and make sure **Obsidian True Sync** is enabled.
+2. Check the server URL (the install page and script fill it in for a new install) and enter a device name. Optionally enable **Share error diagnostics with this obts server**, then run **Set up sync**.
+3. Authenticate in the browser, approve a new or existing vault, and return to Obsidian.
+4. If local and server content differ, explicitly choose **Use the server vault** or **Merge local content** after reviewing the recovery/conflict warning.
+5. If merge submission creates a conflict, open the dashboard from the plugin, resolve the conflict, return to the same plugin screen, and choose **Check resolution**. Do not submit the merge again.
+6. Connect a second copied vault and complete the [manual smoke test](docs/phase3-smoke-test.md) before using primary data.
+
+**Update the plugin** with the **Update** button in the **Plugin version** row of the obts settings, or with the **Update plugin** command. It downloads the server's version over HTTPS (plain HTTP only on `localhost`), verifies it and reloads the plugin; if Obsidian cannot reload it, restart Obsidian. An update never downgrades.
+
+The server reports minimum and recommended plugin versions. Compatible older clients continue syncing and receive an update notice with an **Update** button; clients below the minimum are blocked until they are updated.
 
 Plugin commands include:
 
@@ -110,6 +124,7 @@ Plugin commands include:
 - `Verify local vault contents`
 - `Replace local with server state`
 - `Rebuild from server main`
+- `Update plugin`
 
 Local runtime state and hidden client history live under `.obts/`, which is never synchronized as vault content. Rename a vault from the dashboard Overview; this changes server display metadata only. Rename a paired device from the dashboard Devices table or plugin settings. The plugin reconciles dashboard-side device renames during status reports.
 

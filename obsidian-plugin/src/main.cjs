@@ -14,6 +14,7 @@ const { createDataAdapterFs, createPackIndexFs, createReadOverlayFs } = require(
 const { installPathMutationGate } = require("./path-mutation-gate.cjs");
 const { createByteBudget, runBoundedWork } = require("./work-pool.cjs");
 const { blobSizeFromGit } = require("./blob-size-reader.cjs");
+const { installPluginUpdate } = require("./selfUpdate.cjs");
 const { createRootIgnorePolicy, MAX_ROOT_IGNORE_BYTES } = require("../../src/shared/rootIgnore.cjs");
 const { findUnportablePaths, isRestrictedNamePlatform, segmentHasReservedCharacters } = require("../../src/shared/namePortability.cjs");
 const {
@@ -197,7 +198,6 @@ const UID_ASSIGN_MAX_DEFERRALS = 5;
 // Applied paths are remembered for the session: desktop watcher events for them
 // can land after the apply released the vault.
 const RECENTLY_APPLIED_MAX_PATHS = 20000;
-const PLUGIN_UPDATE_URL = "obsidian://brat?plugin=nareto%2Fobts";
 const DIAGNOSTIC_CONSENT_VERSION = 2;
 const TROUBLESHOOTING_DEDUP_MS = 15 * 60 * 1000;
 const DIAGNOSTIC_FAILURE_COOLDOWN_MS = 60 * 1000;
@@ -266,7 +266,6 @@ module.exports = class ObtsPlugin extends Plugin {
     // uid -> path for obsidian://obts links resolved in this session.
     this.uidIndex = new Map();
     this.pluginCompatibilityNoticeKey = null;
-    this.pluginUpdateUrl = PLUGIN_UPDATE_URL;
     this.unloaded = false;
     this.lifecycleAbortController = new AbortController();
     this.queuedSyncTimer = null;
@@ -480,11 +479,9 @@ module.exports = class ObtsPlugin extends Plugin {
       });
 
       this.addCommand({
-        id: "obts-update-plugin-via-brat",
-        name: "Update plugin with BRAT",
-        callback: () => {
-          window.open(this.pluginUpdateUrl || PLUGIN_UPDATE_URL);
-        }
+        id: "obts-update-plugin",
+        name: "Update plugin",
+        callback: () => this.updatePlugin()
       });
 
       this.addCommand({
@@ -1892,14 +1889,66 @@ module.exports = class ObtsPlugin extends Plugin {
     if (!compatibility || !compatibility.update_available) {
       return;
     }
-    this.pluginUpdateUrl = compatibility.update_url || PLUGIN_UPDATE_URL;
     const noticeKey = `${compatibility.update_required}:${compatibility.recommended_version}`;
     if (this.pluginCompatibilityNoticeKey === noticeKey) {
       return;
     }
     this.pluginCompatibilityNoticeKey = noticeKey;
     const prefix = compatibility.update_required ? "obts plugin update required" : "obts plugin update available";
-    new Notice(`${prefix}: ${compatibility.recommended_version}. Run “Update plugin with BRAT” from the command palette.`, 15000);
+    const notice = new Notice(`${prefix}: ${compatibility.recommended_version}. `, 15000);
+    // The headless host's notices have no element to put a button on.
+    const element = notice.messageEl || notice.noticeEl;
+    element?.createEl("button", { text: "Update" }).addEventListener("click", () => void this.updatePlugin());
+  }
+
+  // OBTS-SEC-PLUGIN-001. Only the operation lease, without ensureClientReady: the update has to work
+  // when the client cannot start, the device is not paired or the server refuses this version.
+  async updatePlugin() {
+    if (!this.beginSync("Updating the plugin", "user")) {
+      new Notice("obts: Another operation is running. Try the update again when the sync is finished.", 15000);
+      return;
+    }
+    let version = null;
+    let completed = false;
+    try {
+      version = await installPluginUpdate({
+        adapter: this.app.vault.adapter,
+        directory: this.manifest.dir || `${this.app.vault.configDir || ".obsidian"}/plugins/${this.manifest.id}`,
+        id: this.manifest.id,
+        runningVersion: PLUGIN_VERSION,
+        serverUrl: this.settings.serverUrl,
+        request: fetchWithTimeout,
+        sha256
+      });
+      completed = true;
+    } catch (error) {
+      new Notice(`obts: Plugin update failed. ${error instanceof Error ? error.message : error}`, 15000);
+      return;
+    } finally {
+      this.endSync(completed);
+    }
+    if (version === null) {
+      new Notice(`obts: The plugin is up to date (${PLUGIN_VERSION}).`);
+      return;
+    }
+    await this.reloadPlugin(version);
+  }
+
+  // loadManifests, disablePlugin and enablePlugin are not in Obsidian's public API.
+  async reloadPlugin(version) {
+    const plugins = this.app.plugins;
+    try {
+      if (typeof plugins?.loadManifests === "function") await plugins.loadManifests();
+      // A plugin that cannot be enabled again must not be disabled.
+      if (typeof plugins?.disablePlugin !== "function" || typeof plugins.enablePlugin !== "function") {
+        throw new Error("Plugin reload is unavailable.");
+      }
+      await plugins.disablePlugin(this.manifest.id);
+      await plugins.enablePlugin(this.manifest.id);
+      new Notice(`obts: Plugin updated to ${version}.`);
+    } catch {
+      new Notice("obts: Restart Obsidian to finish the plugin update.", 15000);
+    }
   }
 
   setStatus(label, options = {}) {
@@ -16105,6 +16154,18 @@ class ObtsSettingTab extends PluginSettingTab {
           }
         })
       );
+
+    new Setting(containerEl)
+      .setName("Plugin version")
+      .setDesc(PLUGIN_VERSION)
+      .addButton((button) => button.setButtonText("Update").onClick(async () => {
+        button.setDisabled(true);
+        try {
+          await this.plugin.updatePlugin();
+        } finally {
+          button.setDisabled(false);
+        }
+      }));
 
     new Setting(containerEl)
       .setName("Share sanitized troubleshooting diagnostics")

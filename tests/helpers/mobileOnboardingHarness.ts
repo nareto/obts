@@ -132,7 +132,7 @@ export async function mobileHarness(root: string, serverUrl: string, options: { 
     timers.clear();
   }
   return {
-    plugin, core: plugin.client, adapter, requests, notices, modals, context,
+    plugin, core: plugin.client, adapter, commands, requests, notices, modals, context,
     async open() {
       await whenSyncLeaseFree(plugin);
       await commands.get('obts-setup-sync')!();
