@@ -4244,7 +4244,7 @@ describe('durable atomic rename proposals after stale conflict resolution', () =
       pendingWatcherPaths: new Set(), pendingWatcherRenames: [], watcherFlush: Promise.resolve(),
       initialVaultPaths: new Set(), newCanvasPaths: new Set(), pendingUidPaths: new Set(),
       registerEvent: () => undefined, operationAvailability: () => 'unavailable', observeRetiredOperation: () => undefined,
-      reportDeviceError: () => undefined
+      reportDeviceError: () => undefined, schedulePluginUpdate: () => undefined
     });
     watcher.startAfterLayoutReady();
     const mutate = f.core.mutateStaleProvenance.bind(f.core);
