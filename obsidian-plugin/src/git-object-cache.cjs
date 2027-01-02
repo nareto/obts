@@ -28,6 +28,11 @@ const CACHED_COMMANDS = [
   "log"
 ];
 
+// These read objects one after another, which packedFirstFs relies on.
+const SINGLE_OBJECT_COMMANDS = new Set(["readCommit", "readTree", "readBlob", "readObject"]);
+const LOOSE_OBJECT_PATH = /objects\/([0-9a-f]{2})\/([0-9a-f]{38})$/u;
+const PACK_DIRECTORY_PATH = /objects\/pack$/u;
+
 const PENDING = Symbol("pending");
 const PACK_CHANGE_RETRIES = 2;
 
@@ -52,6 +57,45 @@ function clearOffsetCache(index) {
 function baseName(filePath) {
   const value = String(filePath);
   return value.slice(value.lastIndexOf("/") + 1);
+}
+
+// Before every packed read, isomorphic-git checks that the Git directory is one,
+// looks for a loose object and lists the packs, also when the pack is in memory.
+// On a phone these are three or four native calls per object, and they made a
+// walk over 2,000 commits take minutes. Once a pack index of the directory is
+// loaded, all of it is answered from the index for the objects it holds.
+// `onShortcut` tells the caller, who reads again without this when the pack
+// turns out to be gone.
+function packedFirstFs(fs, gitdir, known, onShortcut) {
+  let packedIn = null;
+  return {
+    promises: {
+      ...fs.promises,
+      async stat(filePath) {
+        if (filePath === gitdir && known.keys().next().value?.startsWith(`${gitdir}/`)) {
+          return { isFile: () => false, isDirectory: () => true };
+        }
+        return await fs.promises.stat(filePath);
+      },
+      async readFile(filePath, readOptions) {
+        const loose = LOOSE_OBJECT_PATH.exec(String(filePath));
+        if (loose) {
+          packedIn = null;
+          for (const [indexPath, { index }] of known) {
+            if (!index.offsets.has(loose[1] + loose[2])) continue;
+            packedIn = baseName(indexPath);
+            onShortcut();
+            throw Object.assign(new Error(`ENOENT: ${filePath}`), { code: "ENOENT" });
+          }
+        }
+        return await fs.promises.readFile(filePath, readOptions);
+      },
+      async readdir(dirPath, readOptions) {
+        if (packedIn && PACK_DIRECTORY_PATH.test(String(dirPath))) return [packedIn];
+        return await fs.promises.readdir(dirPath, readOptions);
+      }
+    }
+  };
 }
 
 function createGitObjectCache(options = {}) {
@@ -176,18 +220,25 @@ function createGitObjectCache(options = {}) {
   }
 
   return {
-    async run(command, args) {
+    async run(command, args, singleObject = false) {
+      let packedFirst = singleObject && Boolean(args.fs && args.fs.promises);
       for (let attempt = 0; ; attempt += 1) {
         const generation = packChanges.generation;
         const epoch = current;
         epoch.inFlight += 1;
         let failure = null;
+        let shortcut = false;
         try {
-          return await command({ ...args, cache: epoch.cache });
+          return await command({
+            ...args,
+            ...(packedFirst ? { fs: packedFirstFs(args.fs, args.gitdir, epoch.known, () => { shortcut = true; }) } : {}),
+            cache: epoch.cache
+          });
         } catch (error) {
           failure = error;
           const overlapped = packChanges.depth > 0 || packChanges.generation !== generation;
-          if (!overlapped || attempt >= PACK_CHANGE_RETRIES || (args && args.write)) throw error;
+          if (shortcut) packedFirst = false;
+          else if (!overlapped || attempt >= PACK_CHANGE_RETRIES || (args && args.write)) throw error;
         } finally {
           epoch.inFlight -= 1;
           if (failure && failure.code !== "NotFoundError" && epoch === current) rotate();
@@ -301,7 +352,7 @@ function withGitObjectCaches(git, cacheForFs) {
     if (typeof git[command] !== "function") continue;
     wrapped[command] = (args) => {
       const objectCache = args && !args.cache && args.fs ? cacheForFs(args.fs) : null;
-      return objectCache ? objectCache.run(git[command], args) : git[command](args);
+      return objectCache ? objectCache.run(git[command], args, SINGLE_OBJECT_COMMANDS.has(command)) : git[command](args);
     };
   }
   return wrapped;

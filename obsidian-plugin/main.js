@@ -1834,6 +1834,9 @@ var require_git_object_cache = __commonJS({
       "walk",
       "log"
     ];
+    var SINGLE_OBJECT_COMMANDS = /* @__PURE__ */ new Set(["readCommit", "readTree", "readBlob", "readObject"]);
+    var LOOSE_OBJECT_PATH = /objects\/([0-9a-f]{2})\/([0-9a-f]{38})$/u;
+    var PACK_DIRECTORY_PATH = /objects\/pack$/u;
     var PENDING = /* @__PURE__ */ Symbol("pending");
     var PACK_CHANGE_RETRIES = 2;
     function settledValue(promise) {
@@ -1854,6 +1857,37 @@ var require_git_object_cache = __commonJS({
     function baseName(filePath) {
       const value = String(filePath);
       return value.slice(value.lastIndexOf("/") + 1);
+    }
+    function packedFirstFs(fs, gitdir, known, onShortcut) {
+      let packedIn = null;
+      return {
+        promises: {
+          ...fs.promises,
+          async stat(filePath) {
+            if (filePath === gitdir && known.keys().next().value?.startsWith(`${gitdir}/`)) {
+              return { isFile: () => false, isDirectory: () => true };
+            }
+            return await fs.promises.stat(filePath);
+          },
+          async readFile(filePath, readOptions) {
+            const loose = LOOSE_OBJECT_PATH.exec(String(filePath));
+            if (loose) {
+              packedIn = null;
+              for (const [indexPath, { index: index2 }] of known) {
+                if (!index2.offsets.has(loose[1] + loose[2])) continue;
+                packedIn = baseName(indexPath);
+                onShortcut();
+                throw Object.assign(new Error(`ENOENT: ${filePath}`), { code: "ENOENT" });
+              }
+            }
+            return await fs.promises.readFile(filePath, readOptions);
+          },
+          async readdir(dirPath, readOptions) {
+            if (packedIn && PACK_DIRECTORY_PATH.test(String(dirPath))) return [packedIn];
+            return await fs.promises.readdir(dirPath, readOptions);
+          }
+        }
+      };
     }
     function createGitObjectCache2(options = {}) {
       const retainBytes = Number.isFinite(options.maxRetainedPackBytes) ? Math.max(0, options.maxRetainedPackBytes) : 0;
@@ -1968,18 +2002,27 @@ var require_git_object_cache = __commonJS({
         return maintenance;
       }
       return {
-        async run(command, args) {
+        async run(command, args, singleObject = false) {
+          let packedFirst = singleObject && Boolean(args.fs && args.fs.promises);
           for (let attempt = 0; ; attempt += 1) {
             const generation = packChanges.generation;
             const epoch = current;
             epoch.inFlight += 1;
             let failure = null;
+            let shortcut = false;
             try {
-              return await command({ ...args, cache: epoch.cache });
+              return await command({
+                ...args,
+                ...packedFirst ? { fs: packedFirstFs(args.fs, args.gitdir, epoch.known, () => {
+                  shortcut = true;
+                }) } : {},
+                cache: epoch.cache
+              });
             } catch (error) {
               failure = error;
               const overlapped = packChanges.depth > 0 || packChanges.generation !== generation;
-              if (!overlapped || attempt >= PACK_CHANGE_RETRIES || args && args.write) throw error;
+              if (shortcut) packedFirst = false;
+              else if (!overlapped || attempt >= PACK_CHANGE_RETRIES || args && args.write) throw error;
             } finally {
               epoch.inFlight -= 1;
               if (failure && failure.code !== "NotFoundError" && epoch === current) rotate();
@@ -2087,7 +2130,7 @@ var require_git_object_cache = __commonJS({
         if (typeof git2[command] !== "function") continue;
         wrapped[command] = (args) => {
           const objectCache = args && !args.cache && args.fs ? cacheForFs(args.fs) : null;
-          return objectCache ? objectCache.run(git2[command], args) : git2[command](args);
+          return objectCache ? objectCache.run(git2[command], args, SINGLE_OBJECT_COMMANDS.has(command)) : git2[command](args);
         };
       }
       return wrapped;
@@ -24343,7 +24386,7 @@ var {
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.10.4";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.10.5";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;

@@ -153,7 +153,8 @@ describe('shared git object cache', () => {
     bytes[12] = bytes[12]! ^ 0xff;
     await writeFile(packPath, bytes);
     await expect(git.readBlob({ fs, dir, oid: oids[0]! })).rejects.toThrow(/corrupted/u);
-    expect(objectCache.stats().epoch).toBe(1);
+    // The read through the loaded index fails first, then the ordinary read that follows it.
+    expect(objectCache.stats().epoch).toBe(2);
   });
 
   it('never drops a pack buffer while another command is reading it', async () => {
@@ -215,6 +216,80 @@ describe('shared git object cache', () => {
     await git.readBlob({ fs, dir, oid: oids[0]!, cache: {} });
     expect(objectCache.stats().indexes).toBe(0);
     expect(git.hashBlob).toBe(rawGit.hashBlob);
+  });
+});
+
+// A phone pays milliseconds for every file call, and a walk over a long history
+// reads thousands of objects that are all in packs the cache already holds.
+describe('reads from a loaded pack', () => {
+  const SINGLE = { maxRetainedPackBytes: 1024 * 1024 };
+
+  function recordingFs() {
+    const calls: string[] = [];
+    const promises = Object.fromEntries(Object.entries(nodeFs.promises).map(([name, value]) => [name,
+      typeof value === 'function' ? async (...args: unknown[]) => {
+        // isomorphic-git calls readFile without a path to see whether it returns a promise.
+        if (args[0] !== undefined) calls.push(`${name} ${String(args[0])}`);
+        return await (value as any)(...args);
+      } : value]));
+    return { fs: { promises }, calls };
+  }
+
+  async function packedHistory() {
+    const dir = await repository();
+    const blob = await rawGit.writeBlob({ fs: nodeFs, dir, blob: Buffer.from('packed note') });
+    const tree = await rawGit.writeTree({ fs: nodeFs, dir, tree: [{ mode: '100644', path: 'note.md', oid: blob, type: 'blob' }] });
+    const author = { name: 'obts test', email: 'obts-test@example.invalid', timestamp: 1_700_000_000, timezoneOffset: 0 };
+    const commits: string[] = [];
+    for (let index = 0; index < 20; index += 1) {
+      commits.push(await rawGit.writeCommit({ fs: nodeFs, dir, commit: { tree, parent: commits.slice(-1), author, committer: author, message: `c${index}\n` } }));
+    }
+    const pack = async (name: string, oids: string[]) => {
+      const { packfile } = await rawGit.packObjects({ fs: nodeFs, dir, oids });
+      const filepath = `.git/objects/pack/${name}.pack`;
+      await writeFile(join(dir, filepath), packfile!);
+      await rawGit.indexPack({ fs: nodeFs, dir, filepath });
+    };
+    const oids = [blob, tree, ...commits];
+    await pack('pack-first', oids);
+    for (const oid of oids) await unlink(join(dir, '.git', 'objects', oid.slice(0, 2), oid.slice(2)));
+    return { dir, gitdir: join(dir, '.git'), blob, tree, commits, pack };
+  }
+
+  it('makes no file call for commits, trees and blobs once the pack is loaded', async () => {
+    const { dir, gitdir, blob, commits } = await packedHistory();
+    const { fs, calls } = recordingFs();
+    const { git } = cachedGit(fs, SINGLE);
+    await git.readCommit({ fs: fs as never, dir, gitdir, oid: commits[0]! });
+    calls.length = 0;
+    for (const oid of commits) expect((await git.readCommit({ fs: fs as never, dir, gitdir, oid })).oid).toBe(oid);
+    // A tree read through its commit looks up two objects in one command.
+    expect((await git.readTree({ fs: fs as never, dir, gitdir, oid: commits[5]! })).tree[0]!.oid).toBe(blob);
+    expect(text((await git.readBlob({ fs: fs as never, dir, gitdir, oid: blob })).blob)).toBe('packed note');
+    expect(calls).toEqual([]);
+  });
+
+  it('still finds a loose object, an object of a pack added later, and reports a missing one', async () => {
+    const { dir, gitdir, commits } = await packedHistory();
+    const { fs } = recordingFs();
+    const { git } = cachedGit(fs, SINGLE);
+    await git.readCommit({ fs: fs as never, dir, gitdir, oid: commits[0]! });
+    const loose = await rawGit.writeBlob({ fs: nodeFs, dir, blob: Buffer.from('loose') });
+    expect(text((await git.readBlob({ fs: fs as never, dir, gitdir, oid: loose })).blob)).toBe('loose');
+    const { oids } = await addPack(dir, 'pack-later', ['later']);
+    expect(text((await git.readBlob({ fs: fs as never, dir, gitdir, oid: oids[0]! })).blob)).toBe('later');
+    await expect(git.readCommit({ fs: fs as never, dir, gitdir, oid: 'f'.repeat(40) })).rejects.toMatchObject({ code: 'NotFoundError' });
+  });
+
+  it('reads again the ordinary way when a loaded pack was replaced without notice', async () => {
+    const { dir, gitdir, blob, tree, commits, pack } = await packedHistory();
+    const { fs } = recordingFs();
+    // No budget: every read loads the pack again, so the removal is noticed.
+    const { git } = cachedGit(fs, { maxRetainedPackBytes: 0 });
+    await git.readCommit({ fs: fs as never, dir, gitdir, oid: commits[0]! });
+    await pack('pack-second', [blob, tree, ...commits]);
+    for (const extension of ['pack', 'idx']) await unlink(join(gitdir, 'objects/pack', `pack-first.${extension}`));
+    expect((await git.readCommit({ fs: fs as never, dir, gitdir, oid: commits[3]! })).oid).toBe(commits[3]);
   });
 });
 
