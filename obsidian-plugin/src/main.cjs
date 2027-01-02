@@ -9385,7 +9385,7 @@ class ObtsObsidianClient {
       // OBTS-PER-OWN-001: the journal records the target and the touched paths
       // before the first mutation; this fold runs before the first write, after
       // the last one and at startup recovery of the journal.
-      if (touched.length && await this.commitExists(journal.target_main)) await this.recordLastPluginWrites(saved, journal.target_main, touched);
+      if (touched.length && await this.commitExists(journal.target_main)) await this.recordLastPluginWrites(saved, journal.target_main, touched, journal.operation_type === "rebuild_from_server");
     });
   }
 
@@ -9404,13 +9404,20 @@ class ObtsObsidianClient {
     return saved.last_write_epoch ? [...new Set([...entries, saved.last_write_epoch])] : null;
   }
 
-  // An entry never moves to an older commit: a fold of an older write's
-  // journal after a newer write keeps the newer one.
-  async recordLastPluginWrites(saved, commit, paths) {
+  // A target that local_main does not contain belongs to the apply in progress,
+  // which is newer than every finished write, so it replaces any entry. Asking
+  // that once, next to local_main, spares a walk down to every older entry.
+  // Otherwise an entry never moves to an older commit: a fold of an older
+  // write's journal after a newer write keeps the newer one. A rebuild always
+  // compares, because it can follow an abandoned apply of a newer target.
+  async recordLastPluginWrites(saved, commit, paths, rebuild = false) {
     const older = new Map();
+    const replaces = paths.some((p) => saved.last_writes[p] && saved.last_writes[p] !== commit);
+    const localMain = replaces && !rebuild ? (await this.readState()).local_main : null;
+    const compares = replaces && (!localMain || await this.provenAncestry(commit, localMain).catch(() => true));
     for (const p of paths) {
       const current = saved.last_writes[p];
-      if (current && current !== commit) {
+      if (compares && current && current !== commit) {
         if (!older.has(current)) older.set(current, await this.isAncestor(commit, current));
         if (older.get(current)) continue;
       }
@@ -13131,20 +13138,29 @@ class ObtsObsidianClient {
   }
 
   async isAncestor(ancestor, descendant) {
-    if (ancestor === descendant) return true;
     try {
-      // Keep exact, unbounded ancestry. Only a successful walk (including a
-      // proven negative) is memoized; missing objects and I/O failures retry.
-      return await this.gitObjectMemo.get(`ancestor:${ancestor}:${descendant}`, () =>
-        isAncestorByParents({
-          ancestor,
-          descendant,
-          // The walk only uses committer timestamps to order its reads.
-          readCommit: async (oid) => (await git.readCommit({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, oid })).commit
-        }));
+      return await this.provenAncestry(ancestor, descendant);
     } catch {
       return false;
     }
+  }
+
+  // Keep exact, unbounded ancestry. Only a successful walk (including a proven
+  // negative) is memoized; missing objects and I/O failures reject and retry.
+  async provenAncestry(ancestor, descendant) {
+    if (ancestor === descendant) return true;
+    return await this.gitObjectMemo.get(`ancestor:${ancestor}:${descendant}`, () =>
+      isAncestorByParents({
+        ancestor,
+        descendant,
+        // Several questions often cross the same stretch of history, and a read
+        // costs a phone three native file calls, so each commit is read once.
+        // The walk only uses committer timestamps to order its reads.
+        readCommit: (oid) => this.gitObjectMemo.get(`parents:${oid}`, async () => {
+          const { commit } = await git.readCommit({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, oid });
+          return { parent: commit.parent, committer: { timestamp: commit.committer?.timestamp } };
+        })
+      }));
   }
 
   async readState() {

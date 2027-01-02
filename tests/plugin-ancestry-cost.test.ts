@@ -89,11 +89,14 @@ describe('ancestry cost on a real repository', () => {
 
     for (const distance of [1, 100]) {
       const older = commits[length - 1 - distance]!;
+      // A walk keeps the commits it read, so each direction starts without them.
+      core.gitObjectMemo.clear();
       // The old walk started at the descendant only, so this negative answer
       // cost every commit below the tip: length - 2 == 1498 from any distance.
       expect(await core.isAncestor(tip, older)).toBe(false);
       const forward = reads.reads;
       reads.reads = 0;
+      core.gitObjectMemo.clear();
       expect(await core.isAncestor(older, tip)).toBe(true);
       const backward = reads.reads;
       reads.reads = 0;
@@ -131,5 +134,65 @@ describe('ancestry cost on a real repository', () => {
     const written = await core.readState();
     expect(written).toMatchObject({ local_main: tip, local_head: tip, server_device_ref: tip });
     expect(reads.reads).toBeLessThanOrEqual(16);
+  });
+});
+
+// OBTS-PER-OWN-001: a busy day puts thousands of commits between a path's last
+// plugin write and main. A fold runs at the start of an interrupted apply's
+// recovery, before anything is saved, so its walks must not multiply with the
+// number of older entries.
+describe('last plugin write record on a long history', () => {
+  async function record(localMain: number) {
+    const { dir, core, commits } = await longHistory(600);
+    await writeFile(join(dir, '.obts', 'state.json'), JSON.stringify(Object.assign({}, await core.readState(), {
+      vault_id: 'vault-ancestry', device_id: 'device-ancestry', local_main: commits[localMain], local_head: commits[localMain]
+    })));
+    const at = (index: number) => commits[index]!;
+    const saved = { horizons: [], obligations: {}, intent: null, held_proposals: [], rename_pairs: [], own_captures: [],
+      last_write_epoch: at(0), last_writes: {} as Record<string, string> };
+    return { core, at, saved, reads: countCommitReads(core) };
+  }
+
+  it('records the apply in progress without walking down to the older entries', async () => {
+    const { core, at, saved, reads } = await record(596);
+    const paths = Array.from({ length: 20 }, (_unused, index) => `n${index}.md`);
+    saved.last_writes = Object.fromEntries(paths.map((p, index) => [p, at(index * 10)]));
+    await core.recordLastPluginWrites(saved, at(599), paths);
+    expect(new Set(Object.values(saved.last_writes))).toEqual(new Set([at(599)]));
+    expect(reads.reads).toBeLessThanOrEqual(8);
+  });
+
+  it('keeps a newer entry when a finished apply is recorded again, and when its place in the history cannot be read', async () => {
+    for (const unreadable of [false, true]) {
+      const { core, at, saved } = await record(590);
+      saved.last_writes = { 'newer.md': at(580), 'older.md': at(560) };
+      const proven = core.provenAncestry.bind(core);
+      if (unreadable) core.provenAncestry = async (ancestor: string, descendant: string) => {
+        if (descendant === at(590)) throw new Error('read failed');
+        return await proven(ancestor, descendant);
+      };
+      await core.recordLastPluginWrites(saved, at(570), ['newer.md', 'older.md', 'new.md']);
+      expect(saved.last_writes).toEqual({ 'newer.md': at(580), 'older.md': at(570), 'new.md': at(570) });
+    }
+  });
+
+  it('compares for a rebuild, which can follow an abandoned apply of a newer target', async () => {
+    const { core, at, saved } = await record(560);
+    saved.last_writes = { 'newer.md': at(580), 'older.md': at(550) };
+    await core.recordLastPluginWrites(saved, at(570), ['newer.md', 'older.md'], true);
+    expect(saved.last_writes).toEqual({ 'newer.md': at(580), 'older.md': at(570) });
+  });
+
+  it('prunes the entries of many applies while it reads each commit once', async () => {
+    const { core, at, saved, reads } = await record(598);
+    Object.assign(saved, { obligations: { 'held.md': { base: at(400), generation: 0, signature: 'absent' } } });
+    saved.last_writes = Object.fromEntries(Array.from({ length: 300 }, (_unused, index) => [`n${index}.md`, at(1 + index * 2 % 596)]));
+    const newer = new Set(Array.from({ length: 199 }, (_unused, index) => at(401 + index)));
+    const kept = Object.entries(saved.last_writes).filter(([, commit]) => newer.has(commit));
+    await core.pruneLastPluginWrites(saved);
+    expect(saved.last_write_epoch).toBe(at(400));
+    expect(saved.last_writes).toEqual(Object.fromEntries(kept));
+    expect(kept.length).toBeGreaterThan(50);
+    expect(reads.reads).toBeLessThanOrEqual(610);
   });
 });

@@ -24343,7 +24343,7 @@ var {
   withMarkdownUid
 } = require_uid();
 var API_VERSION = obtsRuntime.obtsApiVersion || "2026-07-12.browser-onboarding";
-var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.10.1";
+var PLUGIN_VERSION = obtsRuntime.obtsPluginVersion || "0.10.2";
 var SYNC_DEBOUNCE_MS = 1500;
 var EMPTY_JSON_BODY = "{}";
 var BACKGROUND_SYNC_INTERVAL_MS = 10 * 1e3;
@@ -32703,7 +32703,7 @@ var ObtsObsidianClient = class {
         if (!saved.obligations[p]) saved.obligations[p] = { base: pathBase, generation: 0, signature: "uncaptured" };
         else if (await this.isAncestor(pathBase, saved.obligations[p].base)) saved.obligations[p].base = pathBase;
       }
-      if (touched.length && await this.commitExists(journal.target_main)) await this.recordLastPluginWrites(saved, journal.target_main, touched);
+      if (touched.length && await this.commitExists(journal.target_main)) await this.recordLastPluginWrites(saved, journal.target_main, touched, journal.operation_type === "rebuild_from_server");
     });
   }
   // OBTS-PER-OWN-001: a horizon of a plugin write (an apply, catch-up step or
@@ -32719,13 +32719,20 @@ var ObtsObsidianClient = class {
     if (Object.hasOwn(saved.last_writes, filePath)) return [...new Set(entries)];
     return saved.last_write_epoch ? [.../* @__PURE__ */ new Set([...entries, saved.last_write_epoch])] : null;
   }
-  // An entry never moves to an older commit: a fold of an older write's
-  // journal after a newer write keeps the newer one.
-  async recordLastPluginWrites(saved, commit2, paths) {
+  // A target that local_main does not contain belongs to the apply in progress,
+  // which is newer than every finished write, so it replaces any entry. Asking
+  // that once, next to local_main, spares a walk down to every older entry.
+  // Otherwise an entry never moves to an older commit: a fold of an older
+  // write's journal after a newer write keeps the newer one. A rebuild always
+  // compares, because it can follow an abandoned apply of a newer target.
+  async recordLastPluginWrites(saved, commit2, paths, rebuild = false) {
     const older = /* @__PURE__ */ new Map();
+    const replaces = paths.some((p) => saved.last_writes[p] && saved.last_writes[p] !== commit2);
+    const localMain = replaces && !rebuild ? (await this.readState()).local_main : null;
+    const compares = replaces && (!localMain || await this.provenAncestry(commit2, localMain).catch(() => true));
     for (const p of paths) {
       const current = saved.last_writes[p];
-      if (current && current !== commit2) {
+      if (compares && current && current !== commit2) {
         if (!older.has(current)) older.set(current, await this.isAncestor(commit2, current));
         if (older.get(current)) continue;
       }
@@ -36014,17 +36021,27 @@ var ObtsObsidianClient = class {
     }
   }
   async isAncestor(ancestor, descendant) {
-    if (ancestor === descendant) return true;
     try {
-      return await this.gitObjectMemo.get(`ancestor:${ancestor}:${descendant}`, () => isAncestorByParents({
-        ancestor,
-        descendant,
-        // The walk only uses committer timestamps to order its reads.
-        readCommit: async (oid) => (await git.readCommit({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, oid })).commit
-      }));
+      return await this.provenAncestry(ancestor, descendant);
     } catch {
       return false;
     }
+  }
+  // Keep exact, unbounded ancestry. Only a successful walk (including a proven
+  // negative) is memoized; missing objects and I/O failures reject and retry.
+  async provenAncestry(ancestor, descendant) {
+    if (ancestor === descendant) return true;
+    return await this.gitObjectMemo.get(`ancestor:${ancestor}:${descendant}`, () => isAncestorByParents({
+      ancestor,
+      descendant,
+      // Several questions often cross the same stretch of history, and a read
+      // costs a phone three native file calls, so each commit is read once.
+      // The walk only uses committer timestamps to order its reads.
+      readCommit: (oid) => this.gitObjectMemo.get(`parents:${oid}`, async () => {
+        const { commit: commit2 } = await git.readCommit({ fs: this.fs, dir: this.vaultDir, gitdir: this.gitdir, oid });
+        return { parent: commit2.parent, committer: { timestamp: commit2.committer?.timestamp } };
+      })
+    }));
   }
   async readState() {
     const observation = this.vaultStatusObservation;
