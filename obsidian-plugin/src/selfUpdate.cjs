@@ -67,9 +67,9 @@ async function fetchNewerPlugin({ id, runningVersion, serverUrl, request }) {
 
 /**
  * Writes the server's newer plugin into `directory` and returns its version. Returns null when there
- * is none, and false when `deferred` still says, after the download, that this is not the moment.
+ * is none, or when `cancelled` says so after the download.
  */
-async function installPluginUpdate({ adapter, directory, sha256, deferred, ...source }) {
+async function installPluginUpdate({ adapter, directory, sha256, cancelled, ...source }) {
   const newer = await fetchNewerPlugin(source);
   if (!newer) return null;
   const { download, manifestBytes } = newer;
@@ -86,7 +86,7 @@ async function installPluginUpdate({ adapter, directory, sha256, deferred, ...so
     }
   }
 
-  if (await deferred?.()) return false;
+  if (cancelled()) return null;
 
   const installed = new Map();
   for (const name of WRITE_ORDER) {

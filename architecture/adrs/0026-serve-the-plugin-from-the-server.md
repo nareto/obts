@@ -15,9 +15,9 @@ The server ships the plugin build it was built with and offers it itself (`OBTS-
 - a first install through a page that writes the plugin into a vault folder the user picks with the browser's directory picker, or through a shell script on Linux and macOS;
 - an update through the plugin, which downloads from its configured server, verifies the served checksums, writes the manifest last and reloads itself, automatically and when the user asks.
 
-The plugin updates itself because a fix then reaches every device without any work, also when sync is broken, and because the user already trusts the server with the vault's content. It waits for moments in which a reload interrupts nothing.
+The plugin updates itself because a fix then reaches every device without any work, also when sync is broken, and because the user already trusts the server with the vault's content. It installs at once and reloads when no operation runs. A reload that the user did not ask for also waits for an open dialog, open settings and a pending setup.
 
-The download routes need no authentication, because the plugin code is public, and they forbid caching. Installing an update takes the vault operation lease, so no sync runs beside it, but does not require a ready, paired or compatible client: it has to work exactly when sync does not. For the same reason the plugin's folder stays outside vault sync.
+The download routes need no authentication, because the plugin code is public, and they forbid caching. Installing an update does not take the vault operation lease and does not require a ready, paired or compatible client: it has to work exactly when sync does not, also when a startup or a sync never ends. Such a device runs the new version after its next restart. For the same reason the plugin's folder stays outside vault sync.
 
 The GitHub release workflow, installation through BRAT and the `update_url` of the server's compatibility answer remain, because older plugins use them.
 
@@ -40,4 +40,4 @@ The GitHub release workflow, installation through BRAT and the `update_url` of t
 | --- | --- | --- |
 | Download routes and packaging | `src/server/app.ts` `sendPluginDistribution`; `scripts/package-shared-client.mjs` | `tests/plugin-distribution.test.ts`, `tests/plugin-packaged-client.test.ts` |
 | Install page and shell installer | `obsidian-plugin/install.html`, `obsidian-plugin/install.sh` | `scripts/check-install-page-browser.mjs`, `tests/plugin-distribution.test.ts` |
-| Plugin update | `obsidian-plugin/src/selfUpdate.cjs`; `obsidian-plugin/src/main.cjs` `runAutomaticUpdate`, `updatePlugin`, `installNewerPlugin`, `reloadPlugin` | `tests/plugin-self-update.test.ts` |
+| Plugin update | `obsidian-plugin/src/selfUpdate.cjs`; `obsidian-plugin/src/main.cjs` `runAutomaticUpdate`, `updatePlugin`, `installNewerPlugin`, `reloadInstalledPlugin`, `reloadPlugin` | `tests/plugin-self-update.test.ts` |

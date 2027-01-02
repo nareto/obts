@@ -56,11 +56,12 @@ async function fixture(served: Record<string, string> = release(NEWER)) {
   for (const [name, body] of Object.entries({ ...release('0.0.1'), 'data.json': DATA })) {
     if (name !== 'SHA256SUMS') await writeFile(join(root, DIRECTORY, name), body);
   }
+  // Only the plugin's folder: a client that starts beside an update writes its own state.
   const writes: string[] = [];
   const adapter = client.plugin.app.vault.adapter;
   const writeBinary = adapter.writeBinary.bind(adapter);
   adapter.writeBinary = async (path: string, bytes: ArrayBuffer) => {
-    writes.push(path);
+    if (path.startsWith('.obsidian/plugins/')) writes.push(path);
     await writeBinary(path, bytes);
   };
   const reload: string[] = [];
@@ -73,16 +74,17 @@ async function fixture(served: Record<string, string> = release(NEWER)) {
   return { ...client, root, served, writes, reload, read, hooks, urls: requests };
 }
 
-/** Starts the plugin's automatic checks on fake timers; `pass` runs the clock and settles the checks it started. */
+/** Starts the plugin's automatic checks on fake timers; `pass` runs the clock and settles the checks and reloads it started. */
 async function automatic(client: Awaited<ReturnType<typeof fixture>>) {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   const runs = vi.spyOn(client.plugin, 'runAutomaticUpdate');
+  const reloads = vi.spyOn(client.plugin, 'reloadInstalledPlugin');
   client.plugin.startAfterLayoutReady();
   return {
     runs,
     async pass(milliseconds: number) {
       await vi.advanceTimersByTimeAsync(milliseconds);
-      await Promise.all(runs.mock.results.map((result) => result.value));
+      await Promise.all([...runs.mock.results, ...reloads.mock.results].map((result) => result.value));
     }
   };
 }
@@ -130,8 +132,13 @@ describe('automatic plugin update', () => {
   type Fixture = Awaited<ReturnType<typeof fixture>>;
   const modal = { querySelector: (selector: string) => selector === '.modal-container' ? {} : null };
   it.each<[string, (client: Fixture) => Promise<() => void>]>([
-    ['the operation lease is busy', async (client) => {
+    ['a sync runs', async (client) => {
       expect(client.plugin.beginSync('Sync now', 'user')).toBe(true);
+      return () => client.plugin.endSync(true);
+    }],
+    ['the startup does not finish', async (client) => {
+      client.plugin.clientReady = false;
+      expect(client.plugin.beginSync('Initializing obts', 'startup')).toBe(true);
       return () => client.plugin.endSync(true);
     }],
     ['a setup is pending', async (client) => {
@@ -151,30 +158,60 @@ describe('automatic plugin update', () => {
       (client.context as any).activeDocument = { ...modal };
       return () => { (client.context as any).activeDocument.querySelector = () => null; };
     }]
-  ])('waits while %s and installs a minute after it ends', async (_case, block) => {
+  ])('installs at once while %s and reloads within a minute after it ends', async (_case, block) => {
     const client = await fixture();
     const unblock = await block(client);
     const clock = await automatic(client);
     await clock.pass(30_000);
+    // A restart of Obsidian from here on runs the new version, even when what blocks the reload never ends.
+    for (const name of ['main.js', 'styles.css', 'manifest.json']) expect(await client.read(name)).toBe(client.served[name]);
     await clock.pass(60_000);
-    expect(client.urls).toEqual([`${SERVER}/plugin/manifest.json`, `${SERVER}/plugin/manifest.json`]);
-    expect(client.writes).toEqual([]);
+    expect(client.writes).toHaveLength(3);
     expect(client.reload).toEqual([]);
     expect(client.notices).toEqual([]);
     unblock();
     await clock.pass(60_000);
+    expect(client.writes).toHaveLength(3);
+    expect(client.reload).toEqual(['loadManifests', 'disable obts (available)', 'enable obts']);
     expect(client.notices).toEqual([UPDATED]);
   });
 
-  it('writes nothing when a modal opens while it downloads', async () => {
+  it('reloads into the installed version when the server is gone', async () => {
+    const client = await fixture();
+    expect(client.plugin.beginSync('Sync now', 'user')).toBe(true);
+    const clock = await automatic(client);
+    await clock.pass(30_000);
+    for (const name of Object.keys(client.served)) delete client.served[name];
+    client.urls.length = 0;
+    client.plugin.endSync(true);
+    await clock.pass(60_000);
+    expect(client.urls).toEqual([]);
+    expect(client.notices).toEqual([UPDATED]);
+  });
+
+  it('installs a version that the server offers while the reload into an earlier one waits', async () => {
+    const client = await fixture();
+    expect(client.plugin.beginSync('Initializing obts', 'startup')).toBe(true);
+    const clock = await automatic(client);
+    await clock.pass(30_000);
+    const next = `${major}.${minor + 2}.0`;
+    Object.assign(client.served, release(next));
+    await clock.pass(HOUR);
+    expect(await client.read('main.js')).toBe(client.served['main.js']);
+    client.plugin.endSync(true);
+    await clock.pass(60_000);
+    expect(client.notices).toEqual([`obts: Plugin updated to ${next}.`]);
+  });
+
+  it('does not reload when a modal opens while it downloads', async () => {
     const client = await fixture();
     client.hooks.requested = (url) => {
       if (url.endsWith('/main.js')) (client.context as any).activeDocument = modal;
     };
     const clock = await automatic(client);
     await clock.pass(30_000);
-    expect(client.urls).toContain(`${SERVER}/plugin/main.js`);
-    await expectUntouched(client);
+    expect(client.writes).toHaveLength(3);
+    expect(client.reload).toEqual([]);
     client.hooks.requested = () => undefined;
     (client.context as any).activeDocument = undefined;
     await clock.pass(60_000);
@@ -234,6 +271,21 @@ describe('automatic plugin update', () => {
     const clock = await automatic(client);
     await clock.pass(30_000);
     expect(client.writes).toHaveLength(3);
+    expect(client.notices).toEqual([RESTART]);
+  });
+
+  it('waits for open settings again after a reload the user asked for has failed', async () => {
+    const client = await fixture();
+    const enablePlugin = client.plugin.app.plugins.enablePlugin;
+    delete client.plugin.app.plugins.enablePlugin;
+    await client.plugin.updatePlugin();
+    client.plugin.app.plugins.enablePlugin = enablePlugin;
+    client.plugin.settingTab.containerEl = new UiElement();
+    await client.plugin.settingTab.display();
+    Object.assign(client.served, release(`${major}.${minor + 2}.0`));
+    const clock = await automatic(client);
+    await clock.pass(30_000);
+    expect(client.writes).toHaveLength(6);
     expect(client.notices).toEqual([RESTART]);
   });
 
@@ -385,18 +437,82 @@ describe('plugin update from the server', () => {
     expect(await client.read('main.js')).toBe(client.served['main.js']);
   });
 
-  it('is refused while a sync holds the operation lease', async () => {
+  it('installs while an operation runs, says what starts it, and reloads when the operation ends', async () => {
     const client = await fixture();
-    expect(client.plugin.beginSync('Sync now', 'user')).toBe(true);
+    const clock = await automatic(client);
+    expect(client.plugin.beginSync('Initializing obts', 'startup')).toBe(true);
     await client.plugin.updatePlugin();
-    expect(client.urls).toEqual([]);
-    expect(client.writes).toEqual([]);
-    expect(client.notices).toHaveLength(1);
-    expect(client.notices[0]).toContain('when the sync is finished');
+    expect(await client.read('manifest.json')).toBe(client.served['manifest.json']);
+    expect(client.reload).toEqual([]);
+    expect(client.notices).toEqual([
+      `obts: Version ${NEWER} is installed. It starts when the running operation ends, or when you restart Obsidian.`
+    ]);
     client.plugin.endSync(true);
+    await clock.pass(60_000);
+    expect(client.writes).toHaveLength(3);
+    expect(client.notices.slice(1)).toEqual([UPDATED]);
   });
 
-  it('ends a failed download in one notice and releases the lease', async () => {
+  it('reloads after an operation although the settings with the button are still open', async () => {
+    const client = await fixture();
+    const clock = await automatic(client);
+    client.plugin.settingTab.containerEl = new UiElement();
+    await client.plugin.settingTab.display();
+    expect(client.plugin.beginSync('Sync now', 'user')).toBe(true);
+    await client.plugin.updatePlugin();
+    client.plugin.endSync(true);
+    await clock.pass(60_000);
+    expect(client.notices.slice(1)).toEqual([UPDATED]);
+  });
+
+  it('joins an install that already runs and reloads once', async () => {
+    const client = await fixture();
+    await Promise.all([client.plugin.updatePlugin(), client.plugin.runAutomaticUpdate(), client.plugin.updatePlugin()]);
+    expect(client.writes).toHaveLength(3);
+    expect(client.reload).toEqual(['loadManifests', 'disable obts (available)', 'enable obts']);
+    expect(client.notices).toEqual([UPDATED]);
+  });
+
+  it('does not reload while another install writes the files', async () => {
+    const client = await fixture();
+    const clock = await automatic(client);
+    expect(client.plugin.beginSync('Sync now', 'user')).toBe(true);
+    await client.plugin.updatePlugin();
+    let deliver: () => void = () => undefined;
+    client.plugin.pluginInstall = new Promise<void>((resolve) => { deliver = resolve; }).finally(() => { client.plugin.pluginInstall = null; });
+    client.plugin.endSync(true);
+    await clock.pass(60_000);
+    expect(client.reload).toEqual([]);
+    deliver();
+    await clock.pass(60_000);
+    expect(client.notices.slice(1)).toEqual([UPDATED]);
+  });
+
+  it('keeps waiting when a sync starts just before the reload', async () => {
+    const client = await fixture();
+    const clock = await automatic(client);
+    const plugins = client.plugin.app.plugins;
+    const loadManifests = plugins.loadManifests;
+    plugins.loadManifests = async () => { expect(client.plugin.beginSync('Sync now', 'user')).toBe(true); };
+    await client.plugin.updatePlugin();
+    expect(client.reload).toEqual([]);
+    expect(client.notices[0]).toContain('is installed');
+    plugins.loadManifests = loadManifests;
+    client.plugin.endSync(true);
+    await clock.pass(60_000);
+    expect(client.notices.slice(1)).toEqual([UPDATED]);
+  });
+
+  it.each(['download', 'reload'])('leaves a plugin disabled that the user disabled during the %s', async (moment) => {
+    const client = await fixture();
+    if (moment === 'download') client.hooks.requested = (url) => { if (url.endsWith('/main.js')) client.plugin.onunload(); };
+    else client.plugin.app.plugins.loadManifests = async () => { client.plugin.onunload(); };
+    await client.plugin.updatePlugin();
+    expect(client.reload).toEqual([]);
+    expect(client.notices).toEqual([]);
+  });
+
+  it('ends a failed download in one notice', async () => {
     const client = await fixture();
     delete client.served['styles.css'];
     await client.plugin.updatePlugin();
